@@ -1297,99 +1297,217 @@ def _run_wave(
             allow_history_reconcile=True,
         )
 
-    while to_submit or in_flight:
-        now_mono = time.monotonic()
-        reconcile_now = bool(in_flight) and all((now_mono - wait_started.get(k, now_mono)) >= 12.0 for k in in_flight)
-        _sync_in_flight_jobs(
-            page,
-            in_flight,
-            ready,
-            compiled,
-            jobs,
-            rpc_bindings,
+    def _maybe_finish_active_download(*, force_timeout: bool = False) -> None:
+        nonlocal active_dl, download_idx
+        if active_dl is None:
+            return
+        dl_page.wait_for_timeout(50)
+        now_dl = time.monotonic()
+        timed_out = force_timeout or (now_dl >= active_dl["deadline"])
+        check_disk = bool(timed_out or dl_events or (now_dl - active_dl["last_disk_check"]) >= 0.4)
+        if check_disk:
+            active_dl["last_disk_check"] = now_dl
+        saved = _try_finish_tile_download(
+            active_dl["req"],
+            dl_events,
+            dl_page,
+            path,
+            plan,
+            state,
+            context_data,
             ledger_file,
             ledger,
-            path,
-            allow_history_reconcile=reconcile_now,
+            check_disk=check_disk,
+            timed_out=timed_out,
         )
-        if to_submit and len(in_flight) < max_in_flight:
-            key = to_submit.pop(0)
-            _submit_wave_job(
-                page,
-                path,
-                key,
-                compiled["images"][key],
-                plan,
-                state,
-                ledger_file,
-                ledger,
-                rpc_bindings,
-                submit_gap_seconds=submit_gap_seconds,
-            )
-            in_flight.append(key)
-            wait_started[key] = time.monotonic()
-            _sync_in_flight_jobs(page, in_flight, ready, compiled, jobs, rpc_bindings, ledger_file, ledger, path)
-            continue
+        if saved is not None:
+            active_dl = None
+            download_idx += 1
+            if on_asset_complete is not None:
+                on_asset_complete()
 
-        if in_flight:
+    use_dual_tab = (
+        collect_mode != "reference"
+        and getattr(getattr(page, "context", None), "new_page", None) is not None
+    )
+    dl_page = page.context.new_page() if use_dual_tab else None
+    dl_events: list = []
+    active_dl: dict | None = None
+    download_idx = 0
+    if dl_page is not None:
+        dl_page.on("download", lambda dl: dl_events.append(dl))
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
+        print(
+            f"Flow dual-tab mode active: Tab 1 generating {len(wave_keys)} tiles · Tab 2 downloading 2K assets in parallel",
+            flush=True,
+        )
+
+    try:
+        while to_submit or in_flight or (dl_page is not None and download_idx < len(wave_keys)):
+            did_work = False
             now_mono = time.monotonic()
-            for key in in_flight:
-                started = wait_started.get(key, now_mono)
-                if now_mono - started > timeout_seconds:
-                    raise TimeoutError(
-                        f"Flow did not finish {key} within {timeout_seconds}s; submission saved, resume without regenerating."
+            reconcile_now = bool(in_flight) and all((now_mono - wait_started.get(k, now_mono)) >= 12.0 for k in in_flight)
+            if in_flight:
+                _sync_in_flight_jobs(
+                    page,
+                    in_flight,
+                    ready,
+                    compiled,
+                    jobs,
+                    rpc_bindings,
+                    ledger_file,
+                    ledger,
+                    path,
+                    allow_history_reconcile=reconcile_now,
+                )
+
+            if to_submit and len(in_flight) < max_in_flight:
+                last_submit = float(ledger.get("last_submit") or 0)
+                gap_left = submit_gap_seconds - (time.time() - last_submit)
+                prep_lead = min(max(0.0, float(submit_gap_seconds)) * 0.4, 2.0)
+                if last_submit <= 0 or gap_left <= prep_lead:
+                    key = to_submit.pop(0)
+                    _submit_wave_job(
+                        page,
+                        path,
+                        key,
+                        compiled["images"][key],
+                        plan,
+                        state,
+                        ledger_file,
+                        ledger,
+                        rpc_bindings,
+                        submit_gap_seconds=submit_gap_seconds,
                     )
-            _check_flow_health(page, approved_state)
-            page.wait_for_timeout(int(poll_seconds * 1000))
+                    in_flight.append(key)
+                    wait_started[key] = time.monotonic()
+                    _sync_in_flight_jobs(page, in_flight, ready, compiled, jobs, rpc_bindings, ledger_file, ledger, path)
+                    did_work = True
 
-    # All submitted wave tiles have finished rendering on the grid; collect strictly in order.
-    for key in wave_keys:
-        packet = compiled["images"][key]
-        media_id = jobs[key]["provider_media_id"]
-        if collect_mode == "reference":
-            _register_flow_reference(page, path, key, packet, plan, state, context_data, ledger_file, ledger, media_id)
-        else:
-            _open_tile_and_download_1k(
-                page,
-                path,
-                key,
-                packet,
-                plan,
-                state,
-                context_data,
-                ledger_file,
-                ledger,
-                media_id,
-                active_dl_dir,
-                download_event_timeout_ms=download_event_timeout_ms,
-            )
-        if on_asset_complete is not None:
-            on_asset_complete()
+            if dl_page is not None:
+                while download_idx < len(wave_keys) and active_dl is None:
+                    dl_key = wave_keys[download_idx]
+                    dl_job = jobs.get(dl_key)
+                    if dl_key in state.get("assets", {}) and dl_job and dl_job.get("status") == "complete":
+                        download_idx += 1
+                        continue
+                    if dl_job and dl_job.get("provider_media_id"):
+                        req = _start_tile_download(
+                            dl_page,
+                            path,
+                            dl_key,
+                            compiled["images"][dl_key],
+                            context_data,
+                            dl_job["provider_media_id"],
+                            active_dl_dir,
+                            dl_events=dl_events,
+                            download_event_timeout_ms=download_event_timeout_ms,
+                            navigate_direct=True,
+                        )
+                        active_dl = {
+                            "req": req,
+                            "deadline": time.monotonic() + (req["dl_timeout_ms"] / 1000.0),
+                            "last_disk_check": time.monotonic(),
+                        }
+                        try:
+                            page.bring_to_front()
+                        except Exception:
+                            pass
+                        did_work = True
+                    break
+
+                if active_dl is not None:
+                    prev_active = active_dl
+                    _maybe_finish_active_download(force_timeout=False)
+                    if active_dl is None and prev_active is not None:
+                        did_work = True
+                        # Immediately start next already-generated tile without wasting a poll cycle.
+                        continue
+
+            if in_flight:
+                now_mono = time.monotonic()
+                for key in in_flight:
+                    started = wait_started.get(key, now_mono)
+                    if now_mono - started > timeout_seconds:
+                        raise TimeoutError(
+                            f"Flow did not finish {key} within {timeout_seconds}s; submission saved, resume without regenerating."
+                        )
+                _check_flow_health(page, approved_state)
+
+            if not did_work and (to_submit or in_flight or (dl_page is not None and download_idx < len(wave_keys))):
+                sleep_sec = float(poll_seconds)
+                if active_dl is not None and not to_submit and not in_flight:
+                    sleep_sec = min(sleep_sec, 0.15)
+                elif active_dl is not None:
+                    sleep_sec = min(sleep_sec, 0.25)
+                page.wait_for_timeout(max(30, int(sleep_sec * 1000)))
+    finally:
+        if dl_page is not None:
+            try:
+                dl_page.close()
+            except Exception:
+                pass
+
+    if dl_page is None:
+        # Reference collection (or single-page mock fallback): collect strictly in order.
+        for key in wave_keys:
+            packet = compiled["images"][key]
+            media_id = jobs[key]["provider_media_id"]
+            if collect_mode == "reference":
+                _register_flow_reference(page, path, key, packet, plan, state, context_data, ledger_file, ledger, media_id)
+            else:
+                _open_tile_and_download_1k(
+                    page,
+                    path,
+                    key,
+                    packet,
+                    plan,
+                    state,
+                    context_data,
+                    ledger_file,
+                    ledger,
+                    media_id,
+                    active_dl_dir,
+                    download_event_timeout_ms=download_event_timeout_ms,
+                )
+            if on_asset_complete is not None:
+                on_asset_complete()
 
 
-def _open_tile_and_download_1k(
+def _start_tile_download(
     page,
     path: Path,
     key: str,
     packet: dict,
-    plan: dict,
-    state: dict,
     context_data: dict,
-    ledger_file: Path,
-    ledger: dict,
     media_id: str,
     download_dir: Path,
     *,
+    dl_events: list,
     download_event_timeout_ms: int = 20000,
-) -> Path:
-    """Open /edit/<id> (via tile double-click or direct /edit/<id> when virtualized), download 2K (or 1K fallback), validate & register."""
+    navigate_direct: bool = False,
+) -> dict:
+    """Open /edit/<id>, verify preview & prompt, click Download -> 2K (or 1K fallback), and return non-blocking state."""
     project_url = context_data.get("flow_project_url") or ""
-    src_key = _open_edit_view(
-        page,
-        media_id,
-        label=f"Flow tile {key} ({media_id})",
-        project_url=project_url,
-    )
+    project_base = _project_base_url(project_url or page.url, project_url)
+    src_key = ""
+    if navigate_direct and project_base:
+        try:
+            page.bring_to_front()
+        except Exception:
+            pass
+        page.goto(f"{project_base}/edit/{media_id}", wait_until="domcontentloaded")
+        page.wait_for_url(re.compile(r".*/edit/.*"), timeout=15000)
+    else:
+        src_key = _open_edit_view(
+            page,
+            media_id,
+            label=f"Flow tile {key} ({media_id})",
+            project_url=project_url,
+        )
 
     view_img = find_first(page, selectors.FLOW["read_only_image"], timeout_ms=25000)
     dims = [0, 0]
@@ -1404,7 +1522,6 @@ def _open_tile_and_download_1k(
     if not isinstance(dims, list) or len(dims) != 2 or not all(isinstance(n, int) and n > 0 for n in dims):
         raise RuntimeError(f"Flow detail image for {key} did not finish loading.")
 
-    # Check History prompt match if visible on detail view.
     prompt_check = page.evaluate(
         """(expected) => {
             const clean = s => String(s || '').replace(/\\s+/g, ' ').trim();
@@ -1437,29 +1554,60 @@ def _open_tile_and_download_1k(
     except SelectorNotFoundError:
         pass
 
-    dl_timeout = max(download_event_timeout_ms, 60000) if (target_2k and download_event_timeout_ms >= 5000) else download_event_timeout_ms
+    dl_timeout_ms = max(download_event_timeout_ms, 60000) if (target_2k and download_event_timeout_ms >= 5000) else download_event_timeout_ms
+    dl_events.clear()
+    click_control(page, chosen_label, chosen_option, timeout_ms=10000)
+    return {
+        "key": key,
+        "packet": packet,
+        "media_id": media_id,
+        "dims": dims,
+        "src_key": src_key,
+        "baseline": baseline,
+        "dest": dest,
+        "target_2k": target_2k,
+        "chosen_label": chosen_label,
+        "expected_dims": None if target_2k else dims,
+        "dl_timeout_ms": dl_timeout_ms,
+    }
+
+
+def _try_finish_tile_download(
+    dl_req: dict,
+    dl_events: list,
+    page,
+    path: Path,
+    plan: dict,
+    state: dict,
+    context_data: dict,
+    ledger_file: Path,
+    ledger: dict,
+    *,
+    check_disk: bool = True,
+    timed_out: bool = False,
+) -> Path | None:
+    """Collect a finished Playwright download event or directory drop, validate, and persist asset/ledger."""
+    key = dl_req["key"]
+    packet = dl_req["packet"]
+    dims = dl_req["dims"]
+    target_2k = dl_req["target_2k"]
     downloaded_path: Path | None = None
-    try:
-        with page.expect_download(timeout=dl_timeout) as dl_info:
-            click_control(page, chosen_label, chosen_option, timeout_ms=10000)
-        dl = dl_info.value
-        dl.save_as(str(dest))
-        downloaded_path = dest
-    except Exception:
-        # Flow frequently writes the file directly (or finishes 2K upscaling slightly after event wait).
-        fallback_polls = 20 if target_2k else 10
-        expected_dims = None if target_2k else dims
-        for _ in range(fallback_polls):
-            rec = download_delivery.reconcile(baseline, expected_dims)
-            if rec["status"] == "candidate_found":
-                downloaded_path = Path(rec["candidates"][0]["file"])
-                break
-            if rec["status"] == "ambiguous":
-                raise RuntimeError(f"Multiple new downloads found for {key}; refusing to guess.")
-            page.wait_for_timeout(1000)
+
+    if dl_events:
+        dl = dl_events.pop(0)
+        dl.save_as(str(dl_req["dest"]))
+        downloaded_path = dl_req["dest"]
+    elif check_disk:
+        rec = download_delivery.reconcile(dl_req["baseline"], dl_req["expected_dims"])
+        if rec["status"] == "candidate_found":
+            downloaded_path = Path(rec["candidates"][0]["file"])
+        elif rec["status"] == "ambiguous":
+            raise RuntimeError(f"Multiple new downloads found for {key}; refusing to guess.")
 
     if not downloaded_path or not downloaded_path.is_file():
-        raise RuntimeError(f"{chosen_label} download did not arrive for {key}.")
+        if timed_out:
+            raise RuntimeError(f"{dl_req['chosen_label']} download did not arrive for {key}.")
+        return None
 
     validate_image_download(downloaded_path)
     info = c.probe(downloaded_path)
@@ -1484,7 +1632,7 @@ def _open_tile_and_download_1k(
         "dimensions": [w, h],
         "download": {"method": "browser-original", "confirmed": True},
         "provider_project_id": context_data["project_id"],
-        "provider_media_id": media_id,
+        "provider_media_id": dl_req["media_id"],
         "submission_receipt": job["receipt"],
         "prompt_sha256": job["prompt_sha256"],
         "dependencies": dependencies,
@@ -1495,7 +1643,7 @@ def _open_tile_and_download_1k(
         "dependencies": dependencies,
         "provider_project_id": context_data["project_id"],
         "submission_receipt": job["receipt"],
-        "provider_media_id": media_id,
+        "provider_media_id": dl_req["media_id"],
     }
     proof = asset_evidence.verify_asset(downloaded_path, expected, observed)
     c.need(proof["ready"], "; ".join(proof["errors"]))
@@ -1504,19 +1652,100 @@ def _open_tile_and_download_1k(
         plan_sha256=c.plan_hash(plan),
         source_url=page.url,
         provenance=proof["provenance"],
-        provider_asset_id=media_id,
-        provider_src_key=src_key,
+        provider_asset_id=dl_req["media_id"],
+        provider_src_key=dl_req["src_key"],
     )
     state.setdefault("assets", {})[key] = item
     c.update(path, state)
     job["status"] = "complete"
     store.save(ledger_file, ledger)
     store.checkpoint(path.parent)
+    return Path(path.parent / item["file"])
 
+
+def _open_tile_and_download_1k(
+    page,
+    path: Path,
+    key: str,
+    packet: dict,
+    plan: dict,
+    state: dict,
+    context_data: dict,
+    ledger_file: Path,
+    ledger: dict,
+    media_id: str,
+    download_dir: Path,
+    *,
+    download_event_timeout_ms: int = 20000,
+) -> Path:
+    """Open /edit/<id> (via tile double-click or direct /edit/<id> when virtualized), download 2K (or 1K fallback), validate & register."""
+    dl_events: list = []
+    handler = lambda dl: dl_events.append(dl)
+    page.on("download", handler)
+    try:
+        req = _start_tile_download(
+            page,
+            path,
+            key,
+            packet,
+            context_data,
+            media_id,
+            download_dir,
+            dl_events=dl_events,
+            download_event_timeout_ms=download_event_timeout_ms,
+            navigate_direct=False,
+        )
+        deadline = time.monotonic() + (req["dl_timeout_ms"] / 1000.0)
+        saved: Path | None = None
+        while time.monotonic() < deadline:
+            page.wait_for_timeout(150)
+            saved = _try_finish_tile_download(
+                req,
+                dl_events,
+                page,
+                path,
+                plan,
+                state,
+                context_data,
+                ledger_file,
+                ledger,
+                check_disk=True,
+                timed_out=False,
+            )
+            if saved is not None:
+                break
+        if saved is None:
+            fallback_polls = 20 if req["target_2k"] else 10
+            for idx in range(fallback_polls):
+                page.wait_for_timeout(1000)
+                saved = _try_finish_tile_download(
+                    req,
+                    dl_events,
+                    page,
+                    path,
+                    plan,
+                    state,
+                    context_data,
+                    ledger_file,
+                    ledger,
+                    check_disk=True,
+                    timed_out=(idx == fallback_polls - 1),
+                )
+                if saved is not None:
+                    break
+    finally:
+        remove_listener = getattr(page, "remove_listener", None)
+        if callable(remove_listener):
+            try:
+                remove_listener("download", handler)
+            except Exception:
+                pass
+
+    project_url = context_data.get("flow_project_url") or ""
     _return_to_project_grid(page, project_url=project_url)
     if packet.get("kind") in ("character", "background") or key.startswith(("CHAR-", "BG-")):
         _rename_flow_tile(page, media_id, packet.get("tag") or asset_tag(key))
-    return Path(path.parent / item["file"])
+    return saved
 
 
 def _image_progress_text(char_keys: list[str], bg_keys: list[str], opening_keys: list[str], state: dict) -> str:

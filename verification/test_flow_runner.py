@@ -35,15 +35,18 @@ class FlowHarness:
         timeout_download_event: bool = False,
         render_delays_ms: dict[int, int] | None = None,
         virtualized_hidden_ids: set[str] | None = None,
+        download_delay_ms: int = 0,
     ):
         self.download_dir = download_dir
         self.timeout_download_event = timeout_download_event
         self.render_delays_ms = render_delays_ms or {}
         self.virtualized_hidden_ids = set(virtualized_hidden_ids or set())
+        self.download_delay_ms = int(download_delay_ms)
         self.png_bytes = make_png_bytes(16, 9)
         self.submits = 0
         self.submit_times = []
         self.downloads = []
+        self.download_times = []
         self.new_project_clicks = 0
         self.tiles = [
             {
@@ -157,7 +160,7 @@ class FlowHarness:
                     document.getElementById('hist').textContent = {json.dumps(prompt_text)};
                     async function triggerDownload() {{
                         await fetch('/api/download/{mid}', {{method:'POST'}});
-                        {"return;" if harness.timeout_download_event else "const a=document.createElement('a');a.href='/img/" + mid + ".png?dl=1';a.download='" + mid + ".png';a.click();"}
+                        {"return;" if harness.timeout_download_event else f"setTimeout(() => {{ const a=document.createElement('a');a.href='/img/{mid}.png?dl=1';a.download='{mid}.png';a.click(); }}, {harness.download_delay_ms});" if harness.download_delay_ms > 0 else "const a=document.createElement('a');a.href='/img/" + mid + ".png?dl=1';a.download='" + mid + ".png';a.click();"}
                     }}
                     </script></body></html>"""
                     self._send(200, "text/html; charset=utf-8", html.encode())
@@ -192,6 +195,7 @@ class FlowHarness:
                 elif self.path.startswith("/api/download/"):
                     mid = self.path.rsplit("/", 1)[-1]
                     harness.downloads.append(mid)
+                    harness.download_times.append(time.monotonic())
                     if harness.timeout_download_event:
                         (harness.download_dir / f"Flow_{mid[:8]}.png").write_bytes(harness.png_bytes)
                     self._send(200, "application/json", b'{"ok":true}')
@@ -1341,6 +1345,48 @@ class FlowRunnerTests(unittest.TestCase):
                         browser.close()
                 self.assertEqual(["2k"], clicked_resolutions)
                 self.assertEqual([32, 18], st["assets"]["opening-001"]["provenance"]["dimensions"])
+
+    def test_flow_dual_tab_generates_and_downloads_in_parallel(self):
+        p = copy.deepcopy(self.plan_data)
+        s3 = copy.deepcopy(p["scenes"][1])
+        s3["scene"] = 3
+        s3["opening"] = "Meera looking out into the dark porch rain"
+        p["scenes"].append(s3)
+        line3 = "बाहर तेज़ बारिश शुरू हो गई थी।"
+        p["script"].append({"scene": 3, "speaker": "NARRATOR", "text": line3, "audio_mode": "tts"})
+        if p.get("script_options"):
+            p["script_options"][0]["text"] = p["script_options"][0]["text"].rstrip() + " " + line3
+
+        st = {}
+        c.accept_plan(p, st, "option-a")
+        c.save(self.proj, p)
+        c.save(self.proj.with_name("state.json"), st)
+        c.save(self.proj.with_name("semantic-review.json"), review(p))
+        visual_prompts.compile_plan(self.proj)
+
+        # Prompt 3 (opening-001) renders quickly while downloads each take 1.1s on Tab 2.
+        # Tab 1 keeps submitting opening-002 and opening-003 concurrently without waiting for downloads.
+        harness = FlowHarness(
+            self.dl_dir,
+            render_delays_ms={3: 80, 4: 180, 5: 180},
+            download_delay_ms=1100,
+        )
+        result = self._run_with_harness(
+            harness,
+            download_event_timeout_ms=5000,
+            submit_gap_seconds=0.55,
+            max_in_flight=2,
+            poll_seconds=0.05,
+        )
+        self.assertEqual(5, result["assets_ready"])
+        self.assertEqual(5, harness.submits)
+        self.assertEqual(["media-gen-003", "media-gen-004", "media-gen-005"], harness.downloads)
+        # Tab 2 started downloading opening-001 BEFORE Tab 1 submitted opening-003.
+        self.assertLess(harness.download_times[0], harness.submit_times[4])
+        saved_state = c.read(self.proj.with_name("state.json"))
+        for key in ("opening-001", "opening-002", "opening-003"):
+            self.assertEqual("verified-original", saved_state["assets"][key]["provenance"]["status"])
+            self.assertTrue((self.proj.parent / saved_state["assets"][key]["file"]).is_file())
 
 
 if __name__ == "__main__":
