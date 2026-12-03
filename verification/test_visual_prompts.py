@@ -1,0 +1,221 @@
+"""Regression tests for prompt compiler continuity guards and clean still-prompt generation."""
+import tempfile
+from pathlib import Path
+import unittest
+from unittest.mock import patch
+
+from studio import core as c
+from runtime.visual_prompts import compile_plan
+from verification.adaptive.fixtures import plan
+
+
+class VisualPromptsTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        for attr, val in (("ROOT", self.root), ("LOCAL", self.root / ".local"), ("PROJECTS", self.root / "projects")):
+            p = patch.object(c, attr, val)
+            p.start()
+            self.addCleanup(p.stop)
+        self.proj = self.root / "projects/prompt-check/plan.json"
+        self.proj.parent.mkdir(parents=True)
+
+    def _compile(self, plan_data):
+        state = {}
+        c.accept_plan(plan_data, state, "option-a")
+        c.save(self.proj, plan_data)
+        c.save(self.proj.with_name("state.json"), state)
+        compile_plan(self.proj)
+        return c.read(self.proj.with_name("visual-prompts.json"))
+
+    def test_missing_visible_character_in_opening_characters_raises(self):
+        p = plan(shots=1)
+        p["scenes"][0].update(
+            characters=["CHAR-01-MEERA"],
+            opening_characters=[],
+            opening="Meera watches the door from the hall.",
+        )
+        with self.assertRaisesRegex(ValueError, "missing from opening_characters"):
+            self._compile(p)
+
+    def test_camera_motion_and_sound_cues_do_not_leak_into_opening_still_prompt(self):
+        p = plan(shots=1)
+        p["scenes"][0].update(
+            opening="Vilas beside fallen bicycle, ghungroo bells faintly audible.",
+            camera="Medium shot on Vilas, slight pan following the scatter of haldi-chawal toward the tree.",
+        )
+        compiled = self._compile(p)
+        still = compiled["images"]["opening-001"]["prompt"]
+        self.assertNotIn("faintly audible", still)
+        self.assertNotIn("slight pan following the scatter of haldi-chawal", still)
+        self.assertIn("STATIC OPENING CAMERA: Medium shot on Vilas.", still)
+        self.assertIn("CLOSED MOUTHS:", still)
+        # Motion prompt for Vibes still retains full camera direction.
+        self.assertIn("haldi-chawal", compiled["motions"]["1"]["prompt"])
+
+    def test_signboard_prop_drops_self_contradictory_no_writing_ban(self):
+        p = plan(shots=1)
+        p["scenes"][0].update(
+            characters=[],
+            opening_characters=[],
+            opening='Wooden signboard reading "DO NOT TOUCH LEAVES" hanging from branch.',
+        )
+        compiled = self._compile(p)
+        still = compiled["images"]["opening-001"]["prompt"]
+        self.assertIn("ONLY exact requested diegetic prop wording below", still)
+        self.assertNotIn("writing or watermark", still)
+        self.assertIn("watermark", still)
+
+    def test_compiled_prompts_omit_unrelated_bicycle_facial_hair_and_vibes_bloat(self):
+        p = plan(shots=2)
+        p["characters"] = [
+            {
+                "id": "CHAR-01-CHUDEL",
+                "name": "Chudail",
+                "reference_kind": "creature",
+                "reference_prompt": (
+                    "2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, "
+                    "Indian character design, flat 2D vector art, no text, no watermark, --ar 16:9. "
+                    "Female spirit in tattered white saree with silver anklets."
+                ),
+            }
+        ]
+        p["backgrounds"] = [
+            {
+                "id": "BG-01-TREE",
+                "name": "Peepal Tree",
+                "empty_prompt": (
+                    "2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, "
+                    "flat 2D vector art, no text, no watermark, --ar 16:9. "
+                    "Empty ancient peepal tree at night, teal shadows."
+                ),
+            }
+        ]
+        p["scenes"][0].update(
+            background="BG-01-TREE",
+            characters=[],
+            opening_characters=[],
+            opening="Ancient peepal tree sways under faint amber moonlight.",
+            action="Aerial roots tremble as lantern light flickers softly.",
+            camera="Wide shot",
+            ending="Lantern light settles across the roots.",
+            continuity_from_previous="Previous curse of buried murder lingers.",
+            motion_prompt="Gentle leaf rustle, mouth hidden, no speech.",
+        )
+        p["scenes"][1].update(
+            background="BG-01-TREE",
+            characters=["CHAR-01-CHUDEL"],
+            opening_characters=["CHAR-01-CHUDEL"],
+            opening="Chudail stands by the trunk holding silver ghungroos.",
+            action="Chudail steps slowly forward along the path.",
+            camera="Medium shot",
+            ending="Chudail pauses near the roots.",
+            continuity_from_previous="Trees stand empty.",
+            motion_prompt="Slow forward step, saree hems sway.",
+        )
+        compiled = self._compile(p)
+
+        char_prompt = compiled["images"]["CHAR-01-CHUDEL"]["prompt"]
+        self.assertEqual(1, char_prompt.lower().count("2d semi-realistic cartoon illustration"))
+        bg_prompt = compiled["images"]["BG-01-TREE"]["prompt"]
+        self.assertEqual(1, bg_prompt.lower().count("2d semi-realistic cartoon illustration"))
+
+        open1 = compiled["images"]["opening-001"]["prompt"]
+        self.assertNotIn("bicycle", open1.lower())
+        self.assertNotIn("CLOSED MOUTHS:", open1)
+
+        open2 = compiled["images"]["opening-002"]["prompt"]
+        self.assertNotIn("bicycle", open2.lower())
+        self.assertNotIn("moustaches", open2.lower())
+        self.assertNotIn("facial hair", open2.lower())
+        self.assertIn("CLOSED MOUTHS:", open2)
+
+        motion1 = compiled["motions"]["1"]["prompt"]
+        self.assertNotIn("--ar 16:9", motion1)
+        self.assertNotIn("SOUND CUES:", motion1)
+        self.assertNotIn("CONTINUITY:", motion1)
+        self.assertNotIn("murder", motion1.lower())
+        self.assertNotIn("mouth hidden", motion1.lower())
+        self.assertIn("CAMERA: Wide shot", motion1)
+
+    def test_non_native_speech_and_mouth_opening_are_sanitized_from_vibes_motion(self):
+        p = plan(shots=2)
+        p["script"][0]["speaker"] = "CHAR-01-MEERA"
+        p["scenes"][0].update(
+            audio_mode="offscreen",
+            offscreen_staging="Rear 3/4 silhouette facing hallway.",
+            action="Meera speaks in a chilling whisper, her mouth opening wide toward the doorway.",
+            ending="Shadows lengthen across the floor.",
+            motion_prompt="Slow push-in as Meera begins speaking softly, mouth opens wide.",
+        )
+        p["script"][1]["speaker"] = "CHAR-01-MEERA"
+        p["scenes"][1].update(
+            audio_mode="native",
+            action="Meera speaks directly toward the camera.",
+            ending="Meera pauses in the dim light.",
+            motion_prompt="Subtle push-in as Meera speaks clearly.",
+        )
+        compiled = self._compile(p)
+        offscreen_motion = compiled["motions"]["1"]["prompt"]
+        self.assertNotIn("speaks", offscreen_motion.lower())
+        self.assertNotIn("speaking", offscreen_motion.lower())
+        self.assertNotIn("mouth opening", offscreen_motion.lower())
+        self.assertNotIn("mouth opens", offscreen_motion.lower())
+        self.assertIn("mouths calmly closed", offscreen_motion.lower())
+
+        native_motion = compiled["motions"]["2"]["prompt"]
+        self.assertIn("speaks", native_motion.lower())
+
+    def test_trailing_style_lock_and_redundant_motion_clauses_are_stripped(self):
+        p = plan(shots=1)
+        p["characters"][0]["reference_prompt"] = (
+            "Young woman in dark green cotton saree, 2D semi-realistic cartoon illustration, "
+            "bold clean outlines, smooth flat cel shading, flat 2D vector art, no text, no watermark, --ar 16:9."
+        )
+        p["backgrounds"][0]["empty_prompt"] = (
+            "Rainy veranda with flickering brass lamp, 2D semi-realistic cartoon illustration, "
+            "bold clean outlines, smooth flat cel shading, flat 2D vector art, no text, no watermark, --ar 16:9."
+        )
+        p["scenes"][0].update(
+            action="Priya lifts the wooden trunk lid slowly while dark blood stains and a 180-degree neck turn lurk behind",
+            ending="Priya lifts the wooden trunk lid slowly in the room",
+            motion_prompt="Priya lifts the wooden trunk lid slowly; blood drips near a corpse and neck turns 180 degrees unnaturally.",
+        )
+        # Verify compile directly accepts & cleans both trailing style locks and risky/duplicate motion text.
+        state = {}
+        c.accept_plan(p, state, "option-a")
+        c.save(self.proj, p)
+        c.save(self.proj.with_name("state.json"), state)
+        compile_plan(self.proj)
+        compiled = c.read(self.proj.with_name("visual-prompts.json"))
+        char_p = compiled["images"]["CHAR-01-MEERA"]["prompt"]
+        bg_p = compiled["images"]["BG-01-ROOM"]["prompt"]
+        self.assertEqual(1, char_p.count("--ar 16:9"))
+        self.assertEqual(1, bg_p.count("--ar 16:9"))
+        motion_p = compiled["motions"]["1"]["prompt"]
+        self.assertNotIn("ENDING:", motion_p)
+        self.assertNotIn("blood", motion_p.lower())
+        self.assertNotIn("corpse", motion_p.lower())
+        self.assertNotIn("180 degrees", motion_p.lower())
+
+    def test_sound_only_phrases_are_stripped_from_vibes_motion_prompt(self):
+        p = plan(shots=2)
+        p["scenes"][0].update(
+            action="Sudden knocking echoes from the corridor while lantern flame flickers.",
+            ending="Shadow shifts near the wooden door.",
+            motion_prompt="Knocking echoes loudly outside as dust drifts through the warm beam.",
+        )
+        p["scenes"][1].update(
+            action="Eerie knocking echoes from the hallway.",
+            ending="Knock echoes faintly again.",
+            motion_prompt="Sound of footsteps echoes outside.",
+        )
+        compiled = self._compile(p)
+        m1 = compiled["motions"]["1"]["prompt"].lower()
+        m2 = compiled["motions"]["2"]["prompt"].lower()
+        self.assertNotIn("echo", m1)
+        self.assertNotIn("echo", m2)
+        self.assertNotIn("sound of", m2)
+        self.assertIn("lantern flame flickers", m1)
+        self.assertIn("subtle ambient shadow movement", m2)

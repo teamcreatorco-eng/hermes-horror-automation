@@ -1,0 +1,315 @@
+"""Centralized UI selectors for Flow, Vibes, Google AI Studio, and ElevenLabs."""
+
+FLOW_URL = "https://flow.google.com/"
+VIBES_URL = "https://vibes.ai/"
+AI_STUDIO_SPEECH_URL = "https://aistudio.google.com/generate-speech"
+ELEVENLABS_URL = "https://elevenlabs.io/app/"
+
+FLOW = {
+    "new_project": [
+        "button:has-text('New project')",
+        "[role='button']:has-text('New project')",
+    ],
+    "project_title_input": [
+        "input[aria-label='Editable text']",
+        "textarea[aria-label='Editable text']",
+        "[role='textbox'][aria-label='Editable text']",
+    ],
+    "prompt_input": [
+        "[role='textbox'][aria-label='What do you want to create?']",
+        "textarea[aria-label='What do you want to create?']",
+        "[contenteditable='true'][aria-label='What do you want to create?']",
+        "[role='textbox'][aria-label='What do you want to change?']",
+    ],
+    "settings_trigger": [
+        "button[aria-label='Settings trigger']",
+        "button:has-text('Nano Banana')",
+    ],
+    "mode_image": [
+        "button[role='radio']:has-text('Image')",
+        "[role='radio']:has-text('Image')",
+    ],
+    "aspect_16x9": [
+        "button[role='radio']:has-text('16:9')",
+        "[role='radio']:has-text('16:9')",
+        "[role='option']:has-text('16:9')",
+        "[role='menuitem']:has-text('16:9')",
+        "button:has-text('16:9')",
+        "text=16:9",
+    ],
+    "count_x1": [
+        "button[role='radio']:has-text('x1')",
+        "[role='radio']:has-text('x1')",
+        "button[role='radio']:has-text('×1')",
+        "[role='option']:has-text('x1')",
+        "[role='menuitem']:has-text('x1')",
+        "button:has-text('x1')",
+        "button:has-text('×1')",
+    ],
+    "start_generation": [
+        "button[aria-label='Start generation']",
+        "button[type='submit']:has-text('Start generation')",
+        "button:has-text('Start generation')",
+    ],
+    "add_ingredients": [
+        "button[aria-label='Add ingredients to the prompt box']",
+        "button:has-text('Add ingredients')",
+    ],
+    "asset_list": [
+        "[aria-label='Asset list']",
+        "[role='listbox']",
+    ],
+    "asset_options": [
+        "[aria-label='Asset list'] [role='option']",
+        "[role='listbox'] [role='option']",
+        "[role='option']",
+    ],
+    "ingredient_chips": [
+        "button[aria-label='Ingredient']",
+        "[aria-label='Ingredient']",
+        "[data-testid*='ingredient']",
+    ],
+    "tile_container": [
+        "FLOW-GRID-TILE-CONTAINER",
+        "[role='group']:has(img[data-media-id])",
+    ],
+    "tile_image": [
+        "img[data-media-id]",
+        "img[alt=\"Tile displaying a user's image\"][data-media-id]",
+    ],
+    "asset_search": [
+        "input[aria-label='Search assets']",
+        "input[placeholder='Search assets']",
+    ],
+    "more_options": [
+        "button[aria-label='More options']",
+        "button:has-text('more_vert')",
+    ],
+    "menu_rename": [
+        "[role='menuitem']:has-text('Rename')",
+    ],
+    "menu_add_to_prompt": [
+        "[role='menuitem']:has-text('Add to prompt')",
+    ],
+    "rename_input": [
+        "input[aria-label='Editable text']",
+        "[role='dialog'] input[type='text']",
+        "input[aria-label*='name' i]",
+        "input[placeholder*='name' i]",
+    ],
+    "read_only_image": [
+        "img[alt='Read-only image view']",
+        "[role='img'][aria-label='Read-only image view']",
+    ],
+    "download_media": [
+        "button[aria-label='Download media']",
+        "button:has-text('Download media')",
+    ],
+    "download_2k": [
+        "[role='menuitem']:has-text('2K')",
+        "button[role='menuitem']:has-text('2K')",
+        "text=/\\b2K\\b/i",
+    ],
+    "download_1k_original": [
+        "[role='menuitem']:has-text('1K Original size')",
+        "[role='menuitem']:has-text('Original size')",
+        "text=1K Original size",
+    ],
+    "finished_editing": [
+        "button[aria-label='Finished editing']",
+        "button:has-text('Finished editing')",
+        "button:has-text('Done')",
+    ],
+    "approve_button": [
+        "button:has-text('Approve')",
+    ],
+}
+
+VIBES = {
+    "log_in": [
+        "button:has-text('Log in')",
+        "button:has-text('Log In')",
+        "a:has-text('Log in')",
+        "a:has-text('Log In')",
+    ],
+    "create_new": [
+        "button:has-text('Create new')",
+        "a:has-text('Create new')",
+        "[role='button']:has-text('Create new')",
+    ],
+    "advanced": [
+        "button:has-text('Advanced')",
+        "[role='button']:has-text('Advanced')",
+    ],
+    "resolution_720p": [
+        "[role='option']:has-text('720p')",
+        "[role='menuitem']:has-text('720p')",
+        "button:has-text('720p')",
+        "text=720p",
+    ],
+    "start_end_frame": [
+        "button:has-text('Start, end frame')",
+        "[role='button']:has-text('Start, end frame')",
+    ],
+    "add_start_frame": [
+        "button:has-text('Add start frame')",
+        "[role='button']:has-text('Add start frame')",
+    ],
+    "add_end_frame": [
+        "button:has-text('Add end frame')",
+        "[role='button']:has-text('Add end frame')",
+    ],
+    "remove_start_frame": [
+        "button[aria-label='Remove start frame']",
+        "[aria-label*='Remove start frame' i]",
+    ],
+    "remove_end_frame": [
+        "button[aria-label='Remove end frame']",
+        "[aria-label*='Remove end frame' i]",
+    ],
+    "upload_button": [
+        "[role='dialog'] button:has-text('Upload')",
+        "button:has-text('Upload')",
+        "[role='menuitem']:has-text('Upload')",
+        "text=Upload",
+    ],
+    "file_input": [
+        "input[type='file']",
+    ],
+    "add_to_video": [
+        "button:has-text('Add to video')",
+        "[role='button']:has-text('Add to video')",
+    ],
+    "start_frame_preview": [
+        "img[alt='Start frame']",
+        "[aria-label*='Start frame' i] img",
+        "button:has-text('Start frame') img",
+    ],
+    "end_frame_preview": [
+        "img[alt='End frame']",
+        "[aria-label*='End frame' i] img",
+        "button:has-text('End frame') img",
+    ],
+    "prompt_input": [
+        "textarea[placeholder*='Describe a video']",
+        "input[placeholder*='Describe a video']",
+        "[aria-label*='Describe a video']",
+        "[role='textbox'][aria-label*='Describe a video']",
+        "[contenteditable='true']",
+    ],
+    "generate": [
+        "button[aria-label='Generate']",
+        "button:has-text('Generate')",
+        "[role='button']:has-text('Generate')",
+    ],
+    "take_links": [
+        "a[href*='/content/']",
+        "a[href*='content-']",
+    ],
+    "take_cards": [
+        "[data-analytics-media-id*='-content-']",
+        "div[role='button'][data-analytics-media-id]",
+    ],
+    "video_player": [
+        "video",
+    ],
+    "download": [
+        "button[aria-label='Download']",
+        "button:has-text('Download')",
+        "a[download]",
+        "[aria-label*='Download' i]",
+    ],
+}
+
+AI_STUDIO = {
+    "create_dialog": [
+        "mat-card[data-testid='create-new-dialog-card']",
+        "mat-card[role='button']:has-text('Create new dialog')",
+        "button:has-text('Create new dialog')",
+    ],
+    "single_speaker": [
+        "button:has-text('Single-speaker audio')",
+        "[role='radio']:has-text('Single-speaker')",
+        "button:has-text('Single-speaker')",
+    ],
+    "speaker_button": [
+        "button:has-text('Speaker 1')",
+        "button[aria-label*='Speaker' i]",
+        "button[aria-label='Open voice settings']",
+        "[role='combobox'][aria-label*='voice' i]",
+    ],
+    "voice_search": [
+        "input[aria-label='Search voices']",
+        "input[placeholder*='Search voices' i]",
+        "input[placeholder*='2,000+ voices' i]",
+        "input[aria-label*='Search voices' i]",
+    ],
+    "voice_options": [
+        "[role='option']",
+        "[role='menuitem']",
+        "button[data-voice]",
+        ".cdk-overlay-pane button[aria-label]",
+    ],
+    "voice_panel_close": [
+        "button[aria-label='Close panel']",
+        "button[aria-label='Close']",
+        "button:has-text('Done')",
+    ],
+    "style_trigger": [
+        "button[aria-label='Style']",
+        "button:has-text('Style')",
+    ],
+    "style_input": [
+        "textarea[aria-label='Describe the voice style']",
+        "textarea[aria-label*='Style instructions' i]",
+        "textarea[placeholder*='Style instructions' i]",
+        "[role='textbox'][aria-label*='Style instructions' i]",
+        "[aria-label*='voice direction' i]",
+    ],
+    "text_input": [
+        "textarea[aria-label*='Speech block text' i]",
+        "textarea[aria-label='Text']",
+        "textarea[placeholder*='Enter' i]",
+        "[role='textbox'][aria-label='Text']",
+    ],
+    "run_button": [
+        "button:has-text('Run')",
+        "button[aria-label='Run']",
+        "button:has-text('Generate speech')",
+    ],
+    "audio_element": [
+        "audio",
+    ],
+    "download_button": [
+        "button[aria-label*='Download' i]",
+        "button:has-text('Download')",
+    ],
+}
+
+ELEVENLABS = {
+    "tts_nav": [
+        "a:has-text('Text to Speech')",
+        "button:has-text('Text to Speech')",
+    ],
+    "cookie_reject": [
+        "button:has-text('Reject')",
+        "button:has-text('Reject all')",
+    ],
+    "text_input": [
+        "textarea",
+        "[contenteditable='true']",
+        "[role='textbox']",
+    ],
+    "voice_button": [
+        "button[aria-label*='voice' i]",
+        "[data-testid*='voice-selector']",
+    ],
+    "generate": [
+        "button:has-text('Generate speech')",
+        "button:has-text('Generate')",
+    ],
+    "download_button": [
+        "button[aria-label*='Download' i]",
+        "button:has-text('Download')",
+    ],
+}

@@ -13,7 +13,8 @@ def intent(text):
     text=' '.join(str(text).casefold().strip().split()).strip(' .!')
     command=re.fullmatch(r'/(new|stop)(?:@[a-z0-9_]+)?(?:\s+.*)?',text)
     if command:return command[1]
-    if text in {'/new','new generation','new video','new run','fresh generation','fresh start','start over','start from scratch'}:return 'new'
+    if text in {'/new','start automation','start horror automation','new generation','new video','new run',
+                'make a horror video','make horror video','fresh generation','fresh start','start over','start from scratch'}:return 'new'
     if text in {'/stop','stop','stop generation','stop the generation','stop this generation','stop that generation','stop the current generation','stop automation',
                 'stop the automation','cancel generation','cancel this generation','cancel that generation','cancel the current generation'}:return 'stop'
     prefix=r'(?:(?:okay|ok|now|hey)[, ]+)?(?:please\s+)?(?:(?:i want (?:you )?to|can you|could you|let\x27s|lets)\s+)?'
@@ -29,7 +30,9 @@ def require_active(project):
     if not file.exists():return  # Legacy installs remain readable until a lifecycle transition.
     state=c.read(file)
     c.need(state.get('status')=='active','The generation is paused or awaiting fresh intake; do not resume an old project')
-    c.need(Path(state['active_project']).resolve()==Path(project).resolve(),'This is not the active generation project; preserve the old project and use the fresh one')
+    active_path=Path(state['active_project']).resolve()
+    c.need(active_path==Path(project).resolve(),
+           f'This is not the active generation project; preserve inactive project and run on active project ({active_path.parent.name}).')
 
 
 def transition(action,message_id=None):
@@ -53,9 +56,10 @@ def bind_new_project(project,request_id=None):
     c.need(path.is_relative_to(c.PROJECTS.resolve()) and path.is_file(),'New project must exist inside this workspace')
     with lock(c.LOCAL/'run-control-lock'):
         file=control_file();old=c.read(file) if file.exists() else {}
-        if old.get('status')=='awaiting_intake' or request_id is not None:
+        if old.get('status') in ('active','paused','awaiting_intake') or request_id is not None:
             c.need(old.get('status')=='awaiting_intake' and request_id==old.get('id'),
-                   'Fresh intake request was superseded or its request ID is missing; use the latest owner request')
+                   'Fresh intake request was superseded, missing --request-id, or an active/paused project already exists; '
+                   'resume the current project instead of calling studio.py new unless the owner explicitly requested /new.')
         previous=old.get('previous_project') or c.config().get('current_project')
         if previous:
             prior=Path(previous);prior=prior if prior.is_absolute() else c.ROOT/prior
@@ -81,17 +85,72 @@ def resume_project(project):
         save(c.LOCAL/'config.json',config)
 
 
+from runtime import settings as _settings
+_ORIG_CREDENTIALS=_settings.credentials
+
+
+def _effective_credentials():
+    if (_settings.credentials is not _ORIG_CREDENTIALS) or (
+        Path(c.ROOT).resolve()==Path(_settings.ROOT).resolve() and Path(c.LOCAL).resolve()==Path(_settings.LOCAL).resolve()
+    ):
+        return _settings.credentials()
+    values=_settings.read_env(Path(c.ROOT)/'.env')
+    values.update(_settings.read_env(Path(c.LOCAL)/'hermes-home/.env'))
+    return values
+
+
+def _is_bare_new_request(text):
+    raw=str(text or '')
+    if '\n' in raw or len(raw)>80:return False
+    if re.search(r'\b\d+\s*(?:s|sec|secs|second|seconds|m|min|mins|minute|minutes)\b',raw,re.I):return False
+    if re.search(r'\bwith\b',raw,re.I) and len(raw.split())>5:return False
+    return True
+
+
 async def route(adapter,event):
     if id(event) in _forwarded or getattr(event,'internal',False) or getattr(event,'media_urls',None):return False
-    action=intent(event.text)
-    if str(event.text).strip().casefold() in {'continue','resume','resume previous generation','resume the previous generation'}:action='resume'
-    if not action:return False
     source=event.source
     platform=getattr(getattr(source,'platform',None),'value',getattr(source,'platform',None))
     if platform!='telegram' or getattr(source,'chat_type',None)!='dm':return False
-    from runtime.settings import credentials
-    owner=credentials().get('TELEGRAM_ALLOWED_USERS','')
+    creds=_effective_credentials()
+    owner=creds.get('TELEGRAM_ALLOWED_USERS','')
     if not owner or str(source.user_id)!=owner or str(source.chat_id)!=owner:return False
+
+    action=intent(event.text)
+    if str(event.text).strip().casefold() in {'continue','resume','resume previous generation','resume the previous generation'}:action='resume'
+    if not action:
+        file=control_file()
+        if file.exists():
+            ctrl=c.read(file)
+            if ctrl.get('status')=='awaiting_intake' and ctrl.get('intake_card_sent') and not ctrl.get('followup_dispatched'):
+                with lock(c.LOCAL/'run-control-lock'):
+                    ctrl=c.read(file) if file.exists() else {}
+                    pending=(ctrl.get('status')=='awaiting_intake' and ctrl.get('intake_card_sent') and not ctrl.get('followup_dispatched'))
+                    if pending:
+                        ctrl['followup_dispatched']=True
+                        save(file,ctrl)
+                if pending:
+                    from runtime import intake_callbacks
+                    intake_callbacks.clear_pending_markup(ctrl.get('intake_message_id'))
+                    is_script=ctrl.get('intake_mode')=='awaiting_script' or '\n' in str(event.text) or len(str(event.text))>120
+                    mode_hint='Owner pasted their OWN SCRIPT below. Preserve every line verbatim with studio.py new --source supplied' if is_script else 'Owner replied below'
+                    if is_script:
+                        bot_token=creds.get('TELEGRAM_BOT_TOKEN','').strip()
+                        if bot_token and ':' in bot_token:
+                            try:
+                                from runtime.telegram_api import Telegram
+                                Telegram(bot_token).call('sendMessage',{'chat_id':owner,'text':'Script received. Generating a storyboard...'})
+                            except Exception:pass
+                    wrapped=(f'[Fresh generation request {ctrl["id"]}]\n'
+                             f'{mode_hint}. Keep using request id {ctrl["id"]} with studio.py new --request-id {ctrl["id"]}. '
+                             'If new story options are needed, use runtime/notifications.py options so clickable Option 1 / Option 2 buttons appear; do not ask extra text questions.\n'
+                             'Original owner reply: '+event.text)
+                    followup=replace(event,text=wrapped)
+                    _forwarded.add(id(followup))
+                    try:await adapter.handle_message(followup)
+                    finally:_forwarded.discard(id(followup))
+                    return True
+        return False
     if action=='resume':
         file=control_file();state=c.read(file) if file.exists() else {}
         if state.get('status')=='paused' and state.get('paused_project'):
@@ -110,9 +169,18 @@ async def route(adapter,event):
     if action=='new':
         latest=c.read(control_file())
         if latest.get('id')!=record['id'] or latest.get('status')!='awaiting_intake':return True
+        bot_token=creds.get('TELEGRAM_BOT_TOKEN','').strip()
+        if bot_token and ':' in bot_token and _is_bare_new_request(event.text):
+            try:
+                from runtime import intake_callbacks
+                if intake_callbacks.send_start_card(record['id']):
+                    return True
+            except Exception:
+                pass
         text=(f'[Fresh generation request {record["id"]}]\n'
               'The owner requested a completely new generation. The previous project is preserved and inactive. '
-              'Start new-script intake using the original request below. Ask only for missing script choice/duration; if a script is supplied, preserve it. '
+              'Start new-script intake using the original request below. If offering 2 story options, ALWAYS call runtime/notifications.py options so clickable Option 1 & Option 2 buttons appear. '
+              'Before drafting scenes, announce "Generating a storyboard..." via runtime/notifications.py stage --project PROJECT/plan.json --name storyboard. '
               'Use a distinct studio project folder and fresh provider projects; do not resume any previous plan, script, queue or gallery. '
               f'When creating the project, pass --request-id {record["id"]} to studio.py new; a superseded request must not activate a project. '
               'Keep saved browser, voice and intro preferences.\nOriginal owner request: '+event.text)

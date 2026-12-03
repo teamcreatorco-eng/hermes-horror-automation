@@ -1,33 +1,29 @@
-# Ordered opening images and motion
+# Ordered opening images, motion, and publishing
 
-Before generation, write `semantic-review.json` beside plan.json: `{plan_sha256, scenes:[{scene, line_action:{pass,observation}, pre_action:{pass,observation}, continuity:{pass,observation}, visible_references:{pass,observation}, prop_custody:{pass,observation}}]}`. Supply actual specific observations for every check, not a blanket pass. Run `python -m runtime.plan_checks --project PROJECT/plan.json --review PROJECT/semantic-review.json`. Repair flagged directions and affected neighboring shots, recompute the hash and review again. This is internal quality work, not a user approval. Never rewrite locked Hindi to make the check pass. Body-part references remain body parts; offscreen speakers need not be visible. A changed approved script needs a real new selection; never fabricate it.
+Read `prompts/masterclass-workflow.md`, `prompts/original/planning-decisions.md`, `prompts/original/approved-planning-examples.json`, and `prompts/original/6- ANIMATION PROMPTS.txt` before planning any shot. All visual/direction fields (`opening`, `action`, `camera`, `ending`, `continuity_from_previous`, `image_prompt`, `motion_prompt`) **MUST be strictly ENGLISH**. Only `script[].text` stays simple everyday conversational Hinglish (casual Devanagari Hindi + everyday English words, no bookish pure Hindi).
 
-Use the original still/motion separation in `prompts/original/6- ANIMATION PROMPTS.txt` and its style lock, adapted by `runtime/visual_prompts.py`. Do not paste the action or ending as the opening still. No anime redesign, storyboard panels or unplanned extra people. Archived native-audio/provider/duration text does not override the current selected workflow.
+Default fast storyboard compilation: run `python studio.py build-storyboard --project PROJECT/plan.json --source supplied|option-a|option-b` (parallel non-thinking builder that compiles full scene counts, `image_prompt`, `semantic-review.json`, `plan_checks`, `accept-script`, and `visual-prompts.json` in one deterministic pass). When manually editing an unapproved draft instead:
 
-Create exactly one shot per locked speech row, in the same order. Keep the exact Hindi string and speaker separate from provider prompts.
+Before `accept-script`, ensure `len(scenes)` and Hindi word count meet the duration target (`1m`: `>=11` scenes / `55` words, `2m`: `>=22` / `110`, `5m`: `>=55` / `275`, `10m`: `>=109` / `545`). For 25+ scene scripts, write scenes `1–20` in `plan.json` and append remaining 20–25 scene batches with `python studio.py append-scenes --project PROJECT/plan.json --chunk PROJECT/chunk-N.json --option option-a|option-b` (chunks may include `review_scenes` to populate `semantic-review.json`). Write `semantic-review.json` beside `plan.json` using the `plan_sha256` printed by `studio.py validate`:
+`{plan_sha256, scenes:[{scene, line_action:{pass,observation}, pre_action:{pass,observation}, continuity:{pass,observation}, visible_references:{pass,observation}, prop_custody:{pass,observation}}]}`.
+Run `python -m runtime.plan_checks --project PROJECT/plan.json --review PROJECT/semantic-review.json`, repair ALL `structural_errors` AND any `quality_warnings` cleanly, and rerun until `ready: true` with `quality_warnings: []`.
 
-Each shot must have:
+Follow the manual Step 3C composition workflow strictly, creating one shot per `script[]` row in order (`~4.5–5s` / `~7–10` spoken words per beat for scratch stories so speech fits 5s Vibes clips cleanly):
+- `scene`: sequential int from 1 matching `script[].scene`.
+- `background`: existing `BG-*` plate matching this framing; alternate plates across consecutive shots (`BG-*-WIDE`, `BG-*-CLOSE`, `BG-*-INSERT` / reverse angle) instead of keeping the same static framing across 3+ scenes.
+- `characters` / `opening_characters`: exact `CHAR-*` IDs present (`set(opening_characters) <= set(characters)`). **Every character visible anywhere in `opening` or `camera` MUST be in `opening_characters`**, and **if `opening` is an empty set or desk/object insert where a character is absent, `opening_characters` MUST omit them (`[]`)** — never attach a character chip while writing `"not in frame"`.
+- `audio_mode`: prefer `narration` (`NARRATOR`) for ~75–85% of visual/action beats; use `offscreen` (`CHAR-*`) ONLY when direct character speech/plea/question carries the beat cleanly via AI Studio TTS.
+  - For `narration` shots where a face is visible, characters keep natural relaxed closed mouths.
+  - For `offscreen` shots, stage the camera naturally so the speaker's mouth is simply not facing camera (over-the-shoulder rear 3/4 view toward the doorway/window, close-up insert on hands/lantern/prop, silhouetted figure seen from behind), and describe that framing in `offscreen_staging` — **NEVER write `"mouth hidden"` or `"body tense"` in `opening`, `image_prompt`, `action`, `ending`, or `motion_prompt`, and NEVER write visible speaking or mouth-opening actions (`"speaks"`, `"mouth opening wide"`) in `action`, `ending`, or `motion_prompt` for `narration` or `offscreen` shots!**
+- `opening`: concise, vivid English visual state right BEFORE the action (`poses, screen placement, gaze, hands, prop custody, moody teal-amber lighting`), matching the exact `STILL IMAGE PROMPT` discipline in `6- ANIMATION PROMPTS.txt`.
+  - Keep `opening` strictly visual & pre-action: **zero sound words** (`"audible"`, `"bells sound"`), **zero future post-action states**, and **strictly locked wardrobe** matching `reference_prompt`.
+  - Never write headless hanging-cloth or floating detached limb prompts.
+  - Specify exact short English/Latin quoted wording only if a prop shows readable text (`signboard reading "DO NOT TOUCH"`).
+- `action`: **one concrete, filmable physical action or supernatural movement AFTER the opening** (e.g., hand reaching for register, water rippling inside cup, door swinging open, shadow creeping across wall, flame guttering). Never repeat `"character stands still"` / `"stands motionless"` across shots, and NEVER ask for physically impossible `180°`/`360°` neck/head twists that image-to-video models refuse to animate (use a slow eerie over-the-shoulder head turn or independent wall shadow instead)!
+- `camera`: locked initial shot framing (`Wide shot`, `Medium shot`, `Close-up`, `Overhead insert`, `Over-the-shoulder`). Put camera motion (`Slow push-in`, `Subtle dolly left`) in `motion_prompt` ONLY.
+- `ending`: exact concrete visual end state bridged into the next shot.
+- `continuity_from_previous`: explicitly bridge the prior shot's ending (`opening shot` on scene 1).
+- `image_prompt`: clean English still prompt matching `6- ANIMATION PROMPTS.txt` (`2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, #BGD-XX-NAME environment, @CHAR-XX-NAME [pose/expression], [camera], [lighting], flat 2D vector art, no text, no watermark, --ar 16:9`).
+- `motion_prompt`: **purely visual Vibes.ai animation prompt** describing concrete physical movement + camera move + subtle atmospheric physics (rain streaks, lamp flicker, hair/cloth sway) with calm closed mouths. NEVER include sound-only words (`"knocking echoes"`, `"sound of"`, `"audible"` — animate visible cues like `"wooden door shudders faintly"` instead), `"mouth hidden"`, `"body tense"`, `--ar 16:9`, `"no oversized head"`, backstory spoilers, or violence/safety-trigger terms (`murder`, `kill`, `corpse`, `dead body`, `suicide`, `dies`, `blood`).
 
-- `scene`: sequential integer from 1.
-- `background`: existing background ID.
-- `characters`: every character visible at any time in the shot.
-- `opening_characters`: only those visible in the opening image, all contained in `characters`.
-- `audio_mode`: `narration`, `offscreen`, or `native`. Narrator uses narration. Character mode is native only when its take actually supplies reviewed synchronized audio, or offscreen with the character mouth out of view by explicit staging. No separate staging approval question.
-- `opening`: current pose, gaze/expression, screen positions, hands and prop custody BEFORE the action.
-- `action`: one concrete visible action AFTER the opening.
-- `camera`: locked view or one restrained motivated move; keep the decisive action readable.
-- `ending`: exact ending pose, prop custody and positions.
-- `sound_cues`: intended cues; the default local edit adds speech only, so these are provider direction rather than permission for an extra music/SFX track.
-- `continuity_from_previous`: explicitly bridge the previous ending to this opening. First shot says `opening shot`.
-- `image_prompt`: complete still prompt including background/character descriptors, camera/light and correct pre-action prop placement.
-- `motion_prompt`: complete provider-ready motion instructions using that starting image, action, camera, ending and restrictions.
-
-For a pickup, the opening must show the object on the surface and an approaching hand. For a hand entering a gap, opening has no entity hand yet, and the movement names its point of entry, skin/cuff and one hand only. For a return transfer, track the same key and thread; do not change who holds it without showing release/contact/grasp. Favor simple movement over elaborate choreography. The scene should not do the next shot's action early.
-
-Motion prompt pattern (replace every bracket with actual scene details):
-
-> Animate this exact opening image as one continuous 16:9 flat 2D Indian horror shot. [Precise action after starting pose]. Camera: [camera]. End: [ending state]. Preserve [room/wardrobe/prop reference locks]. Natural readable movement through the beat; no unintended frozen or still-image sections. No montage, internal cuts, extra figures, duplicated props, text or music. [Narrator mode: all mouths closed, no generated speech. / Native character mode: only named speaker says the EXACT approved Hindi line, others silent; use an audio-capable model and verify output. / Offscreen mode: no visible speaking mouth, no generated speech, exact TTS is added later.]
-
-Vibes configuration: Advanced 720p, actual complete opening image as Start Frame, End Frame empty unless an approved ending image exists, four alternatives when supported. Don't hard-code an invented model or a duration the UI does not support. A moving shot can include brief intentional pauses, but must not become a held still to accommodate speech.
-
-Self-review exact Hindi versus opening/action/ending. Check all visible cast references, prop custody, hand identity, door state, lamp position and next-shot connection. Fix flagged shots and their affected neighbors internally before saving. The selected script remains locked; do not add per-shot permission requests. Small surface imperfections can be accepted after generation; wrong physical action cannot.
+Video backend policy: **Images** are generated step-by-step in Google Flow (`studio.py flow`, downloaded at 2K when offered); **Video animation** runs in Vibes.ai (`studio.py vibes`, 720p, Start Frame = complete opening PNG, End Frame empty unless specified, default 60s delay per account and strict `1..60` / `61..120` half-split across both Chrome accounts when `.local/chrome-profile-2` is configured, keeping failed tabs open for inspection, 4-take single-pass VLM selection); **Voice & Edit** run via AI Studio/ElevenLabs + FFmpeg (`studio.py tts`, `studio.py edit`).

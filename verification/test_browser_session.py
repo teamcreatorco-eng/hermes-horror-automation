@@ -1,0 +1,447 @@
+"""Offline tests for persistent Chrome profile launcher and simplified manage.configure."""
+from io import BytesIO
+from pathlib import Path
+import ssl
+import tempfile
+import unittest
+from unittest.mock import MagicMock, patch
+
+from studio import core as c
+from runtime import browser_session, manage, settings
+
+
+class BrowserSessionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        for attr, val in (("ROOT", self.root), ("LOCAL", self.root / ".local"), ("PROJECTS", self.root / "projects")):
+            p = patch.object(c, attr, val)
+            p.start()
+            self.addCleanup(p.stop)
+        p2 = patch.object(manage, "ROOT", self.root)
+        p2.start()
+        self.addCleanup(p2.stop)
+        p3 = patch.object(manage, "LOCAL", self.root / ".local")
+        p3.start()
+        self.addCleanup(p3.stop)
+        for mod_attr, val in (("ROOT", self.root), ("LOCAL", self.root / ".local")):
+            ps = patch.object(settings, mod_attr, val)
+            ps.start()
+            self.addCleanup(ps.stop)
+
+    def test_launch_profile_uses_persistent_chrome_channel_and_downloads(self):
+        pw = MagicMock()
+        ctx = MagicMock()
+        pw.chromium.launch_persistent_context.return_value = ctx
+        profile = self.root / ".local/chrome-profile"
+        dl = self.root / ".local/downloads"
+        result = browser_session.launch_profile(pw, profile, download_dir=dl)
+        self.assertIs(result, ctx)
+        args, kwargs = pw.chromium.launch_persistent_context.call_args
+        self.assertEqual(str(profile.resolve()), args[0])
+        self.assertFalse(kwargs["headless"])
+        self.assertTrue(kwargs["accept_downloads"])
+        self.assertEqual("chrome", kwargs["channel"])
+        self.assertEqual(str(dl.resolve()), kwargs["downloads_path"])
+
+    def test_profile_in_use_raises_clear_message_without_deleting_locks(self):
+        pw = MagicMock()
+        pw.chromium.launch_persistent_context.side_effect = RuntimeError("ProcessSingleton: profile is already in use")
+        profile = self.root / ".local/chrome-profile"
+        profile.mkdir(parents=True)
+        lock = profile / "SingletonLock"
+        lock.write_text("locked", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "already using the automation profile"):
+            browser_session.launch_profile(pw, profile)
+        self.assertTrue(lock.exists())
+
+    def test_missing_chrome_and_chromium_installs_playwright_chromium_once(self):
+        pw = MagicMock()
+        ctx = MagicMock()
+        pw.chromium.launch_persistent_context.side_effect = [
+            RuntimeError("Chromium distribution 'chrome' is not found"),
+            RuntimeError("Executable doesn't exist"),
+            ctx,
+        ]
+        with patch("runtime.browser_session.subprocess.run", return_value=MagicMock(returncode=0)) as run:
+            result = browser_session.launch_profile(pw, self.root / ".local/chrome-profile")
+        self.assertIs(result, ctx)
+        run.assert_called_once()
+        self.assertEqual(["playwright", "install", "chromium"], run.call_args[0][0][-3:])
+
+    def test_manage_configure_drops_mcp_and_prepares_chrome_profile(self):
+        import yaml
+
+        (self.root / "skills/horror-studio").mkdir(parents=True)
+        (self.root / "skills/horror-studio/SKILL.md").write_text("# Skill\n", encoding="utf-8")
+        (self.root / "versions.json").write_text('{"nvidia_model": "nvidia/test-vl"}', encoding="utf-8")
+        (self.root / ".env.example").write_text("NVIDIA_API_KEY=\nTELEGRAM_BOT_TOKEN=\n", encoding="utf-8")
+        (self.root / ".env").write_text("NVIDIA_API_KEY=nvapi-test\nTELEGRAM_BOT_TOKEN=123:abc\n", encoding="utf-8")
+
+        source = self.root / ".local/runtime/hermes-agent"
+        venv = source / "venv"
+        home = self.root / ".local/hermes-home"
+        source.mkdir(parents=True)
+        with patch.object(manage, "locations", return_value=(source, venv, home)), \
+             patch("runtime.windows_shell.configure", return_value="C:/Git/bin/bash.exe"):
+            manage.configure()
+
+        cfg = yaml.safe_load((home / "config.yaml").read_text(encoding="utf-8"))
+        self.assertNotIn("mcp_servers", cfg)
+        self.assertNotIn("mcp-playwright", cfg["platform_toolsets"]["telegram"])
+        self.assertIs(False, cfg["approvals"]["destructive_slash_confirm"])
+        self.assertTrue((self.root / ".local/chrome-profile").is_dir())
+        self.assertIn("studio.py flow", (home / "SOUL.md").read_text(encoding="utf-8"))
+
+    def test_notify_owner_login_handles_missing_and_configured_credentials(self):
+        self.assertFalse(browser_session.notify_owner_login("Sign in"))
+        with patch("runtime.browser_session.credentials", return_value={"TELEGRAM_ALLOWED_USERS": "9999", "TELEGRAM_BOT_TOKEN": "123:tok"}), \
+             patch("runtime.telegram_api.Telegram") as tg_cls:
+            self.assertTrue(browser_session.notify_owner_login("Sign in to Flow"))
+            tg_cls.return_value.call.assert_called_once_with("sendMessage", {"chat_id": "9999", "text": "Sign in to Flow"})
+
+    def test_validate_cli_outputs_plan_sha256(self):
+        import contextlib, io, json, sys
+        from studio import cli
+        from verification.adaptive.fixtures import plan
+
+        proj = self.root / "projects/demo/plan.json"
+        proj.parent.mkdir(parents=True)
+        p = plan()
+        c.save(proj, p)
+        c.save(proj.with_name("state.json"), {"created_at": "2026-12-01T00:00:00Z"})
+        buf = io.StringIO()
+        with patch.object(sys, "argv", ["studio.py", "validate", "--project", str(proj)]), contextlib.redirect_stdout(buf):
+            cli.main()
+        out = json.loads(buf.getvalue())
+        self.assertTrue(out["valid"])
+        self.assertEqual(c.plan_hash(p), out["plan_sha256"])
+
+    def test_login_session_uses_stock_chrome_without_playwright_and_rejects_active_profile(self):
+        profile = self.root / ".local/chrome-profile"
+        proc = MagicMock()
+        with patch("runtime.browser_session._find_installed_chrome", return_value="C:/Chrome/chrome.exe"), \
+             patch("runtime.browser_session._profile_chrome_pids", side_effect=[[], []]), \
+             patch("runtime.browser_session.subprocess.Popen", return_value=proc) as popen, \
+             patch("runtime.browser_session.open_session") as mock_pw:
+            result = browser_session.run_login_session(["https://flow.google.com/"], profile_dir=profile)
+        self.assertTrue(result["saved"])
+        self.assertEqual("C:/Chrome/chrome.exe", result["browser"])
+        cmd = popen.call_args[0][0]
+        self.assertEqual("C:/Chrome/chrome.exe", cmd[0])
+        self.assertIn(f"--user-data-dir={profile.resolve()}", cmd)
+        self.assertNotIn("--no-sandbox", cmd)
+        mock_pw.assert_not_called()
+
+        with patch("runtime.browser_session._profile_chrome_pids", return_value=[99999]):
+            with self.assertRaisesRegex(RuntimeError, "already using the automation profile"):
+                browser_session.run_login_session(["https://flow.google.com/"], profile_dir=profile)
+
+    def test_telegram_api_falls_back_with_sni_hostname_and_rewinds_files(self):
+        import httpx
+        from runtime.telegram_api import Telegram, _tls_verify
+
+        # _tls_verify finds local Windows CA bundle cleanly.
+        self.assertIsNotNone(_tls_verify())
+
+        sent_requests = []
+        stream = BytesIO(b"png-bytes")
+        api = Telegram("123456:fake-token")
+
+        def fake_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host in ("dns.google", "cloudflare-dns.com"):
+                return httpx.Response(200, json={"Answer": []})
+            sent_requests.append((request.url.host, request.headers.get("host"), request.extensions.get("sni_hostname"), request.read()))
+            if request.url.host == "api.telegram.org":
+                raise httpx.ConnectError("primary dns blocked", request=request)
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 42}})
+
+        real_client = httpx.Client
+
+        def fake_client(*args, **kwargs):
+            kwargs.pop("verify", None)
+            return real_client(transport=httpx.MockTransport(fake_handler), timeout=kwargs.get("timeout"))
+
+        with patch.object(httpx, "Client", side_effect=fake_client):
+            res = api.call("sendPhoto", {"chat_id": "1"}, {"photo": ("a.png", stream)})
+        self.assertEqual({"message_id": 42}, res)
+        self.assertEqual(2, len(sent_requests))
+        self.assertEqual("api.telegram.org", sent_requests[0][0])
+        self.assertEqual("149.154.166.110", sent_requests[1][0])
+        self.assertEqual("api.telegram.org", sent_requests[1][1])
+        self.assertEqual("api.telegram.org", sent_requests[1][2])
+        self.assertIn(b"png-bytes", sent_requests[1][3])
+
+    def test_telegram_api_handles_429_flood_wait_and_read_timeout_fallback(self):
+        import httpx
+        from runtime.telegram_api import Telegram
+
+        api = Telegram("123456:fake-token")
+        sleeps = []
+        calls = []
+
+        def fake_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.host in ("dns.google", "cloudflare-dns.com"):
+                return httpx.Response(200, json={"Answer": []})
+            calls.append(request.url.host)
+            if len(calls) == 1:
+                raise httpx.ReadTimeout("slow upload", request=request)
+            if len(calls) <= 4:
+                return httpx.Response(429, json={"ok": False, "parameters": {"retry_after": 35}})
+            return httpx.Response(200, json={"ok": True, "result": {"message_id": 99}})
+
+        real_client = httpx.Client
+
+        def fake_client(*args, **kwargs):
+            kwargs.pop("verify", None)
+            return real_client(transport=httpx.MockTransport(fake_handler), timeout=kwargs.get("timeout"))
+
+        with patch.object(httpx, "Client", side_effect=fake_client), \
+             patch("runtime.telegram_api.time.sleep", side_effect=sleeps.append):
+            res = api.call("sendMediaGroup", {"chat_id": "1"}, {"a": ("a.jpg", BytesIO(b"jpg"))})
+        self.assertEqual({"message_id": 99}, res)
+        self.assertEqual([36, 36, 36], sleeps)
+
+    def test_open_session_keeps_chrome_tab_open_on_error_and_reattaches_cleanly(self):
+        if not browser_session._find_installed_chrome():
+            self.skipTest("Google Chrome executable required")
+        import time
+
+        prof = self.root / ".local/cdp-keep-profile"
+        dl = self.root / ".local/cdp-dl"
+        try:
+            with self.assertRaisesRegex(RuntimeError, "forced stage failure"):
+                with browser_session.open_session(
+                    prof, headless=True, download_dir=dl, keep_open_on_error=True
+                ) as (ctx, _):
+                    page = browser_session.select_page(ctx, ())
+                    page.goto("data:text/html,<title>KeepOpenTab</title><h1>Failed</h1>", wait_until="domcontentloaded")
+                    raise RuntimeError("forced stage failure")
+
+            cdp_file = browser_session._cdp_state_path(prof.resolve())
+            self.assertTrue(cdp_file.exists())
+            pids_after_fail = browser_session._profile_chrome_pids(prof)
+            self.assertTrue(pids_after_fail)
+
+            with browser_session.open_session(
+                prof, headless=True, download_dir=dl, keep_open_on_error=True
+            ) as (ctx, _):
+                reattached = browser_session.select_page(ctx, ("KeepOpenTab", "data:text/html"))
+                self.assertEqual("KeepOpenTab", reattached.title())
+
+            self.assertFalse(cdp_file.exists())
+            for _ in range(20):
+                if not browser_session._profile_chrome_pids(prof):
+                    break
+                time.sleep(0.2)
+            self.assertEqual([], browser_session._profile_chrome_pids(prof))
+        finally:
+            import psutil
+
+            for pid in browser_session._profile_chrome_pids(prof):
+                try:
+                    psutil.Process(pid).terminate()
+                except Exception:
+                    pass
+
+    def test_doctor_reports_non_secret_booleans_and_seed_default_config(self):
+        import json
+        from studio import cli
+
+        (self.root / ".env").write_text("NVIDIA_API_KEY=nvapi-secret\nTELEGRAM_BOT_TOKEN=123:tok\n", encoding="utf-8")
+        (self.root / ".local/hermes-home").mkdir(parents=True, exist_ok=True)
+        (self.root / ".local/hermes-home/config.yaml").write_text("model: {}\n", encoding="utf-8")
+        (self.root / ".local/hermes-home/.env").write_text("TELEGRAM_ALLOWED_USERS=99999\n", encoding="utf-8")
+        (self.root / ".local/chrome-profile").mkdir(parents=True, exist_ok=True)
+
+        cfg = c.config()
+        for service, url in (("flow", "https://flow.google.com/"), ("vibes", "https://vibes.ai/"), ("google-ai-studio", "https://aistudio.google.com/generate-speech")):
+            cfg.setdefault("browser", {})[service] = {"url": url, "evidence": "ok", "observed_at": c.now()}
+        cli._seed_default_config(cfg, skip_intro=True, refresh_voices=True)
+        c.save(self.root / ".local/config.json", cfg)
+
+        report = cli.doctor()
+        dumped = json.dumps(report)
+        self.assertNotIn("nvapi-secret", dumped)
+        self.assertNotIn("123:tok", dumped)
+        self.assertTrue(report["env_exists"])
+        self.assertTrue(report["nvidia_key_configured"])
+        self.assertTrue(report["telegram_token_configured"])
+        self.assertTrue(report["telegram_owner_paired"])
+        self.assertTrue(report["hermes_configured"])
+        self.assertTrue(report["chrome_profile_ready"])
+        self.assertEqual([], report["onboarding_blockers"])
+
+    def test_visible_popen_kwargs_sets_sw_shownormal_and_open_session_surfaces_window(self):
+        import subprocess
+        from contextlib import ExitStack
+
+        kwargs = browser_session._windows_visible_popen_kwargs(new_group=True)
+        if browser_session.os.name == "nt":
+            self.assertEqual(subprocess.CREATE_NEW_PROCESS_GROUP, kwargs["creationflags"])
+            si = kwargs["startupinfo"]
+            self.assertTrue(si.dwFlags & subprocess.STARTF_USESHOWWINDOW)
+            self.assertEqual(1, si.wShowWindow)
+
+        prof = self.root / ".local/vis-profile"
+        dl = self.root / ".local/vis-dl"
+        fake_proc = MagicMock()
+        fake_proc.pid = 4242
+        fake_proc.poll.return_value = None
+        fake_ctx = MagicMock()
+        fake_ctx.pages = [MagicMock(url="about:blank")]
+        fake_browser = MagicMock(contexts=[fake_ctx])
+        fake_pw = MagicMock()
+        fake_pw.__enter__.return_value = fake_pw
+        fake_pw.chromium.connect_over_cdp.return_value = fake_browser
+
+        with ExitStack() as stack:
+            stack.enter_context(patch("runtime.browser_session._find_installed_chrome", return_value="C:/Chrome/chrome.exe"))
+            stack.enter_context(patch("runtime.browser_session._profile_chrome_pids", return_value=[]))
+            stack.enter_context(patch("runtime.browser_session._cdp_is_alive", return_value=True))
+            popen = stack.enter_context(patch("runtime.browser_session.subprocess.Popen", return_value=fake_proc))
+            stack.enter_context(patch("playwright.sync_api.sync_playwright", return_value=fake_pw))
+            surface = stack.enter_context(patch("runtime.browser_session._surface_profile_window"))
+            stack.enter_context(patch("runtime.browser_session._close_cdp_browser"))
+            with browser_session.open_session(prof, headless=False, download_dir=dl):
+                pass
+
+        cmd = popen.call_args[0][0]
+        self.assertIn("--new-window", cmd)
+        self.assertNotIn("--headless=new", cmd)
+        surface.assert_called_once()
+
+    def test_detect_secondary_profile_and_secondary_login_vibes_only(self):
+        from runtime import ui_selectors as selectors
+        from studio import cli
+
+        self.assertIsNone(browser_session.detect_secondary_profile())
+        prof2 = self.root / ".local/chrome-profile-2"
+        prof2.mkdir(parents=True, exist_ok=True)
+        # Empty folder without Default/ or Local State must not activate dual-account mode yet.
+        self.assertIsNone(browser_session.detect_secondary_profile())
+        (prof2 / "Default").mkdir(parents=True, exist_ok=True)
+        self.assertEqual(prof2.resolve(), browser_session.detect_secondary_profile())
+        # Distinct check avoids returning prof2 when caller already runs on prof2 as primary.
+        self.assertIsNone(browser_session.detect_secondary_profile(prof2))
+
+        proc = MagicMock()
+        with patch("runtime.browser_session._find_installed_chrome", return_value="C:/Chrome/chrome.exe"), \
+             patch("runtime.browser_session._profile_chrome_pids", side_effect=[[], []]), \
+             patch("runtime.browser_session.subprocess.Popen", return_value=proc) as popen:
+            result = browser_session.run_login_session(profile_dir=prof2)
+        self.assertTrue(result["saved"])
+        self.assertTrue(result["is_secondary"])
+        self.assertTrue(result["vibes_only"])
+        self.assertEqual([selectors.VIBES_URL], result["urls"])
+        self.assertEqual([selectors.VIBES_URL], [u for u in popen.call_args[0][0] if str(u).startswith("http")])
+
+        report = cli.doctor()
+        self.assertEqual(str(prof2), report["vibes_second_profile"])
+        self.assertTrue(report["vibes_second_profile_ready"])
+
+        vibes_args = cli.parser().parse_args(["vibes"])
+        self.assertEqual(60.0, vibes_args.gap)
+        self.assertEqual(2, vibes_args.in_flight)
+        self.assertFalse(vibes_args.no_second_profile)
+
+    def test_seed_default_config_preserves_existing_intro_across_login(self):
+        from studio import cli
+
+        cfg = {
+            "intro": {"file": "intro/demo.mp4", "sha256": "a" * 64, "duration_seconds": 5.2},
+            "preferences": {"skip_intro": False},
+        }
+        cli._seed_default_config(cfg, skip_intro=True, refresh_voices=True)
+        self.assertIs(False, cfg["preferences"]["skip_intro"])
+        self.assertEqual("intro/demo.mp4", cfg["intro"]["file"])
+        self.assertIn("google-ai-studio", cfg.get("voices", {}))
+
+        fresh = {}
+        cli._seed_default_config(fresh, skip_intro=True, refresh_voices=False)
+        self.assertIs(True, fresh["preferences"]["skip_intro"])
+
+    def test_onboard_required_packages_and_desktop_shortcut(self):
+        import os
+        from setup import onboard
+
+        pkgs = onboard.required_pip_packages("1.65.2", self.root / "hermes-agent")
+        for expected in ("playwright==1.65.2", "psutil", "httpx", "certifi", "python-telegram-bot[webhooks]==22.6", "pywin32==311"):
+            self.assertIn(expected, pkgs)
+
+        self.assertIsNone(onboard.create_desktop_shortcut(self.root / "nonexistent-desktop"))
+        fake_desktop = self.root / "Desktop"
+        fake_desktop.mkdir(parents=True)
+        shortcut = onboard.create_desktop_shortcut(fake_desktop)
+        if os.name == "nt":
+            self.assertIsNotNone(shortcut)
+            self.assertTrue(shortcut.is_file())
+            self.assertEqual("Start Hermes Agent.lnk", shortcut.name)
+
+    def test_dual_chrome_detached_login_and_finish_closes_windows_and_saves_config(self):
+        import contextlib, io, json, sys
+        from runtime import ui_selectors as selectors
+        from studio import cli
+
+        (self.root / ".local").mkdir(parents=True, exist_ok=True)
+        c.save(
+            self.root / ".local/config.json",
+            {"intro": {"file": "intro/demo.mp4", "sha256": "a" * 64, "duration_seconds": 5.2}, "preferences": {"skip_intro": False}},
+        )
+
+        # Case 1: Detached --count 2 opens both visible Chrome browsers side-by-side without saving config yet.
+        buf = io.StringIO()
+        with patch("runtime.browser_session._find_installed_chrome", return_value="C:/Chrome/chrome.exe"), \
+             patch("runtime.browser_session._profile_chrome_pids", return_value=[]), \
+             patch("runtime.browser_session.subprocess.Popen", side_effect=[MagicMock(), MagicMock()]) as popen, \
+             patch("runtime.browser_session._wait_for_visible_profile_windows", return_value=True), \
+             patch("runtime.browser_session._surface_profile_window"), \
+             patch.object(sys, "argv", ["studio.py", "login", "--count", "2", "--detach"]), \
+             contextlib.redirect_stdout(buf):
+            cli.main()
+        raw_out = buf.getvalue()
+        launched = json.loads(raw_out[raw_out.index("{"):])
+        self.assertTrue(launched["opened"])
+        self.assertTrue(launched["visible"])
+        self.assertFalse(launched["saved"])
+        self.assertEqual(2, launched["count"])
+        self.assertEqual(2, popen.call_count)
+        cmd1, cmd2 = popen.call_args_list[0][0][0], popen.call_args_list[1][0][0]
+        self.assertIn("--window-position=40,40", cmd1)
+        self.assertIn("--window-position=180,90", cmd2)
+        self.assertEqual([selectors.FLOW_URL, selectors.VIBES_URL, selectors.AI_STUDIO_SPEECH_URL], [u for u in cmd1 if str(u).startswith("http")])
+        self.assertEqual([selectors.VIBES_URL], [u for u in cmd2 if str(u).startswith("http")])
+
+        # Case 2: If an isolated agent shell hides Chrome windows, clean up hidden windows and report visible=False.
+        with patch("runtime.browser_session._find_installed_chrome", return_value="C:/Chrome/chrome.exe"), \
+             patch("runtime.browser_session._profile_chrome_pids", return_value=[]), \
+             patch("runtime.browser_session.subprocess.Popen", side_effect=[MagicMock(), MagicMock()]), \
+             patch("runtime.browser_session._wait_for_visible_profile_windows", return_value=False), \
+             patch("runtime.browser_session._close_profile_windows", return_value=True) as close_win:
+            hidden_res = browser_session.launch_login_sessions(count=2, detach=True)
+        self.assertFalse(hidden_res["visible"])
+        self.assertFalse(hidden_res["opened"])
+        self.assertEqual(2, close_win.call_count)
+
+        # Case 3: After student logs into both browsers and says `done`, --finish --count 2 closes windows politely & saves both profiles.
+        buf_fin = io.StringIO()
+        with patch("runtime.browser_session._profile_chrome_pids", return_value=[111]), \
+             patch("runtime.browser_session._close_profile_windows", return_value=True) as close_fin, \
+             patch.object(sys, "argv", ["studio.py", "login", "--finish", "--count", "2"]), \
+             contextlib.redirect_stdout(buf_fin):
+            cli.main()
+        fin = json.loads(buf_fin.getvalue())
+        self.assertTrue(fin["saved"])
+        self.assertTrue(fin["secondary_saved"])
+        self.assertEqual(2, close_fin.call_count)
+        saved_cfg = c.read(self.root / ".local/config.json")
+        self.assertIn("flow", saved_cfg["browser"])
+        self.assertIn("vibes", saved_cfg["browser"])
+        self.assertIn("google-ai-studio", saved_cfg["browser"])
+        self.assertIn("vibes_secondary", saved_cfg["browser"])
+        self.assertIs(False, saved_cfg["preferences"]["skip_intro"])
+
+
+if __name__ == "__main__":
+    unittest.main()

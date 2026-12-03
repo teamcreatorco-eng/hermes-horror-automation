@@ -20,6 +20,7 @@ class GalleryFixture:
         c.update(self.path,self.state)
         self.patch = patch.object(gallery,'manifest',return_value=self.current); self.patch.start(); self.addCleanup(self.patch.stop)
         self.projects = patch.object(c,'PROJECTS',self.root); self.projects.start(); self.addCleanup(self.projects.stop)
+        self.local = patch.object(c,'LOCAL',self.root/'.local'); self.local.start(); self.addCleanup(self.local.stop)
 
     def click(self,action,**kwargs):
         defaults = dict(owner='42',user_id='42',chat_id='42',chat_type='private',message_id=10,query_id='q'+action)
@@ -91,6 +92,25 @@ class Picker(GalleryFixture, unittest.TestCase):
         rows=keyboard['inline_keyboard']
         self.assertEqual(['✓ 1','2','✓ 3'],[b['text'] for row in rows[:-1] for b in row])
         self.assertTrue(all(len(b['callback_data'].encode())<=64 for row in rows for b in row))
+
+    def test_regenerate_is_allowed_after_continue_and_clears_scene_vibes_state(self):
+        self.state['gallery']['status'] = 'continued'
+        self.state['selections'] = {'1': {'file': 'v1.mp4'}}
+        self.state['vibes_batches'] = {'1': {'active_batch_id': 'b1'}}
+        self.state['replacement_batches'] = {'1': ['b1']}
+        self.state['reviews'] = {'1': {'b1': {}}}
+        c.update(self.path, self.state)
+        with self.assertRaises(ValueError):
+            gallery.decide(self.path, self.plan, self.state, 'Continue', actor='42', owner='42')
+        res = gallery.decide(self.path, self.plan, self.state, 'Regenerate 1', actor='42', owner='42')
+        self.assertEqual([1], res['regenerate'])
+        saved = c.read(self.path.parent / 'state.json')
+        self.assertNotIn('opening-001', saved['assets'])
+        self.assertNotIn('1', saved['selections'])
+        self.assertNotIn('1', saved['vibes_batches'])
+        self.assertNotIn('1', saved['replacement_batches'])
+        self.assertNotIn('1', saved['reviews'])
+        self.assertEqual('regenerating', saved['gallery']['status'])
 
 
 
@@ -176,6 +196,44 @@ class Publishing(GalleryFixture, unittest.TestCase):
         self.assertEqual(20,checkpoint['controls_message_id']);self.assertEqual('42',checkpoint['owner'])
         gallery.send(self.path,self.plan,self.state,api,'42')
         self.assertEqual(1,api.call.call_count)
+
+    def test_preview_attachment_compresses_png_to_small_jpeg(self):
+        from PIL import Image
+        png_path=self.root/'big.png'
+        Image.new('RGB',(1376,768),color=(12,34,56)).save(png_path,format='PNG')
+        fname,buf=gallery._preview_attachment(png_path,7)
+        self.assertEqual('scene-007.jpg',fname)
+        data=buf.getvalue()
+        self.assertEqual(b'\xff\xd8',data[:2])
+        self.assertLess(len(data),50000)
+        buf.close()
+
+    def test_large_gallery_120_scenes_packs_2x2_labelled_grids_into_3_media_groups(self):
+        from PIL import Image
+        from unittest.mock import Mock
+
+        src_png=self.root/'sample-2k.png'
+        Image.new('RGB',(320,180),color=(40,20,60)).save(src_png,format='PNG')
+        big_plan={'title':'TenMinTest','scenes':[{'scene':i} for i in range(1,121)]}
+        big_current={'id':'b'*64,'title':'TenMinTest','scenes':[{'scene':i,'file':str(src_png)} for i in range(1,121)]}
+        self.state['gallery']={'id':big_current['id'],'status':'prepared','deliveries':{}}
+        c.save(self.path,big_plan)
+        c.update(self.path,self.state)
+
+        def fake_call(method, data=None, files=None):
+            if method == 'sendMediaGroup':
+                return [{'message_id': i + 1} for i in range(len(files or {}))]
+            return {'message_id': 999}
+
+        api=NS(call=Mock(side_effect=fake_call))
+        with patch.object(gallery,'manifest',return_value=big_current):
+            res=gallery.send(self.path,big_plan,self.state,api,'42')
+        self.assertEqual(120,res['scenes_sent'])
+        media_calls=[call for call in api.call.call_args_list if call.args[0]=='sendMediaGroup']
+        msg_calls=[call for call in api.call.call_args_list if call.args[0]=='sendMessage']
+        self.assertEqual(3,len(media_calls))
+        self.assertEqual(1,len(msg_calls))
+        self.assertEqual(30,sum(len(call.args[2]) for call in media_calls))
 
 
 

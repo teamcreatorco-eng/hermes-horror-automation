@@ -14,20 +14,39 @@ def parser():
     p = argparse.ArgumentParser(description='Hermes Horror Automation: project tools, scene gallery and source-preserving editing.')
     sub = p.add_subparsers(dest='command', required=True)
     sub.add_parser('doctor')
-    setup = sub.add_parser('setup'); setup.add_argument('--install-tools', action='store_true')
+    setup = sub.add_parser('setup'); setup.add_argument('--install-tools', action='store_true'); setup.add_argument('--skip-intro', action='store_true')
     intro = sub.add_parser('intro'); intro.add_argument('--file', required=True)
     browser = sub.add_parser('browser-check'); browser.add_argument('--service', choices=c.DOMAINS, required=True); browser.add_argument('--url', required=True); browser.add_argument('--evidence', required=True)
     voices = sub.add_parser('voices'); voices.add_argument('--import-file')
     sub.add_parser('onboarding-status')
+    login = sub.add_parser('login'); login.add_argument('--profile-dir'); login.add_argument('--vibes-only', action='store_true'); login.add_argument('--count', type=int, choices=(1, 2)); login.add_argument('--detach', action='store_true'); login.add_argument('--finish', action='store_true')
     new = sub.add_parser('new'); new.add_argument('--title', required=True); new.add_argument('--duration', type=int)
     new.add_argument('--source', choices=('supplied','scratch'), default='scratch')
     new.add_argument('--request-id')
     resume=sub.add_parser('resume');resume.add_argument('--project',required=True)
-    for name in ('status', 'validate', 'preflight', 'accept-script', 'gallery-prepare', 'gallery-send', 'gallery-decision', 'replacement-batch', 'asset', 'choose-voice', 'review-take', 'select', 'audio', 'ready', 'edit', 'motion-prompt'):
+    for name in ('status', 'validate', 'preflight', 'draft-options', 'build-storyboard', 'accept-script', 'append-scenes', 'flow', 'gallery-prepare', 'gallery-send', 'gallery-decision', 'vibes', 'tts', 'replacement-batch', 'asset', 'choose-voice', 'review-take', 'select', 'audio', 'ready', 'edit', 'motion-prompt'):
         sp = sub.add_parser(name); sp.add_argument('--project', '--plan', help='Plan path or project directory; defaults to the saved current project')
+        if name == 'draft-options':
+            sp.add_argument('--concept', default='', help='Optional premise or theme for story drafting')
+        if name == 'build-storyboard':
+            sp.add_argument('--source', choices=('supplied', 'option-a', 'option-b'), required=True)
+        if name == 'flow':
+            sp.add_argument('--no-gallery', action='store_true')
+        if name == 'vibes':
+            sp.add_argument('--gap', type=float, default=60.0, help='Minimum seconds between Vibes submissions per account (default: 60s)')
+            sp.add_argument('--in-flight', type=int, default=2, help='Maximum concurrent active Vibes batches per account (default: 2)')
+            sp.add_argument('--second-profile', help='Optional secondary Chrome profile directory for 2x Vibes speed (defaults to .local/chrome-profile-2 if initialized)')
+            sp.add_argument('--no-second-profile', action='store_true', help='Disable automatic secondary Chrome Vibes profile')
+        if name == 'tts':
+            sp.add_argument('--provider', choices=c.PROVIDERS)
+            sp.add_argument('--voice')
+            sp.add_argument('--direction')
         if name in ('status', 'validate', 'preflight'):
             sp.add_argument('--json', action='store_true', help=argparse.SUPPRESS)
         if name == 'accept-script': sp.add_argument('--source', choices=('supplied','option-a','option-b'), required=True)
+        if name == 'append-scenes':
+            sp.add_argument('--chunk', required=True, help='JSON file with script/scenes (and optional review_scenes) chunk')
+            sp.add_argument('--option', choices=('option-a', 'option-b'), help='Script option slot whose combined text should stay synced')
         if name == 'gallery-decision':
             sp.add_argument('--text', required=True); sp.add_argument('--chat-id', required=True)
         if name == 'replacement-batch':
@@ -57,7 +76,103 @@ def emit(value):
     print(json.dumps(value, ensure_ascii=False, indent=2))
 
 
+def _append_scene_chunk(path, plan, state, chunk_path, option_id=None):
+    """Append consecutive script/scene (and optional semantic-review) chunks into an unapproved plan."""
+    c.need(state.get('approval', {}).get('plan_sha256') != c.plan_hash(plan), 'Cannot append scenes after plan approval')
+    chunk = c.read(Path(chunk_path).expanduser().resolve())
+    c.need(isinstance(chunk, dict), 'Chunk file must contain a JSON object')
+    script_chunk = chunk.get('script')
+    scene_chunk = chunk.get('scenes')
+    c.need(
+        isinstance(script_chunk, list) and isinstance(scene_chunk, list) and scene_chunk,
+        'Chunk JSON must contain non-empty script and scenes lists',
+    )
+    c.need(len(script_chunk) == len(scene_chunk), 'Chunk script and scenes lengths must match')
+    existing_script = plan.setdefault('script', [])
+    existing_scenes = plan.setdefault('scenes', [])
+    c.need(len(existing_script) == len(existing_scenes), 'Existing plan script and scenes counts mismatch')
+    next_num = (existing_scenes[-1]['scene'] + 1) if existing_scenes else 1
+    expected_nums = list(range(next_num, next_num + len(scene_chunk)))
+    c.need([row.get('scene') for row in script_chunk] == expected_nums, f'Chunk script scenes must be numbered {expected_nums[0]}..{expected_nums[-1]}')
+    c.need([row.get('scene') for row in scene_chunk] == expected_nums, f'Chunk scenes must be numbered {expected_nums[0]}..{expected_nums[-1]}')
+    old_script_snapshot = list(existing_script)
+    existing_script.extend(script_chunk)
+    existing_scenes.extend(scene_chunk)
+    options = plan.get('script_options') or []
+    full_option_text = ' '.join(' '.join(str(row.get('text') or '').split()) for row in existing_script)
+    target_opt = None
+    if option_id:
+        opt_index = {'option-a': 0, 'option-b': 1}.get(option_id)
+        if opt_index is not None and opt_index < len(options):
+            target_opt = options[opt_index]
+    elif len(options) == 1:
+        target_opt = options[0]
+    elif options and old_script_snapshot:
+        for opt in options:
+            if c.script_matches(str(opt.get('text') or ''), old_script_snapshot):
+                target_opt = opt
+                break
+    if isinstance(target_opt, dict):
+        target_opt['text'] = full_option_text
+    c.validate(plan)
+    c.save(path, plan)
+    new_hash = c.plan_hash(plan)
+    review_chunk = chunk.get('review_scenes')
+    if isinstance(review_chunk, list) and review_chunk:
+        c.need([row.get('scene') for row in review_chunk] == expected_nums, f'Chunk review_scenes must be numbered {expected_nums[0]}..{expected_nums[-1]}')
+        review_path = path.parent / 'semantic-review.json'
+        review_doc = c.read(review_path) if review_path.exists() else {}
+        if not isinstance(review_doc, dict):
+            review_doc = {}
+        prior_reviews = [r for r in (review_doc.get('scenes') or []) if isinstance(r, dict) and isinstance(r.get('scene'), int) and r['scene'] < next_num]
+        prior_reviews.extend(review_chunk)
+        review_doc['plan_sha256'] = new_hash
+        review_doc['scenes'] = prior_reviews
+        c.save(review_path, review_doc)
+    from runtime.plan_checks import duration_requirements
+    req = duration_requirements(plan)
+    total_words = sum(len((row.get('text') or '').split()) for row in existing_script)
+    return {
+        'appended_scenes': len(scene_chunk),
+        'total_scenes': len(existing_scenes),
+        'total_words': total_words,
+        'plan_sha256': new_hash,
+        'duration_requirements': {'min_scenes': req[0], 'min_words': req[1]} if req else None,
+    }
+
+
+DEFAULT_AI_STUDIO_VOICES = [
+    {'id': name, 'name': name}
+    for name in ('Enzo', 'Riko', 'Sami', 'Zali', 'Achird', 'Zubenelgenubi')
+]
+
+
+def _seed_default_config(cfg, *, skip_intro=False, refresh_voices=False):
+    """Populate safe first-run audio/intro defaults on .local/config.json without clobbering user choices."""
+    prefs = cfg.setdefault('preferences', {})
+    prefs.setdefault('audio_provider', 'google-ai-studio')
+    prefs.setdefault('voices', {}).setdefault('NARRATOR', {'provider': 'google-ai-studio', 'id': 'Riko', 'name': 'Riko'})
+    if skip_intro and not cfg.get('intro') and 'skip_intro' not in prefs:
+        prefs['skip_intro'] = True
+    if refresh_voices:
+        voices = cfg.setdefault('voices', {})
+        existing = voices.get('google-ai-studio') or {}
+        if not c.recent(existing.get('observed_at')):
+            voices['google-ai-studio'] = {
+                'provider': 'google-ai-studio',
+                'observed_at': c.now(),
+                'account_scope': 'selected-chrome-profile',
+                'partial': True,
+                'voices': list(DEFAULT_AI_STUDIO_VOICES),
+            }
+    return cfg
+
+
 def doctor():
+    import importlib.util
+    from runtime.settings import credentials
+
+    creds = credentials()
     versions = {}
     for name in ('ffmpeg', 'ffprobe'):
         tool = c.binary(name)
@@ -65,8 +180,25 @@ def doctor():
     c.LOCAL.mkdir(exist_ok=True)
     probe = c.LOCAL / '.write-probe'
     probe.write_text('ok', encoding='utf-8'); probe.unlink()
-    return {'python': platform.python_version(), 'python_supported': (3,11) <= sys.version_info[:2] < (3,14), 'local_files_writable': True,
-            'tools': versions, 'node_available': bool(shutil.which('node')), 'browser_access': 'Agent must verify through host browser tools; process detection cannot prove access.', 'required_keys':['NVIDIA_API_KEY','TELEGRAM_BOT_TOKEN']}
+    return {
+        'python': platform.python_version(),
+        'python_supported': (3, 11) <= sys.version_info[:2] < (3, 14),
+        'local_files_writable': True,
+        'tools': versions,
+        'playwright_installed': importlib.util.find_spec('playwright') is not None,
+        'chrome_profile': str(c.LOCAL / 'chrome-profile'),
+        'chrome_profile_ready': (c.LOCAL / 'chrome-profile').is_dir(),
+        'vibes_second_profile': str(c.LOCAL / 'chrome-profile-2'),
+        'vibes_second_profile_ready': ((c.LOCAL / 'chrome-profile-2' / 'Default').is_dir() or (c.LOCAL / 'chrome-profile-2' / 'Local State').is_file()),
+        'env_exists': (c.ROOT / '.env').is_file(),
+        'nvidia_key_configured': bool((creds.get('NVIDIA_API_KEY') or '').strip()),
+        'gemini_key_configured': bool((creds.get('GEMINI_API_KEY') or '').strip()),
+        'telegram_token_configured': bool((creds.get('TELEGRAM_BOT_TOKEN') or '').strip()),
+        'telegram_owner_paired': str(creds.get('TELEGRAM_ALLOWED_USERS', '')).strip().isdigit(),
+        'hermes_configured': (c.LOCAL / 'hermes-home/config.yaml').is_file(),
+        'onboarding_blockers': c.onboarding_errors(),
+        'required_keys': ['NVIDIA_API_KEY', 'TELEGRAM_BOT_TOKEN'],
+    }
 
 
 def main():
@@ -77,7 +209,10 @@ def main():
         if command in ('doctor', 'setup'):
             if command == 'setup':
                 c.LOCAL.mkdir(exist_ok=True); c.PROJECTS.mkdir(exist_ok=True)
-                if not (c.LOCAL/'config.json').exists(): c.save(c.LOCAL/'config.json', c.config())
+                cfg = c.config()
+                _seed_default_config(cfg, skip_intro=bool(getattr(args, 'skip_intro', False)))
+                if not (c.LOCAL/'config.json').exists() or getattr(args, 'skip_intro', False):
+                    c.save(c.LOCAL/'config.json', cfg)
                 if args.install_tools and not all(c.binary(n) for n in ('ffmpeg', 'ffprobe')):
                     if platform.system() == 'Windows' and shutil.which('winget'):
                         # No silent agreement acceptance or elevation flags.
@@ -97,6 +232,7 @@ def main():
             out.parent.mkdir(parents=True, exist_ok=True)
             if not out.exists(): shutil.copy2(src, out)
             cfg = c.config(); cfg['intro'] = {'file': out.relative_to(c.LOCAL).as_posix(), 'sha256': c.digest(out), 'duration_seconds': duration}
+            cfg.setdefault('preferences', {})['skip_intro'] = False
             c.save(c.LOCAL/'config.json', cfg); emit(cfg['intro']); return
         if command == 'browser-check':
             c.valid_url(args.url, args.service); c.text(args.evidence, 'browser evidence')
@@ -122,6 +258,41 @@ def main():
         if command == 'onboarding-status':
             errors = c.onboarding_errors(); emit({'ready': not errors, 'blockers': errors})
             c.need(not errors, 'Onboarding incomplete'); return
+        if command == 'login':
+            from runtime.browser_session import finish_login_sessions, launch_login_sessions
+            if args.finish:
+                result = finish_login_sessions(count=args.count, profile_dir=args.profile_dir, vibes_only=args.vibes_only)
+            elif args.detach:
+                result = launch_login_sessions(count=(args.count or 1), profile_dir=args.profile_dir, vibes_only=args.vibes_only, detach=True)
+                emit(result); return
+            else:
+                result = launch_login_sessions(count=(args.count or 1), profile_dir=args.profile_dir, vibes_only=args.vibes_only, detach=False)
+
+            cfg = c.config()
+            if result.get('is_secondary') or (args.vibes_only and not result.get('secondary_saved')):
+                sec_prof = str(Path(result.get('primary_profile') or result.get('profile')).resolve())
+                key = 'vibes_secondary' if result.get('is_secondary') else 'vibes'
+                cfg.setdefault('browser', {})[key] = {
+                    'url': 'https://vibes.ai/',
+                    'profile': sec_prof,
+                    'evidence': f'Persistent {sec_prof} Vibes login session',
+                    'observed_at': c.now(),
+                }
+            else:
+                for service, url in (('flow', 'https://flow.google.com/'), ('vibes', 'https://vibes.ai/'), ('google-ai-studio', 'https://aistudio.google.com/generate-speech')):
+                    cfg.setdefault('browser', {})[service] = {'url': url, 'evidence': 'Persistent .local/chrome-profile login session', 'observed_at': c.now()}
+                if result.get('secondary_saved') and result.get('secondary_profile'):
+                    sec_prof = str(Path(result['secondary_profile']).resolve())
+                    cfg.setdefault('browser', {})['vibes_secondary'] = {
+                        'url': 'https://vibes.ai/',
+                        'profile': sec_prof,
+                        'evidence': f'Persistent {sec_prof} Vibes login session',
+                        'observed_at': c.now(),
+                    }
+                _seed_default_config(cfg, skip_intro=True, refresh_voices=True)
+            c.save(c.LOCAL/'config.json', cfg)
+            result['onboarding_blockers'] = c.onboarding_errors()
+            emit(result); return
         if command == 'new':
             duration = None if args.source == 'supplied' else args.duration
             c.need(args.source == 'supplied' or (duration is not None and 15 <= duration <= 3600), 'For a scratch story, ask duration first and pass --duration in seconds')
@@ -148,16 +319,69 @@ def main():
             try: c.ready(path, plan, state); next_step = 'Ready to edit or inspect saved delivery'
             except (ValueError, KeyError, TypeError) as error: next_step = str(error)
             emit({'project': str(path), 'next': next_step, 'approval_current': state.get('approval', {}).get('plan_sha256') == c.plan_hash(plan), 'delivery': state.get('delivery')}); return
+        if command == 'draft-options':
+            from runtime.storyboard_builder import draft_story_options
+            emit(draft_story_options(path, concept=args.concept or '')); return
+        if command == 'build-storyboard':
+            from runtime.storyboard_builder import build_storyboard
+            from runtime.run_lifecycle import require_active
+            emit(build_storyboard(path, source=args.source, check_active_fn=require_active)); return
+        if command == 'append-scenes':
+            emit(_append_scene_chunk(path, plan, state, args.chunk, getattr(args, 'option', None))); return
         c.validate(plan)
-        if command == 'validate': emit({'valid': True, 'scenes': len(plan['scenes']), 'semantic_review': 'Agent must check Hindi/action/continuity before approval'}); return
+        if command == 'validate':
+            from runtime.plan_checks import duration_requirements
+            req = duration_requirements(plan)
+            total_words = sum(len((row.get('text') or '').split()) for row in plan.get('script', []))
+            emit({
+                'valid': True,
+                'plan_sha256': c.plan_hash(plan),
+                'scenes': len(plan['scenes']),
+                'words': total_words,
+                'duration_requirements': {'min_scenes': req[0], 'min_words': req[1]} if req else None,
+                'semantic_review': 'Agent must check Hindi/action/continuity before approval',
+            }); return
         if command == 'preflight':
             emit({'project': str(path), 'target_seconds': plan['target_seconds'],
                   'approval_current': state.get('approval', {}).get('plan_sha256') == c.plan_hash(plan),
                   'onboarding_blockers': c.onboarding_errors()}); return
         if command == 'accept-script':
+            from runtime.plan_checks import duration_requirements
+            req = duration_requirements(plan)
+            if args.source != 'supplied' and req:
+                min_scenes, min_words = req
+                actual_scenes = len(plan.get('scenes', []))
+                actual_words = sum(len((row.get('text') or '').split()) for row in plan.get('script', []))
+                c.need(
+                    actual_scenes >= min_scenes,
+                    f"Target duration is {plan['target_seconds']}s (~5s per Vibes clip), requiring at least {min_scenes} scenes (got {actual_scenes}). Expand script or append chunks with `studio.py append-scenes`.",
+                )
+                c.need(
+                    actual_words >= min_words,
+                    f"Target duration is {plan['target_seconds']}s, requiring at least {min_words} Hindi words (got {actual_words}). Expand narration cleanly before accept-script.",
+                )
             c.accept_plan(plan,state,args.source)
             c.update(path, state); emit({'accepted_script':args.source}); return
         c.approved(plan, state)
+        if command == 'flow':
+            from runtime.flow_runner import run_flow
+            emit(run_flow(path, send_gallery=not args.no_gallery)); return
+        if command == 'vibes':
+            from runtime.vibes_runner import run_vibes
+            secondary = False if args.no_second_profile else args.second_profile
+            emit(run_vibes(
+                path,
+                submit_gap_seconds=args.gap,
+                max_in_flight=args.in_flight,
+                secondary_profile_dir=secondary,
+            )); return
+        if command == 'tts':
+            from runtime.tts_runner import run_tts
+            kwargs = {}
+            if args.provider: kwargs['provider'] = args.provider
+            if args.voice: kwargs['voice_name'] = args.voice
+            if args.direction: kwargs['voice_direction'] = args.direction
+            emit(run_tts(path, **kwargs)); return
         current = c.plan_hash(plan)
         if command.startswith('gallery-'):
             from . import gallery
@@ -267,11 +491,9 @@ def main():
         elif command == 'select':
             c.line_for(plan, args.scene)
             reviews = state.get('reviews', {}).get(str(args.scene), {}).get(args.batch, {})
-            c.need(set(reviews) == {'1', '2', '3', '4'} and all(r.get('plan_sha256') == current for r in reviews.values()), 'Review all four current alternatives first')
             inputs = c.input_fingerprint(path, plan, state, args.scene)
-            c.need(all(r.get('input_sha256') == inputs for r in reviews.values()), 'Take reviews are stale after an input image change')
+            c.validate_vibes_batch_reviews(args.scene, reviews, current, inputs)
             selected = reviews[str(args.take)]; c.need(selected['verdict'] == 'pass', 'Cannot select a rejected take')
-            c.need(len({r['url'] for r in reviews.values()}) == 4, 'Four reviews must refer to four distinct takes')
             c.media(args.file, 'video')
             item = c.import_file(path, args.file, 'videos', f'scene-{args.scene:03}-take-{args.take}')
             item.update(batch=args.batch, take=args.take, source_url=selected['url'], review_sha256=c.plan_hash(selected), plan_sha256=current)

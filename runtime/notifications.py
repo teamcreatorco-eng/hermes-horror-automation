@@ -1,4 +1,4 @@
-"""Send only brief deduplicated milestones or actionable errors to the bound owner."""
+"""Send deduplicated milestones, clickable story options, single-message live progress, or actionable errors."""
 import argparse
 import json
 from pathlib import Path
@@ -7,12 +7,165 @@ import sys
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
+from runtime import operation_store as store
+from runtime import settings as _settings
 from runtime.settings import credentials
 from runtime.telegram_api import Telegram
 from studio import core as c
 
+_SECRET_RE=re.compile(r'nvapi-|\b\d{8,12}:[A-Za-z0-9_-]{25,}|gh[opusr]_[A-Za-z0-9]{20,}|https?://\S+[?&](?:token|key|secret)=',re.I)
 
-def notify(kind, *, project=None, stage=None, message=None, fix=None):
+_DEFAULT_STAGE_TEXT={
+    'storyboard':'Generating a storyboard...',
+    'images':'Starting image generation...',
+    'videos':'Animating scenes...',
+    'audio':'Generating voiceover...',
+    'edit':'Assembling final video...',
+}
+
+
+_ORIG_CREDENTIALS=credentials
+
+
+def _effective_credentials():
+    if (credentials is not _ORIG_CREDENTIALS) or (_settings.credentials is not _ORIG_CREDENTIALS) or (
+        Path(c.ROOT).resolve()==Path(_settings.ROOT).resolve() and Path(c.LOCAL).resolve()==Path(_settings.LOCAL).resolve()
+    ):
+        return _settings.credentials() if _settings.credentials is not _ORIG_CREDENTIALS else credentials()
+    values=_settings.read_env(Path(c.ROOT)/'.env')
+    values.update(_settings.read_env(Path(c.LOCAL)/'hermes-home/.env'))
+    return values
+
+
+def _telegram_target(*,required=False):
+    secrets=_effective_credentials()
+    token=(secrets.get('TELEGRAM_BOT_TOKEN') or '').strip()
+    owner=(secrets.get('TELEGRAM_ALLOWED_USERS') or '').strip()
+    if required:
+        c.need(owner.isdigit(),'Bind the Telegram owner first')
+        c.need(':' in token,'Set TELEGRAM_BOT_TOKEN in the local .env')
+    elif not token or ':' not in token or not owner.isdigit():
+        return None,None
+    return Telegram(token),owner
+
+
+class LiveProgress:
+    """Single-message in-place Telegram progress ticker persisted in project progress.json."""
+
+    def __init__(self,project,stage_key,*,enabled=True):
+        self.project=Path(project)
+        self.stage_key=stage_key
+        self.enabled=bool(enabled)
+        self.progress_file=self.project.parent/'progress.json'
+        self._last_text=''
+        self._message_id=None
+        self._disabled_error=False
+
+    def update(self,text,*,force=False):
+        if not self.enabled or self._disabled_error:
+            return False
+        clean=' '.join(str(text or '').split())
+        if not clean or (not force and clean==self._last_text):
+            return False
+        api,owner=_telegram_target(required=False)
+        if api is None:
+            return False
+        try:
+            data=c.read(self.progress_file) if self.progress_file.exists() else {}
+            live=data.setdefault('live',{})
+            slot=live.get(self.stage_key) or {}
+            msg_id=slot.get('message_id') or self._message_id
+            if not force and clean==slot.get('last_text'):
+                self._last_text=clean
+                self._message_id=msg_id
+                return False
+            if msg_id:
+                try:
+                    api.call('editMessageText',{'chat_id':owner,'message_id':int(msg_id),'text':clean})
+                except Exception as exc:
+                    if 'message is not modified' in str(exc).lower():
+                        self._last_text=clean
+                        return False
+                    raise
+            else:
+                resp=api.call('sendMessage',{'chat_id':owner,'text':clean})
+                msg_id=resp.get('message_id')
+            self._last_text=clean
+            self._message_id=msg_id
+            live[self.stage_key]={'message_id':msg_id,'last_text':clean,'at':c.now()}
+            store.save(self.progress_file,data)
+            return True
+        except Exception:
+            return False
+
+
+def stage_notice(project,stage_name,text=None):
+    """Best-effort deduplicated stage update (or quiet no-op if Telegram is unconfigured)."""
+    path,plan,_=c.project(project)
+    from runtime.run_lifecycle import require_active
+    require_active(path)
+    msg=(text or _DEFAULT_STAGE_TEXT.get(stage_name) or '').strip()
+    c.need(msg,'Provide stage name or text')
+    c.need(not _SECRET_RE.search(msg),'Remove credentials from stage notice')
+    api,owner=_telegram_target(required=False)
+    if api is None:
+        return {'sent':False,'stage':stage_name}
+    progress_file=path.parent/'progress.json'
+    data=c.read(progress_file) if progress_file.exists() else {}
+    announced=data.setdefault('stages',{})
+    event_key=f'{stage_name}:{c.plan_hash(msg)}'
+    if event_key in announced:
+        return {'sent':False,'duplicate':True}
+    try:
+        resp=api.call('sendMessage',{'chat_id':owner,'text':msg})
+        announced[event_key]={'message_id':resp.get('message_id'),'at':c.now()}
+        store.save(progress_file,data)
+        return {'sent':True,'stage':stage_name,'message_id':resp.get('message_id')}
+    except Exception:
+        return {'sent':False,'stage':stage_name}
+
+
+def notify_options(project,*,option1_title=None,option1_text=None,option2_title=None,option2_text=None):
+    """Send Story Option 1 and Option 2 with clickable Pick buttons."""
+    path,plan,_=c.project(project)
+    from runtime.run_lifecycle import require_active
+    require_active(path)
+    opts=plan.get('script_options') or []
+    def _pick(idx,title,body):
+        raw=opts[idx] if idx<len(opts) else {}
+        if isinstance(raw,dict):
+            title=title or raw.get('title') or f'Option {idx+1}'
+            if not body:
+                summary_txt=str(raw.get('summary') or raw.get('hook') or raw.get('logline') or '').strip()
+                full_txt=str(raw.get('text') or '').strip()
+                if summary_txt and full_txt and full_txt!=summary_txt:
+                    preview=full_txt if len(full_txt)<=450 else full_txt[:447].rstrip()+'...'
+                    body=f'{summary_txt}\n{preview}'
+                else:
+                    body=summary_txt or full_txt
+        elif isinstance(raw,str):
+            title=title or f'Option {idx+1}'
+            body=body or raw
+        c.need(isinstance(body,str) and body.strip(),f'Provide option {idx+1} summary text or populate plan.script_options')
+        return str(title or f'Option {idx+1}').strip(),body.strip()
+    t1,b1=_pick(0,option1_title,option1_text)
+    t2,b2=_pick(1,option2_title,option2_text)
+    combined=f'{t1}\n{b1}\n{t2}\n{b2}'
+    c.need(not _SECRET_RE.search(combined),'Remove credentials from story option text')
+    from runtime import intake_callbacks
+    return intake_callbacks.send_story_options_card(path,t1,b1,t2,b2)
+
+
+def notify(kind, *, project=None, stage=None, name=None, text=None,
+           option1_title=None, option1_text=None, option2_title=None, option2_text=None,
+           message=None, fix=None):
+    if kind=='stage':
+        c.need(project,'Stage notice requires --project')
+        return stage_notice(project,name,text=text)
+    if kind=='options':
+        c.need(project,'Options menu requires --project')
+        return notify_options(project,option1_title=option1_title,option1_text=option1_text,
+                              option2_title=option2_title,option2_text=option2_text)
     if project:
         path,plan,state=c.project(project)
         from runtime.run_lifecycle import require_active
@@ -32,9 +185,7 @@ def notify(kind, *, project=None, stage=None, message=None, fix=None):
                 c.need(item.get('plan_sha256')==c.plan_hash(plan),'Finish selecting all current videos before announcing completion')
                 reviews=state.get('reviews',{}).get(number,{}).get(item.get('batch'),{})
                 fingerprint=c.input_fingerprint(path,plan,state,scene['scene'])
-                c.need(set(reviews)=={'1','2','3','4'},'Finish all four take reviews before announcing completion')
-                c.need(all(r.get('plan_sha256')==c.plan_hash(plan) and r.get('input_sha256')==fingerprint for r in reviews.values()),'Take reviews are stale after a plan/image change')
-                c.need(len({r.get('url') for r in reviews.values()})==4,'Take reviews must identify four distinct videos')
+                c.validate_vibes_batch_reviews(number,reviews,c.plan_hash(plan),fingerprint)
                 take=reviews.get(str(item.get('take')), {})
                 c.need(take.get('verdict')=='pass' and item.get('review_sha256')==c.plan_hash(take) and item.get('source_url')==take.get('url'),'Selected take no longer matches a passing review')
                 c.checked_file(path,item)
@@ -50,9 +201,9 @@ def notify(kind, *, project=None, stage=None, message=None, fix=None):
         message=' '.join(message.split());fix=' '.join(fix.split())
         c.need(len(message)<=240 and len(fix)<=240,'Keep the error and fix brief, at most 240 characters each')
         text='Error: '+message+'\nFix: '+fix
-        c.need(not re.search(r'nvapi-|\b\d{8,12}:[A-Za-z0-9_-]{25,}|gh[opusr]_[A-Za-z0-9]{20,}|https?://\S+[?&](?:token|key|secret)=',text,re.I),'Remove credentials and credential-bearing URLs from the error message')
+        c.need(not _SECRET_RE.search(text),'Remove credentials and credential-bearing URLs from the error message')
         event={'error':message,'fix':fix}
-    secrets=credentials();owner=secrets.get('TELEGRAM_ALLOWED_USERS','')
+    secrets=_effective_credentials();owner=secrets.get('TELEGRAM_ALLOWED_USERS','')
     c.need(owner.isdigit(),'Bind the Telegram owner first')
     event['owner']=owner;key=c.plan_hash(event)
     saved=c.read(ledger) if ledger.exists() else {'sent':{}}
@@ -64,8 +215,13 @@ def notify(kind, *, project=None, stage=None, message=None, fix=None):
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('kind',choices=['milestone','error']);parser.add_argument('--project')
-    parser.add_argument('--stage',choices=['videos','audio']);parser.add_argument('--message');parser.add_argument('--fix')
+    parser.add_argument('kind',choices=['milestone','error','stage','options']);parser.add_argument('--project')
+    parser.add_argument('--stage',choices=['videos','audio'])
+    parser.add_argument('--name',choices=['storyboard','images','videos','audio','edit'])
+    parser.add_argument('--text')
+    parser.add_argument('--option1-title');parser.add_argument('--option1-text')
+    parser.add_argument('--option2-title');parser.add_argument('--option2-text')
+    parser.add_argument('--message');parser.add_argument('--fix')
     args=parser.parse_args()
     try:print(json.dumps(notify(**vars(args))))
     except (RuntimeError,ValueError,KeyError,OSError):

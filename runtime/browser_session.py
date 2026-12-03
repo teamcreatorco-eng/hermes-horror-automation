@@ -1,0 +1,715 @@
+"""Persistent Playwright browser profile launcher and login session helper."""
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+from studio import core as c
+from runtime import ui_selectors as selectors
+from runtime.settings import credentials
+
+
+def default_profile_dir() -> Path:
+    """Return this clone's isolated persistent Chrome profile directory."""
+    return c.LOCAL / "chrome-profile"
+
+
+def default_secondary_profile_dir() -> Path:
+    """Return the optional secondary persistent Chrome profile directory for dual-account Vibes."""
+    return c.LOCAL / "chrome-profile-2"
+
+
+def detect_secondary_profile(primary: Path | str | None = None) -> Path | None:
+    """Return initialized secondary Chrome profile path if present and distinct from primary."""
+    primary_resolved = Path(primary or default_profile_dir()).expanduser().resolve()
+    cand = default_secondary_profile_dir().expanduser().resolve()
+    if cand == primary_resolved or not cand.is_dir():
+        return None
+    if (cand / "Default").is_dir() or (cand / "Local State").is_file():
+        return cand
+    return None
+
+
+def default_download_dir() -> Path:
+    """Return the configured browser download folder or an isolated local folder."""
+    configured = os.environ.get("HERMES_FLOW_DOWNLOAD_DIR") or credentials().get("HERMES_FLOW_DOWNLOAD_DIR")
+    if configured:
+        return Path(configured).expanduser().resolve()
+    return (c.LOCAL / "downloads").resolve()
+
+
+def _profile_in_use_error(error: Exception) -> bool:
+    return bool(re.search(r"profile.*in use|ProcessSingleton|Opening in existing browser session", str(error), re.I))
+
+
+def _missing_browser_error(error: Exception) -> bool:
+    return bool(re.search(r"distribution.*not found|Executable doesn't exist|not found|Failed to launch", str(error), re.I))
+
+
+def launch_profile(
+    playwright,
+    profile_dir: Path | str | None = None,
+    *,
+    headless: bool = False,
+    download_dir: Path | str | None = None,
+    channel: str | None = "chrome",
+    install_on_missing: bool = True,
+):
+    """Launch a persistent Chromium/Chrome context without touching user profiles or lock files."""
+    profile = Path(profile_dir or default_profile_dir()).expanduser().resolve()
+    profile.mkdir(parents=True, exist_ok=True)
+    downloads = Path(download_dir or default_download_dir()).expanduser().resolve()
+    downloads.mkdir(parents=True, exist_ok=True)
+    options = {
+        "headless": headless,
+        "accept_downloads": True,
+        "downloads_path": str(downloads),
+    }
+    try:
+        kwargs = {**options, **({"channel": channel} if channel else {})}
+        return playwright.chromium.launch_persistent_context(str(profile), **kwargs)
+    except Exception as error:
+        if _profile_in_use_error(error):
+            raise RuntimeError(
+                f"Chrome is already using the automation profile {profile}. "
+                "Close only that profile's windows, then resume the same project. "
+                "Your ordinary Chrome profile does not need to be closed."
+            ) from None
+        if not _missing_browser_error(error):
+            raise
+        if channel:
+            try:
+                return playwright.chromium.launch_persistent_context(str(profile), **options)
+            except Exception as fallback_error:
+                if _profile_in_use_error(fallback_error):
+                    raise RuntimeError(
+                        f"Chrome is already using the automation profile {profile}. "
+                        "Close only that profile's windows, then resume the same project."
+                    ) from None
+                if not install_on_missing or not _missing_browser_error(fallback_error):
+                    raise
+        elif not install_on_missing:
+            raise
+        result = subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=False)
+        if result.returncode != 0:
+            raise RuntimeError("Playwright Chromium installation failed.") from None
+        return playwright.chromium.launch_persistent_context(str(profile), **options)
+
+
+def _cdp_state_path(profile: Path) -> Path:
+    return profile / ".cdp.json"
+
+
+def _cdp_is_alive(port: int) -> bool:
+    if not port or port <= 0:
+        return False
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=0.8) as resp:
+            return resp.status == 200
+    except Exception:
+        return False
+
+
+_PORT_LOCK = threading.Lock()
+
+
+def _free_local_port() -> int:
+    with _PORT_LOCK:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return int(sock.getsockname()[1])
+
+
+def _configure_download_preference(profile: Path, downloads: Path) -> None:
+    """Point stock Chrome default downloads directory to downloads when profile is idle."""
+    pref_file = profile / "Default" / "Preferences"
+    try:
+        pref_file.parent.mkdir(parents=True, exist_ok=True)
+        data = json.loads(pref_file.read_text(encoding="utf-8")) if pref_file.exists() else {}
+        if not isinstance(data, dict):
+            data = {}
+        dl_section = data.setdefault("download", {})
+        if isinstance(dl_section, dict):
+            dl_section["default_directory"] = str(downloads)
+            dl_section["prompt_for_download"] = False
+        save_section = data.setdefault("savefile", {})
+        if isinstance(save_section, dict):
+            save_section["default_directory"] = str(downloads)
+        pref_file.write_text(json.dumps(data), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _close_cdp_browser(context, cdp_file: Path, pid: int | None) -> None:
+    """Close CDP-managed Chrome cleanly on stage completion and remove its session marker."""
+    closed = False
+    try:
+        pages = list(context.pages)
+        if pages:
+            session = context.new_cdp_session(pages[0])
+            session.send("Browser.close")
+            closed = True
+    except Exception:
+        pass
+    if pid:
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            try:
+                import psutil
+                if not psutil.pid_exists(pid):
+                    break
+            except Exception:
+                break
+            time.sleep(0.15)
+        if not closed:
+            try:
+                import psutil
+                psutil.Process(pid).terminate()
+            except Exception:
+                pass
+    try:
+        cdp_file.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def select_page(context, host_hints: tuple[str, ...] = ()):
+    """Reuse an open tab matching host_hints when reconnecting after a kept-open failure."""
+    pages = list(getattr(context, "pages", []) or [])
+    for page in pages:
+        url = str(getattr(page, "url", "") or "").casefold()
+        if host_hints and any(h.casefold() in url for h in host_hints):
+            return page
+    return pages[0] if pages else context.new_page()
+
+
+def _windows_visible_popen_kwargs(*, new_group: bool = False) -> dict:
+    """Return Popen kwargs ensuring stock Chrome starts visible even from CREATE_NO_WINDOW parents."""
+    if os.name != "nt":
+        return {"start_new_session": True} if new_group else {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 1  # SW_SHOWNORMAL
+    kwargs: dict = {"startupinfo": si}
+    if new_group:
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    return kwargs
+
+
+def _enum_profile_chrome_windows(profile: Path) -> list[int]:
+    """Return top-level visible or minimized Chrome window handles owned by profile."""
+    if os.name != "nt":
+        return []
+    pids = set(_profile_chrome_pids(profile))
+    if not pids:
+        return []
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        hwnds: list[int] = []
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+        def _enum_cb(hwnd, _lparam):
+            wpid = ctypes.c_uint32()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+            if wpid.value not in pids:
+                return True
+            if not (user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd)):
+                return True
+            if user32.GetWindowTextLengthW(hwnd) <= 0:
+                return True
+            cls_buf = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(hwnd, cls_buf, 64)
+            if not cls_buf.value.startswith("Chrome_WidgetWin"):
+                return True
+            hwnds.append(int(hwnd))
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
+        return hwnds
+    except Exception:
+        return []
+
+
+def _close_profile_windows(profile: Path, timeout: float = 8.0) -> bool:
+    """Politely ask Chrome windows for profile to close via WM_CLOSE so cookies flush cleanly."""
+    if not _profile_chrome_pids(profile):
+        return True
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        sent: set[int] = set()
+        deadline = time.monotonic() + max(0.5, float(timeout))
+        while time.monotonic() < deadline:
+            if not _profile_chrome_pids(profile):
+                return True
+            for hwnd in _enum_profile_chrome_windows(profile):
+                if hwnd not in sent:
+                    user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+                    sent.add(hwnd)
+            time.sleep(0.25)
+    except Exception:
+        return not _profile_chrome_pids(profile)
+    return not _profile_chrome_pids(profile)
+
+
+def _surface_profile_window(profile: Path, context=None) -> int:
+    """Restore and surface any automation Chrome window belonging to profile on desktop."""
+    if context is not None:
+        try:
+            pages = list(getattr(context, "pages", []) or [])
+            if pages:
+                pages[-1].bring_to_front()
+        except Exception:
+            pass
+    hwnds = _enum_profile_chrome_windows(profile)
+    if not hwnds or os.name != "nt":
+        return 0
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        for hwnd in hwnds:
+            user32.ShowWindow(hwnd, 9 if user32.IsIconic(hwnd) else 5)
+            user32.BringWindowToTop(hwnd)
+            try:
+                user32.SwitchToThisWindow(hwnd, True)
+            except Exception:
+                pass
+        return len(hwnds)
+    except Exception:
+        return 0
+
+
+@contextmanager
+def open_session(
+    profile_dir: Path | str | None = None,
+    *,
+    headless: bool = False,
+    download_dir: Path | str | None = None,
+    keep_open_on_error: bool | None = None,
+):
+    """Context manager yielding (context, download_dir); keeps interactive Chrome tabs open on failure."""
+    from playwright.sync_api import sync_playwright
+
+    profile = Path(profile_dir or default_profile_dir()).expanduser().resolve()
+    profile.mkdir(parents=True, exist_ok=True)
+    downloads = Path(download_dir or default_download_dir()).expanduser().resolve()
+    downloads.mkdir(parents=True, exist_ok=True)
+    keep_open = (not headless) if keep_open_on_error is None else bool(keep_open_on_error)
+    chrome_exe = _find_installed_chrome() if (not headless or keep_open) else None
+
+    if chrome_exe:
+        cdp_file = _cdp_state_path(profile)
+        port = 0
+        pid: int | None = None
+        if cdp_file.exists():
+            try:
+                saved = json.loads(cdp_file.read_text(encoding="utf-8"))
+                saved_port = int(saved.get("port") or 0)
+                if _cdp_is_alive(saved_port):
+                    port = saved_port
+                    pid = saved.get("pid")
+            except Exception:
+                pass
+            if not port:
+                cdp_file.unlink(missing_ok=True)
+
+        if not port:
+            if _profile_chrome_pids(profile):
+                raise RuntimeError(
+                    f"Chrome is already using the automation profile {profile}. "
+                    "Close only that profile's windows, then resume the same project. "
+                    "Your ordinary Chrome profile does not need to be closed."
+                )
+            _configure_download_preference(profile, downloads)
+            port = _free_local_port()
+            cmd = [
+                chrome_exe,
+                f"--user-data-dir={profile}",
+                f"--remote-debugging-port={port}",
+                "--no-first-run",
+                "--no-default-browser-check",
+            ]
+            if headless:
+                cmd.append("--headless=new")
+            else:
+                cmd.append("--new-window")
+            cmd.append("about:blank")
+            popen_kwargs = (
+                _windows_visible_popen_kwargs(new_group=True)
+                if not headless
+                else (
+                    {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+                    if os.name == "nt"
+                    else {"start_new_session": True}
+                )
+            )
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            pid = proc.pid
+            cdp_file.write_text(json.dumps({"port": port, "pid": pid}), encoding="utf-8")
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if _cdp_is_alive(port):
+                    break
+                if proc.poll() is not None:
+                    cdp_file.unlink(missing_ok=True)
+                    break
+                time.sleep(0.2)
+            if not _cdp_is_alive(port):
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                cdp_file.unlink(missing_ok=True)
+                port = 0
+
+        if port:
+            with sync_playwright() as pw:
+                browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+                context = browser.contexts[0] if browser.contexts else browser.new_context(accept_downloads=True)
+                if not headless:
+                    _surface_profile_window(profile, context)
+                succeeded = False
+                try:
+                    yield context, downloads
+                    succeeded = True
+                except BaseException:
+                    if not keep_open:
+                        _close_cdp_browser(context, cdp_file, pid)
+                    else:
+                        urls = []
+                        try:
+                            urls = [p.url for p in context.pages if getattr(p, "url", None)]
+                        except Exception:
+                            pass
+                        print(
+                            f"Keeping automation browser tab open after failure ({urls[-1] if urls else 'about:blank'}).",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    raise
+                finally:
+                    if succeeded:
+                        _close_cdp_browser(context, cdp_file, pid)
+            return
+
+    with sync_playwright() as pw:
+        context = launch_profile(pw, profile_dir, headless=headless, download_dir=downloads)
+        if not headless:
+            _surface_profile_window(profile, context)
+        succeeded = False
+        try:
+            yield context, downloads
+            succeeded = True
+        finally:
+            if succeeded or not keep_open:
+                context.close()
+
+
+def notify_owner_login(message: str) -> bool:
+    """Send one best-effort Telegram alert to the bound owner when interactive browser action is needed."""
+    try:
+        secrets = credentials()
+        owner = secrets.get("TELEGRAM_ALLOWED_USERS", "")
+        token = secrets.get("TELEGRAM_BOT_TOKEN", "")
+        if not (owner.isdigit() and token):
+            return False
+        from runtime.telegram_api import Telegram
+
+        Telegram(token).call("sendMessage", {"chat_id": owner, "text": message})
+        return True
+    except Exception:
+        return False
+
+
+def _find_installed_chrome() -> str | None:
+    """Locate the user's normal installed Google Chrome binary for interactive login."""
+    candidates: list[str | Path | None] = []
+    if os.name == "nt":
+        for root in (
+            os.environ.get("PROGRAMFILES"),
+            os.environ.get("PROGRAMFILES(X86)"),
+            os.environ.get("LOCALAPPDATA"),
+        ):
+            if root:
+                candidates.append(Path(root) / "Google/Chrome/Application/chrome.exe")
+        candidates.extend([shutil.which("chrome"), shutil.which("chrome.exe")])
+    elif sys.platform == "darwin":
+        candidates.extend(["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", shutil.which("google-chrome")])
+    else:
+        candidates.extend([shutil.which("google-chrome"), shutil.which("chromium"), shutil.which("chromium-browser")])
+
+    for candidate in candidates:
+        if not candidate:
+            continue
+        exe = Path(candidate)
+        if exe.is_file():
+            return str(exe)
+    return None
+
+
+def _profile_chrome_pids(profile: Path) -> list[int]:
+    """Return running Chrome PIDs whose command line targets this exact automation profile."""
+    try:
+        import psutil
+    except ImportError:
+        return []
+    target = str(profile.resolve()).casefold()
+    pids: list[int] = []
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            name = (proc.info.get("name") or "").casefold()
+            if "chrome" not in name:
+                continue
+            cmdline = " ".join(proc.info.get("cmdline") or []).casefold()
+            if f"--user-data-dir={target}" in cmdline or f'--user-data-dir="{target}"' in cmdline:
+                pids.append(int(proc.info["pid"]))
+        except (psutil.NoSuchProcess, psutil.AccessDenied, TypeError, ValueError):
+            continue
+    return pids
+
+
+def login_targets(
+    urls: list[str] | None = None,
+    *,
+    count: int = 1,
+    profile_dir: Path | str | None = None,
+    vibes_only: bool = False,
+) -> list[dict]:
+    """Build primary (and optional 2nd Vibes) login profile specs without duplicating config logic."""
+    if count not in (1, 2):
+        raise ValueError("Chrome login count must be 1 or 2.")
+    primary = Path(profile_dir or default_profile_dir()).expanduser().resolve()
+    primary_is_secondary = primary != default_profile_dir().expanduser().resolve()
+    use_vibes_only = bool(vibes_only or primary_is_secondary)
+    primary_urls = urls or ([selectors.VIBES_URL] if use_vibes_only else [selectors.FLOW_URL, selectors.VIBES_URL, selectors.AI_STUDIO_SPEECH_URL])
+    specs = [
+        {
+            "role": "secondary" if primary_is_secondary else "primary",
+            "profile": primary,
+            "urls": list(primary_urls),
+            "is_secondary": primary_is_secondary,
+            "vibes_only": use_vibes_only,
+            "window_pos": "40,40",
+        }
+    ]
+    if count == 2 and not primary_is_secondary and not vibes_only:
+        secondary = default_secondary_profile_dir().expanduser().resolve()
+        specs.append(
+            {
+                "role": "secondary",
+                "profile": secondary,
+                "urls": [selectors.VIBES_URL],
+                "is_secondary": True,
+                "vibes_only": True,
+                "window_pos": "180,90",
+            }
+        )
+    return specs
+
+
+def _wait_for_visible_profile_windows(specs: list[dict], procs: list, timeout: float = 6.0) -> bool:
+    """Confirm every spawned login Chrome process remained alive and surfaced a desktop window."""
+    if os.name != "nt":
+        return all(proc.poll() is None for proc in procs)
+    deadline = time.monotonic() + max(0.5, float(timeout))
+    while time.monotonic() < deadline:
+        if any(proc.poll() is not None for proc in procs):
+            return False
+        if all(_enum_profile_chrome_windows(spec["profile"]) for spec in specs):
+            return True
+        time.sleep(0.2)
+    return all(_enum_profile_chrome_windows(spec["profile"]) for spec in specs)
+
+
+def launch_login_sessions(
+    urls: list[str] | None = None,
+    *,
+    count: int = 1,
+    profile_dir: Path | str | None = None,
+    vibes_only: bool = False,
+    detach: bool = False,
+) -> dict:
+    """Open 1 or 2 visible stock Chrome profiles simultaneously (blocking or detached)."""
+    specs = login_targets(urls, count=count, profile_dir=profile_dir, vibes_only=vibes_only)
+    for spec in specs:
+        spec["profile"].mkdir(parents=True, exist_ok=True)
+        if _profile_chrome_pids(spec["profile"]):
+            raise RuntimeError(
+                f"Chrome is already using the automation profile {spec['profile']}. "
+                "Close only that profile's windows, then rerun login."
+            )
+
+    chrome_exe = _find_installed_chrome()
+    if (len(specs) > 1 or detach) and not chrome_exe:
+        raise RuntimeError("Installed Google Chrome executable is required for multi-window or detached login.")
+
+    if chrome_exe:
+        popen_kwargs = _windows_visible_popen_kwargs(new_group=bool(detach))
+        if detach and os.name == "nt":
+            popen_kwargs["creationflags"] = popen_kwargs.get("creationflags", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+        procs = []
+        for spec in specs:
+            cmd = [
+                chrome_exe,
+                f"--user-data-dir={spec['profile']}",
+                "--new-window",
+                f"--window-position={spec['window_pos']}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                *spec["urls"],
+            ]
+            procs.append(subprocess.Popen(cmd, **popen_kwargs))
+        if len(specs) == 2:
+            instructions = (
+                "Sign in to Google Flow, Vibes, and Google AI Studio (or ElevenLabs) in Browser 1, "
+                "and your 2nd Vibes account in Browser 2."
+            )
+        elif specs[0]["vibes_only"]:
+            instructions = "Sign in to your secondary Google/Vibes account at https://vibes.ai/."
+        else:
+            instructions = "Sign in to Google Flow, Vibes, and Google AI Studio (or ElevenLabs)."
+
+        if detach:
+            visible = _wait_for_visible_profile_windows(specs, procs, timeout=6.0)
+            if not visible:
+                for spec in specs:
+                    _close_profile_windows(spec["profile"], timeout=3.0)
+                return {
+                    "opened": False,
+                    "visible": False,
+                    "detached": True,
+                    "saved": False,
+                    "count": len(specs),
+                    "profiles": [{"role": s["role"], "profile": str(s["profile"]), "urls": s["urls"]} for s in specs],
+                    "browser": chrome_exe,
+                    "message": "Agent shell hid or terminated Chrome window; run studio.py login from your own Windows terminal instead.",
+                }
+            for spec in specs:
+                _surface_profile_window(spec["profile"])
+            print(
+                f"Opened {len(specs)} visible Chrome browser(s).\n{instructions}\n"
+                "Once signed into all accounts, reply `done` (or close the login windows and run `studio.py login --finish`).",
+                flush=True,
+            )
+            return {
+                "opened": True,
+                "visible": True,
+                "detached": True,
+                "saved": False,
+                "count": len(specs),
+                "profiles": [{"role": s["role"], "profile": str(s["profile"]), "urls": s["urls"]} for s in specs],
+                "browser": chrome_exe,
+                "instructions": instructions,
+            }
+
+        for spec in specs:
+            print(f"Opened Google Chrome with isolated profile {spec['profile']}.\n{instructions}\nClose Chrome when done to save your session.", flush=True)
+        for proc in procs:
+            proc.wait()
+        for spec in specs:
+            while _profile_chrome_pids(spec["profile"]):
+                time.sleep(0.5)
+        has_secondary = len(specs) > 1 or specs[0]["is_secondary"]
+        return {
+            "profile": str(specs[0]["profile"]),
+            "profiles": [{"role": s["role"], "profile": str(s["profile"]), "urls": s["urls"]} for s in specs],
+            "urls": specs[0]["urls"],
+            "saved": True,
+            "count": len(specs),
+            "browser": chrome_exe,
+            "is_secondary": specs[0]["is_secondary"],
+            "secondary_saved": len(specs) > 1,
+            "secondary_profile": str(specs[1]["profile"]) if len(specs) > 1 else None,
+            "vibes_only": specs[0]["vibes_only"] and len(specs) == 1,
+            "has_secondary": has_secondary,
+        }
+
+    spec = specs[0]
+    with open_session(spec["profile"], headless=False) as (context, _):
+        pages = list(context.pages)
+        for index, url in enumerate(spec["urls"]):
+            page = pages[index] if index < len(pages) else context.new_page()
+            page.goto(url, wait_until="domcontentloaded")
+        print(
+            f"Opened automation browser profile at {spec['profile']}.\n"
+            "Sign in to Google Flow, Vibes, and Google AI Studio (or ElevenLabs), then close that Chrome window to save your session.",
+            flush=True,
+        )
+        while context.pages:
+            try:
+                context.pages[0].wait_for_timeout(500)
+            except Exception:
+                break
+    return {
+        "profile": str(spec["profile"]),
+        "urls": spec["urls"],
+        "saved": True,
+        "count": 1,
+        "is_secondary": spec["is_secondary"],
+        "secondary_saved": False,
+        "secondary_profile": None,
+        "vibes_only": spec["vibes_only"],
+    }
+
+
+def finish_login_sessions(
+    *,
+    count: int | None = None,
+    profile_dir: Path | str | None = None,
+    vibes_only: bool = False,
+) -> dict:
+    """Gracefully close open login Chrome windows so cookies flush cleanly, then report profiles for config saving."""
+    primary = Path(profile_dir or default_profile_dir()).expanduser().resolve()
+    secondary_dir = default_secondary_profile_dir().expanduser().resolve()
+    effective_count = count if count is not None else (
+        2 if (profile_dir is None and not vibes_only and (detect_secondary_profile(primary) is not None or bool(_profile_chrome_pids(secondary_dir)))) else 1
+    )
+    specs = login_targets(count=effective_count, profile_dir=profile_dir, vibes_only=vibes_only)
+    closed_profiles: list[str] = []
+    still_open: list[str] = []
+    for spec in specs:
+        prof = spec["profile"]
+        if _profile_chrome_pids(prof):
+            if _close_profile_windows(prof, timeout=8.0):
+                closed_profiles.append(str(prof))
+            else:
+                still_open.append(str(prof))
+    if still_open:
+        raise RuntimeError(
+            "Chrome is still running for: " + ", ".join(still_open) + ". Close those login Chrome window(s), then reply done again."
+        )
+    has_secondary_second = len(specs) > 1
+    return {
+        "saved": True,
+        "count": len(specs),
+        "primary_profile": str(primary),
+        "secondary_profile": str(specs[1]["profile"]) if has_secondary_second else None,
+        "secondary_saved": has_secondary_second,
+        "is_secondary": specs[0]["is_secondary"],
+        "vibes_only": specs[0]["vibes_only"] and len(specs) == 1,
+        "closed_profiles": closed_profiles,
+    }
+
+
+def run_login_session(
+    urls: list[str] | None = None,
+    *,
+    profile_dir: Path | str | None = None,
+    vibes_only: bool = False,
+) -> dict:
+    """Open the persistent automation profile in stock Chrome so Google Sign-In succeeds cleanly."""
+    return launch_login_sessions(urls, count=1, profile_dir=profile_dir, vibes_only=vibes_only, detach=False)

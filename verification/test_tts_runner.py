@@ -1,0 +1,511 @@
+"""Offline tests for AI Studio / ElevenLabs narration, RIFF WAVE check, voice lock, and 2-try handoff."""
+import contextlib
+import io
+import json
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from playwright.sync_api import sync_playwright
+
+from studio import core as c, editor
+from runtime import tts_runner
+from verification.adaptive.fixtures import plan
+
+
+def valid_wav_bytes(samples: int = 800) -> bytes:
+    data_size = samples * 2
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_size,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        1,
+        24000,
+        48000,
+        2,
+        16,
+        b"data",
+        data_size,
+    )
+    return header + (b"\x00\x01" * samples)
+
+
+class TTSRunnerTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        for attr, val in (("ROOT", self.root), ("LOCAL", self.root / ".local"), ("PROJECTS", self.root / "projects")):
+            p = patch.object(c, attr, val)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_aistudio_generate_narration_fills_style_and_text_and_validates_riff_wave(self):
+        target = self.root / "narration-0001.wav"
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+            try:
+                page = browser.new_page()
+                page.set_content(
+                    """
+                    <textarea aria-label="Style instructions"></textarea>
+                    <textarea aria-label="Text"></textarea>
+                    <button>Run</button>
+                    <audio></audio>
+                    <script>
+                    document.querySelector('button').onclick = () => {
+                        const bytes = new Uint8Array(46);
+                        const view = new DataView(bytes.buffer);
+                        bytes.set([82, 73, 70, 70]);
+                        view.setUint32(4, 38, true);
+                        bytes.set([87, 65, 86, 69], 8);
+                        document.querySelector('audio').src = URL.createObjectURL(new Blob([bytes], {type: 'audio/wav'}));
+                    };
+                    </script>
+                    """
+                )
+                out = tts_runner.generate_narration(page, "मीरा ने मेज़ से चाबी उठाई।", "Calm Hindi storyteller", target)
+                self.assertEqual(target, out)
+                self.assertEqual("Calm Hindi storyteller", page.get_by_label("Style instructions").input_value())
+                self.assertEqual("मीरा ने मेज़ से चाबी उठाई।", page.get_by_label("Text").input_value())
+                raw = target.read_bytes()
+                self.assertEqual(b"RIFF", raw[:4])
+                self.assertEqual(b"WAVE", raw[8:12])
+            finally:
+                browser.close()
+
+    def test_non_riff_wave_blob_is_rejected(self):
+        target = self.root / "bad.wav"
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+            try:
+                page = browser.new_page()
+                page.set_content(
+                    """
+                    <textarea aria-label="Text"></textarea>
+                    <button>Run</button>
+                    <audio></audio>
+                    <script>
+                    document.querySelector('button').onclick = () => {
+                        document.querySelector('audio').src = URL.createObjectURL(new Blob(['<html>error</html>'], {type: 'text/html'}));
+                    };
+                    </script>
+                    """
+                )
+                with self.assertRaisesRegex(RuntimeError, "RIFF WAVE"):
+                    tts_runner.generate_narration(page, "टेस्ट लाइन", "", target)
+                self.assertFalse(target.exists())
+            finally:
+                browser.close()
+
+    def test_two_run_failures_emit_exact_user_handoff_and_never_continue_silent(self):
+        target = self.root / "handoff.wav"
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+            try:
+                page = browser.new_page()
+                page.set_content('<textarea aria-label="Text"></textarea><button>Run</button><audio></audio>')
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf), patch("runtime.tts_runner.notify_owner_login") as notify_mock:
+                    with self.assertRaisesRegex(RuntimeError, "did not produce audio after two attempts"):
+                        tts_runner.generate_narration(
+                            page,
+                            "चुप नहीं रहना है।",
+                            "Eerie",
+                            target,
+                            attempt_timeout_ms=150,
+                            handoff_timeout_ms=150,
+                            poll_ms=50,
+                        )
+                self.assertIn("Hey, when I open Google AI Studio, just click on the Run button so I can proceed.", buf.getvalue())
+                notify_mock.assert_called_once_with("Hey, when I open Google AI Studio, just click on the Run button so I can proceed.")
+                self.assertFalse(target.exists())
+            finally:
+                browser.close()
+
+    def test_voice_lock_mismatch_guard_and_resume_skip(self):
+        proj = self.root / "projects/story/plan.json"
+        proj.parent.mkdir(parents=True)
+        p = plan()
+        state = {}
+        c.accept_plan(p, state, "option-a")
+        c.save(proj, p)
+        c.save(proj.with_name("state.json"), state)
+        c.save(proj.with_name("narrator-voice.json"), {"voice_name": "Riko"})
+
+        with self.assertRaisesRegex(RuntimeError, "Narrator voice differs"):
+            tts_runner.run_tts(proj, voice_name="Enzo")
+
+        # Matching cached narration for all narrator scenes skips launching browser completely.
+        direction = "Calm, eerie North Indian Hindi folk-horror storyteller"
+        (proj.parent / "narration").mkdir(parents=True)
+        for line, scene in zip(p["script"], p["scenes"]):
+            if scene["audio_mode"] == "native":
+                continue
+            wav = proj.parent / "narration" / f"narration-{scene['scene']:04}.wav"
+            wav.write_bytes(valid_wav_bytes())
+            tts_runner.save_narration_identity(wav, tts_runner.narration_identity(line["text"], direction, "Riko"))
+        with patch.object(c, "media", return_value=({}, {}, 1.5)), \
+             patch("runtime.tts_runner.open_session") as mock_open:
+            res = tts_runner.run_tts(proj, voice_name="Riko", voice_direction=direction)
+        mock_open.assert_not_called()
+        self.assertEqual("Riko", res["voice"])
+        saved_state = c.read(proj.with_name("state.json"))
+        self.assertIn("1", saved_state["audio"])
+        self.assertIn("2", saved_state["audio"])
+
+    def test_manual_wav_drop_in_without_sidecar_imports_cleanly_under_riko(self):
+        proj = self.root / "projects/manual-story/plan.json"
+        proj.parent.mkdir(parents=True)
+        p = plan()
+        state = {}
+        c.accept_plan(p, state, "option-a")
+        c.save(proj, p)
+        c.save(proj.with_name("state.json"), state)
+        (proj.parent / "narration").mkdir(parents=True)
+        for scene in p["scenes"]:
+            if scene["audio_mode"] == "native":
+                continue
+            (proj.parent / "narration" / f"narration-{scene['scene']:04}.wav").write_bytes(valid_wav_bytes())
+
+        with patch.object(c, "media", return_value=({}, {}, 1.5)), \
+             patch("runtime.tts_runner.open_session") as mock_open:
+            res = tts_runner.run_tts(proj, voice_name="Riko")
+        mock_open.assert_not_called()
+        self.assertEqual("Riko", res["voice"])
+        self.assertEqual("Riko", c.read(proj.with_name("narrator-voice.json"))["voice_name"])
+        saved_state = c.read(proj.with_name("state.json"))
+        self.assertIn("1", saved_state["audio"])
+        self.assertIn("2", saved_state["audio"])
+
+    def test_new_aistudio_hub_voice_search_style_menu_and_403_detection(self):
+        target = self.root / "hub-narration.wav"
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+            try:
+                page = browser.new_page()
+                page.set_content(
+                    """<!doctype html><html><body>
+                    <mat-card role="button" data-testid="create-new-dialog-card"
+                              onclick="document.getElementById('hub').style.display='none'; document.getElementById('comp').style.display='block'">
+                        Create new dialog
+                    </mat-card>
+                    <div id="hub"></div>
+                    <div id="comp" style="display:none">
+                        <button id="spbtn" onclick="document.getElementById('vdrawer').style.display='block'">Speaker 1 - Fola<span>arrow_drop_down</span></button>
+                        <div id="vdrawer" class="cdk-overlay-pane" style="display:none">
+                            <input aria-label="Search voices" oninput="document.getElementById('riko').style.display=this.value.toLowerCase().includes('riko')?'inline-block':'none'" />
+                            <button aria-label="Favorite Riko" onclick="window.wrongFav=true">favorite</button>
+                            <button id="riko" aria-label="Riko" style="display:none"
+                                    onclick="document.getElementById('spbtn').innerText='Speaker 1 - Riko'">Riko Confident and clear.</button>
+                            <button aria-label="Close panel" onclick="document.getElementById('vdrawer').style.display='none'">close</button>
+                        </div>
+                        <button aria-label="Style" onclick="document.getElementById('stylemenu').style.display='block'">Style</button>
+                        <div id="stylemenu" class="cdk-overlay-pane" style="display:none">
+                            <textarea aria-label="Describe the voice style"></textarea>
+                        </div>
+                        <textarea aria-label="Speech block text"></textarea>
+                        <button onclick="genWav()">Run</button>
+                        <div id="err" role="alert" style="display:none"></div>
+                        <audio src="null"></audio>
+                    </div>
+                    <script>
+                    function genWav() {
+                        const bytes = new Uint8Array(46);
+                        const view = new DataView(bytes.buffer);
+                        bytes.set([82, 73, 70, 70]);
+                        view.setUint32(4, 38, true);
+                        bytes.set([87, 65, 86, 69], 8);
+                        setTimeout(() => {
+                            document.querySelector('audio').src = URL.createObjectURL(new Blob([bytes], {type: 'audio/wav'}));
+                        }, 120);
+                    }
+                    </script></body></html>"""
+                )
+                tts_runner._open_aistudio_composer(page, timeout_ms=5000)
+                selected = tts_runner._select_aistudio_voice(page, "Riko")
+                self.assertEqual("Riko", selected)
+                self.assertEqual("Riko", tts_runner._read_selected_voice(page))
+                out = tts_runner.generate_narration(page, "यह केवल एक परीक्षण है।", "Eerie whisper", target)
+                self.assertEqual(target, out)
+                self.assertEqual("Eerie whisper", page.get_by_label("Describe the voice style").input_value())
+
+                # Now simulate 403 permission error toast: fails immediately without waiting for timeout.
+                page.evaluate("() => { document.getElementById('err').style.display='block'; document.getElementById('err').innerText='Http response at 400 or 500 level, error: , http status code: 403'; }")
+                with self.assertRaisesRegex(RuntimeError, "403"):
+                    tts_runner.generate_narration(page, "दूसरी लाइन", "Calm", self.root / "fail.wav", attempt_timeout_ms=5000)
+            finally:
+                browser.close()
+
+    def test_multi_scene_shared_speaker_keeps_identical_voice_timestamp_for_ready_check(self):
+        proj = self.root / "projects/multi-narrator/plan.json"
+        proj.parent.mkdir(parents=True)
+        p = plan(shots=2)
+        state = {}
+        c.accept_plan(p, state, "option-a")
+        plan_hash = c.plan_hash(p)
+        state["assets"] = {
+            asset_id: {"path": f"assets/{asset_id}.png", "sha256": f"sha-{asset_id}", "plan_sha256": plan_hash, "verified_by": "agent", "evidence": "ok"}
+            for asset_id in ("CHAR-01-MEERA", "BG-01-ROOM", "opening-001", "opening-002")
+        }
+        state["reviews"] = {}
+        state["selections"] = {}
+        for key in ("1", "2"):
+            take_rec = {"plan_sha256": plan_hash, "verdict": "pass", "url": f"https://vibes.ai/take/{key}"}
+            state["reviews"][key] = {f"batch-{key}": {"1": take_rec}}
+            state["selections"][key] = {
+                "plan_sha256": plan_hash,
+                "batch": f"batch-{key}",
+                "take": 1,
+                "source_url": take_rec["url"],
+                "review_sha256": c.plan_hash(take_rec),
+                "path": f"renders/{key}.mp4",
+                "sha256": f"r{key}",
+            }
+        c.save(proj, p)
+        c.save(proj.with_name("state.json"), state)
+        (proj.parent / "narration").mkdir(parents=True)
+        for n in (1, 2):
+            (proj.parent / "narration" / f"narration-{n:04}.wav").write_bytes(valid_wav_bytes())
+
+        with patch.object(c, "media", return_value=({}, {"width": 1280, "height": 720}, 1.5)), \
+             patch("runtime.tts_runner.open_session") as mock_open, \
+             patch("studio.gallery.require_continue", return_value=None), \
+             patch("studio.core.onboarding_errors", return_value=[]), \
+             patch("studio.core.checked_asset", return_value=None), \
+             patch("studio.core.validate_vibes_batch_reviews", return_value=None), \
+             patch("studio.core.input_fingerprint", return_value={}), \
+             patch("studio.core.checked_file", side_effect=lambda _p, item: self.root / (item.get("path") or item["file"])):
+            tts_runner.run_tts(proj, voice_name="Riko")
+            mock_open.assert_not_called()
+            saved_state = c.read(proj.with_name("state.json"))
+            self.assertEqual(saved_state["voices"]["NARRATOR"], saved_state["audio"]["1"]["voice"])
+            self.assertEqual(saved_state["voices"]["NARRATOR"], saved_state["audio"]["2"]["voice"])
+            self.assertTrue(c.ready(proj, p, saved_state))
+
+    def test_aistudio_waits_past_streaming_short_chunk_until_full_wav_settles(self):
+        target = self.root / "settled.wav"
+        short_wav_js = list(valid_wav_bytes(samples=1440))  # 0.06s chunk at 24kHz
+        full_wav_js = list(valid_wav_bytes(samples=12000))  # 0.50s complete WAV at 24kHz
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+            try:
+                page = browser.new_page()
+                page.set_content(
+                    f"""<!doctype html><html><body>
+                    <textarea aria-label="Style instructions"></textarea>
+                    <textarea aria-label="Text"></textarea>
+                    <button id="run" onclick="startGen()">Run</button>
+                    <audio src="null"></audio>
+                    <script>
+                    function makeUrl(arr) {{
+                        return URL.createObjectURL(new Blob([new Uint8Array(arr)], {{type: 'audio/wav'}}));
+                    }}
+                    function startGen() {{
+                        const btn = document.getElementById('run');
+                        const aud = document.querySelector('audio');
+                        btn.innerText = 'Stop';
+                        setTimeout(() => {{ aud.src = makeUrl({json.dumps(short_wav_js)}); }}, 80);
+                        setTimeout(() => {{ btn.innerText = 'Run'; }}, 180);
+                        setTimeout(() => {{ aud.src = makeUrl({json.dumps(full_wav_js)}); }}, 450);
+                    }}
+                    </script></body></html>"""
+                )
+                out = tts_runner.generate_narration(
+                    page, "मीरा ने दरवाज़ा खोला।", "Calm storyteller", target, attempt_timeout_ms=6000, poll_ms=80
+                )
+                self.assertEqual(target, out)
+                _, _, dur = c.media(target, "audio")
+                self.assertGreaterEqual(dur, 0.45)
+            finally:
+                browser.close()
+
+    def test_run_tts_ignores_truncated_cached_wav_and_regenerates(self):
+        proj = self.root / "projects/trunc-story/plan.json"
+        proj.parent.mkdir(parents=True)
+        p = plan(shots=1)
+        state = {}
+        c.accept_plan(p, state, "option-a")
+        c.save(proj, p)
+        c.save(proj.with_name("state.json"), state)
+        c.save(proj.with_name("narrator-voice.json"), {"voice_name": "Riko"})
+        narration_dir = proj.parent / "narration"
+        narration_dir.mkdir(parents=True)
+        bad_wav = narration_dir / "narration-0001.wav"
+        bad_wav.write_bytes(valid_wav_bytes(samples=480))  # 0.02s streaming stub
+        direction = "Calm, eerie North Indian Hindi folk-horror storyteller"
+        tts_runner.save_narration_identity(bad_wav, tts_runner.narration_identity(p["script"][0]["text"], direction, "Riko"))
+
+        fake_page = unittest.mock.MagicMock()
+        fake_page.url = "https://aistudio.google.com/generate-speech"
+        fake_ctx = unittest.mock.MagicMock()
+        cm = unittest.mock.MagicMock()
+        cm.__enter__.return_value = (fake_ctx, self.root / "dl")
+        cm.__exit__.return_value = False
+
+        def fake_generate(_page, _text, _dir, target):
+            Path(target).write_bytes(valid_wav_bytes(samples=12000))
+            return Path(target)
+
+        with patch("runtime.tts_runner.open_session", return_value=cm), \
+             patch("runtime.tts_runner.select_page", return_value=fake_page), \
+             patch("runtime.tts_runner._open_aistudio_composer"), \
+             patch("runtime.tts_runner._wait_for_ready_input"), \
+             patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
+             patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
+             patch("runtime.tts_runner.generate_narration", side_effect=fake_generate) as gen_mock:
+            tts_runner.run_tts(proj, voice_name="Riko", voice_direction=direction)
+        gen_mock.assert_called_once()
+        _, _, final_dur = c.media(bad_wav, "audio")
+        self.assertGreaterEqual(final_dur, 0.45)
+
+        # c.ready must also fail cleanly if an audio file is truncated (< 0.25s).
+        bad_audio_path = proj.parent / c.read(proj.with_name("state.json"))["audio"]["1"]["file"]
+        bad_audio_path.write_bytes(valid_wav_bytes(samples=480))
+        saved_state = c.read(proj.with_name("state.json"))
+        saved_state["audio"]["1"]["sha256"] = c.digest(bad_audio_path)
+        plan_h = c.plan_hash(p)
+        saved_state["gallery"] = {"status": "continued", "id": "gid"}
+        saved_state["reviews"] = {"1": {"b1": {"1": {"plan_sha256": plan_h, "input_sha256": "in", "url": "https://vibes.ai/t1", "verdict": "pass"}}}}
+        saved_state["selections"] = {"1": {"plan_sha256": plan_h, "batch": "b1", "take": 1, "source_url": "https://vibes.ai/t1", "review_sha256": c.plan_hash(saved_state["reviews"]["1"]["b1"]["1"]), "file": "videos/s1.mp4", "sha256": "vs1"}}
+        with patch("studio.gallery.require_continue", return_value=True), \
+             patch("studio.core.onboarding_errors", return_value=[]), \
+             patch("studio.core.checked_asset", return_value=None), \
+             patch("studio.core.input_fingerprint", return_value="in"), \
+             patch("studio.core.validate_vibes_batch_reviews", return_value=None), \
+             patch("studio.core.checked_file", side_effect=lambda _p, item: proj.parent / item["file"]), \
+             patch.object(c, "media", side_effect=[({}, {"width": 1280, "height": 720}, 5.0), ({}, {}, 0.02)]):
+            with self.assertRaisesRegex(ValueError, "truncated/empty narration audio"):
+                c.ready(proj, p, saved_state)
+
+    def test_direction_change_archives_old_wav_to_backups_and_regenerates(self):
+        proj = self.root / "projects/dir-change/plan.json"
+        proj.parent.mkdir(parents=True)
+        p = plan(shots=1)
+        state = {}
+        c.accept_plan(p, state, "option-a")
+        c.save(proj, p)
+        c.save(proj.with_name("state.json"), state)
+        c.save(proj.with_name("narrator-voice.json"), {"voice_name": "Riko"})
+        narration_dir = proj.parent / "narration"
+        narration_dir.mkdir(parents=True)
+        old_wav = narration_dir / "narration-0001.wav"
+        old_wav.write_bytes(valid_wav_bytes(samples=12000))
+        tts_runner.save_narration_identity(
+            old_wav, tts_runner.narration_identity(p["script"][0]["text"], "Calm, eerie storyteller", "Riko")
+        )
+
+        fake_page = unittest.mock.MagicMock()
+        fake_page.url = "https://aistudio.google.com/generate-speech"
+        cm = unittest.mock.MagicMock()
+        cm.__enter__.return_value = (unittest.mock.MagicMock(), self.root / "dl")
+        cm.__exit__.return_value = False
+        seen_directions = []
+
+        def fake_generate(_page, _text, direction, target):
+            seen_directions.append(direction)
+            Path(target).write_bytes(valid_wav_bytes(samples=14000))
+            return Path(target)
+
+        with patch("runtime.tts_runner.open_session", return_value=cm), \
+             patch("runtime.tts_runner.select_page", return_value=fake_page), \
+             patch("runtime.tts_runner._open_aistudio_composer"), \
+             patch("runtime.tts_runner._wait_for_ready_input"), \
+             patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
+             patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
+             patch("runtime.tts_runner.generate_narration", side_effect=fake_generate):
+            tts_runner.run_tts(proj, voice_name="Riko", voice_direction="Fast, crisp storyteller")
+
+        self.assertEqual(["Fast, crisp storyteller"], seen_directions)
+        backups = list((narration_dir / "_backups").glob("narration-0001-*.wav"))
+        self.assertEqual(1, len(backups))
+        self.assertTrue((narration_dir / "_backups" / f"{backups[0].name}.identity.json").is_file())
+        self.assertTrue(old_wav.is_file())
+
+    def test_oversized_narration_against_real_video_retries_brisk_and_fits_edit(self):
+        proj = self.root / "projects/pace-fit/plan.json"
+        (proj.parent / "videos").mkdir(parents=True)
+        (proj.parent / "narration").mkdir(parents=True)
+        p = plan(shots=1)
+        state = {}
+        c.accept_plan(p, state, "option-a")
+        vid = proj.parent / "videos/scene-001.mp4"
+        editor.ff([
+            "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+            "-t", "2.0", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", vid,
+        ])
+        state["selections"] = {"1": {"file": "videos/scene-001.mp4", "sha256": c.digest(vid)}}
+        c.save(proj, p)
+        c.save(proj.with_name("state.json"), state)
+        c.save(proj.with_name("narrator-voice.json"), {"voice_name": "Riko"})
+
+        def make_tone_wav(out: Path, secs: float):
+            editor.ff([
+                "-v", "error", "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=24000",
+                "-t", f"{secs:.2f}", "-c:a", "pcm_s16le", out,
+            ])
+
+        cached_wav = proj.parent / "narration/narration-0001.wav"
+        make_tone_wav(cached_wav, 3.5)  # requires ~1.86x > 1.2x on 2.0s video
+        tts_runner.save_narration_identity(
+            cached_wav, tts_runner.narration_identity(p["script"][0]["text"], tts_runner.DEFAULT_VOICE_DIRECTION, "Riko")
+        )
+
+        fake_page = unittest.mock.MagicMock()
+        fake_page.url = "https://aistudio.google.com/generate-speech"
+        cm = unittest.mock.MagicMock()
+        cm.__enter__.return_value = (unittest.mock.MagicMock(), self.root / "dl")
+        cm.__exit__.return_value = False
+        seen_directions = []
+
+        def fake_generate(_page, _text, direction, target):
+            seen_directions.append(direction)
+            make_tone_wav(Path(target), 3.1 if len(seen_directions) == 1 else 1.5)
+            return Path(target)
+
+        with patch("runtime.tts_runner.open_session", return_value=cm), \
+             patch("runtime.tts_runner.select_page", return_value=fake_page), \
+             patch("runtime.tts_runner._open_aistudio_composer"), \
+             patch("runtime.tts_runner._wait_for_ready_input"), \
+             patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
+             patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
+             patch("runtime.tts_runner.generate_narration", side_effect=fake_generate):
+            tts_runner.run_tts(proj, voice_name="Riko")
+
+        self.assertEqual(2, len(seen_directions))
+        self.assertEqual(tts_runner.DEFAULT_VOICE_DIRECTION, seen_directions[0])
+        self.assertIn("rapid crisp one-breath delivery", seen_directions[1])
+        self.assertEqual(2, len(list((proj.parent / "narration/_backups").glob("narration-0001-*.wav"))))
+        _, _, final_dur = c.media(cached_wav, "audio")
+        self.assertLessEqual(final_dur, 1.8)
+
+    def test_tampered_audio_hash_with_matching_identity_still_raises(self):
+        proj = self.root / "projects/tampered/plan.json"
+        proj.parent.mkdir(parents=True)
+        p = plan(shots=1)
+        state = {}
+        c.accept_plan(p, state, "option-a")
+        c.save(proj, p)
+        c.save(proj.with_name("state.json"), state)
+        c.save(proj.with_name("narrator-voice.json"), {"voice_name": "Riko"})
+        narration_dir = proj.parent / "narration"
+        narration_dir.mkdir(parents=True)
+        wav = narration_dir / "narration-0001.wav"
+        wav.write_bytes(valid_wav_bytes(samples=12000))
+        tts_runner.save_narration_identity(
+            wav, tts_runner.narration_identity(p["script"][0]["text"], tts_runner.DEFAULT_VOICE_DIRECTION, "Riko")
+        )
+        wav.write_bytes(valid_wav_bytes(samples=12200))
+        with self.assertRaisesRegex(RuntimeError, "Narration audio changed since generation"):
+            tts_runner.run_tts(proj, voice_name="Riko")
+
+
+if __name__ == "__main__":
+    unittest.main()

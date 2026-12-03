@@ -1,19 +1,21 @@
 # Character sheets and empty backgrounds
 
-Read `prompts/original/style_reference.md`, `4- CHARACTER IMAGE PROMPTS.txt`, `5- IMAGE PROMPTS.txt` and `planning-decisions.md` first. Their exact original visual language and character→empty-background→scene process are authoritative; current workflow rules override historic timing/provider/approval instructions. Compile provider prompts using `runtime/visual_prompts.py` rather than replacing these with generic horror descriptions.
+Read `prompts/masterclass-workflow.md`, `prompts/original/style_reference.md`, and `prompts/original/4- CHARACTER IMAGE PROMPTS.txt` / `5- IMAGE PROMPTS.txt` first. All `reference_prompt` and `empty_prompt` descriptions MUST be written strictly in **ENGLISH** (zero Devanagari).
 
-From the locked script list all visible characters and distinct locations before writing opening images.
+1. **Wave 1 — Characters (`CHAR-01-...`, tagged `@CHAR-01-...` in Flow):**
+   For each visible human, entity/ghost, or isolated body part produce ID (`CHAR-XX-NAME`), display name, `reference_kind` (`human`, `creature`, `body-part`, or `object`), and reusable English `reference_prompt`:
+   - Age, natural adult build, skin tone, jawline/eyes/nose/brows, hair colour/length/style, facial hair, distinguishing marks (bindi, glasses, scar, jewellery, tilak), exact Indian clothing (with explicit pockets/accessories if characters pull items from them later — never reference an unapproved jacket or pocket in a scene).
+   - Full-body neutral three-quarter standing pose on a **solid plain neutral grey studio background** with even lighting.
+   - **NEVER** include beds, charpais, courtyards, rain, rooms, night darkness, furniture, or scene actions inside `reference_prompt`.
+   - For supernatural entities/chudails/ghosts include: `pale or greenish-grey skin, long messy black hair, glowing white or red eyes, tattered saree, eerie under-glow` (and specify `silver ghungroo anklets` if feet/bells appear later).
+   - For signature recurring vehicles/props (bicycle, scooter, lantern, ring, diary) specify exact structure cleanly (`two-wheeled black iron bicycle`) or add a dedicated `reference_kind: "object"` sheet so Flow never invents extra wheels or changes shape.
+   - Never rely on disembodied/headless framing with a full-body `CHAR-*` sheet; if an insert shows only an isolated hand or grounded foot, create a dedicated `reference_kind: "body-part"` sheet or frame the lower legs grounded naturally on earth/floor.
+   - Repeat explicit 2D style exclusions: `2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, Indian character design, flat 2D vector art, no 3D, no CGI, no photorealism, no text, no watermark, --ar 16:9`.
 
-For each character produce an ID such as `CHAR-01-NEERA`, display name and reusable `reference_prompt`: age, adult proportions, build, skin tone, exact face, brows/eyes/nose, hairstyle, clothing colors/materials, jewellery and distinguishing marks. Full body neutral three-quarter pose on a plain neutral background, with consistent front/side facial details if multiple views are needed. No text, typography or watermark. Treat a disembodied entity hand as a separate reference with locked side, skin color, cuff, finger count and where the wrist connects. Never let the protagonist's hand stand in for the entity's hand.
+2. **Wave 2 — Empty Background Plates (`BG-01-...`, tagged `#BGD-01-...` in Flow):**
+   For every distinct room or camera angle (`BG-01-VERANDA-WIDE`, `BG-02-VERANDA-CLOSE`, etc.) produce ID (`BG-XX-NAME`), display name, and reusable English `empty_prompt`:
+   - Completely EMPTY location: **no people, no characters, no ghosts, no silhouettes, no disembodied hands**.
+   - Lock floor/wall materials, door/window states, fixed furniture, props, and moody teal-blue rainy night lighting with amber practical lamp light.
+   - Create **2–3 angle variations** for recurring primary rooms so multi-scene stories cut cleanly between wide, medium, and detail plates.
 
-For each room/angle produce `BG-01-ROOM` etc., display name and `empty_prompt`: EMPTY room, no people, entities or disembodied hands. Lock floor, wall material, closed/open door and exact gap, window position, furniture and practical lights. Use a primary wide plate plus detail angle only when needed. Same physical geometry, camera-side orientation and lighting in every angle. Props already placed in the empty set must not duplicate when characters are composited.
-
-Generate backgrounds and characters in Google Flow first, inspect, then reuse those actual uploaded/reference images for the opening scene images. Logical IDs are manifest references, not a magical external provider conditioning syntax. Save provider IDs/URLs and selected local files. Use full matching descriptors and the UI's actual reference attachments in addition to names/tags.
-
-Style anchor: semi-realistic flat 2D Indian illustration, clean ink outlines, smooth flat cel shading, natural adult anatomy, cohesive teal/amber light, landscape 16:9, no text or watermark. No unrelated extra faces, limbs or props.
-
-Repeat this anchor explicitly in EVERY character/creature reference prompt,
-not only backgrounds and scene openings. Add: hand-drawn 2D, no 3D render,
-no CGI, no photorealism, no volumetric/Pixar-style shading. Inspect the actual
-first reference before dependent generations. A realistic/3D reference must
-not condition a 2D opening frame or animation.
+3. **Order of execution:** `studio.py flow` generates every Character first (naming it `@CHAR-*`), every Background second (naming it `#BGD-*`), and then composes each Scene opening by attaching `#BGD-*` FIRST followed by each visible `@CHAR-*` one-by-one as Flow `Ingredient` chips.

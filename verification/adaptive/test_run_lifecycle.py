@@ -117,6 +117,21 @@ class RunLifecycle(unittest.TestCase):
         self.assertEqual('projects/old/plan.json',c.config()['current_project'])
         self.assertFalse(lifecycle.control_file().exists())
 
+    def test_active_or_paused_project_blocks_unrequested_studio_new(self):
+        lifecycle.resume_project(self.old)
+        for state_action in ('active', 'paused'):
+            if state_action == 'paused':
+                lifecycle.transition('stop')
+            err = io.StringIO()
+            with patch('sys.argv',['studio.py','new','--title','Hijack','--source','scratch','--duration','120']), \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as ctx:
+                    main()
+            self.assertEqual(1, ctx.exception.code)
+            self.assertIn('resume the current project', err.getvalue())
+            if state_action == 'paused':
+                lifecycle.resume_project(self.old)
+
     @unittest.skipUnless(os.environ.get('HERMES_MCP_SOURCE'),'Pinned source needed for adapter patch verification')
     def test_pinned_adapter_patch_is_idempotent_and_compiles(self):
         base=Path(os.environ['HERMES_MCP_SOURCE']).parents[1]/'gateway/platforms/base.py'

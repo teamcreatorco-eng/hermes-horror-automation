@@ -121,6 +121,15 @@ def update(path, state):
     save(path.parent / 'state.json', state)
 
 
+def _require_english_visual(value, label):
+    text(value, label)
+    need(
+        not any('\u0900' <= ch <= '\u097f' for ch in value),
+        f'{label} must be written in English for Flow/Vibes generation; keep Devanagari Hindi in script[].text only',
+    )
+    return value
+
+
 def validate(plan):
     need(isinstance(plan, dict) and plan.get('format') == 'antigravity.horror.v1', 'Wrong plan format')
     text(plan.get('title'), 'title')
@@ -143,7 +152,7 @@ def validate(plan):
             need(key.startswith(prefix) and re.fullmatch(r'[A-Z0-9]+(?:-[A-Z0-9]+)+', key) and key not in ids, 'Duplicate or invalid reference id; use uppercase letters, numbers and hyphens')
             ids.add(key)
             text(asset.get('name'), 'reference name')
-            text(asset.get(prompt_key), prompt_key)
+            _require_english_visual(asset.get(prompt_key), prompt_key)
     char_ids = {c['id'] for c in chars}
     bg_ids = {b['id'] for b in bgs}
     for number, (line, scene) in enumerate(zip(script, scenes), 1):
@@ -164,8 +173,13 @@ def validate(plan):
             need(speaker in visible, f'Scene {number}: native speaker must be visible')
         if mode == 'offscreen':
             text(scene.get('offscreen_staging'), 'offscreen mouth-hidden staging')
-        for key in ('opening', 'action', 'camera', 'ending', 'continuity_from_previous', 'image_prompt', 'motion_prompt'):
-            text(scene.get(key), f'Scene {number} {key}')
+        for key in ('opening', 'action', 'camera', 'ending', 'image_prompt'):
+            _require_english_visual(scene.get(key), f'Scene {number} {key}')
+        text(scene.get('continuity_from_previous'), f'Scene {number} continuity_from_previous')
+        if mode == 'native':
+            text(scene.get('motion_prompt'), f'Scene {number} motion_prompt')
+        else:
+            _require_english_visual(scene.get('motion_prompt'), f'Scene {number} motion_prompt')
         need(isinstance(scene.get('sound_cues'), list), 'sound_cues must be a list')
     return True
 
@@ -234,15 +248,33 @@ def checked_file(path, item):
     return target
 
 
+def checked_asset(path, asset_id, item, current_plan_hash):
+    """Verify an asset record: in-provider Flow reference proof for CHAR-/BG- when not downloaded, else file integrity."""
+    need(isinstance(item, dict) and item.get('plan_sha256') == current_plan_hash, f'Missing/stale asset: {asset_id}')
+    proof = item.get('provenance') or {}
+    if asset_id.startswith(('CHAR-', 'BG-')) and proof.get('status') == 'verified-reference':
+        need(
+            re.fullmatch(r'[0-9a-f]{64}', str(item.get('sha256', '')))
+            and proof.get('sha256') == item.get('sha256')
+            and bool(item.get('provider_asset_id'))
+            and proof.get('provider_media_id') == item.get('provider_asset_id')
+            and bool(proof.get('provider_project_id'))
+            and bool(proof.get('submission_receipt')),
+            f'Invalid Flow reference proof for {asset_id}',
+        )
+        return None
+    return checked_file(path, item)
+
+
 def input_fingerprint(path, plan, state, number):
-    """Bind a take to the exact opening/background/character files it was reviewed against."""
+    """Bind a take to the exact opening/background/character assets it was reviewed against."""
     _, scene = line_for(plan, number)
+    current = plan_hash(plan)
     keys = [scene['background'], *scene['characters'], f'opening-{number:03}']
     hashes = {}
     for key in keys:
         item = state.get('assets', {}).get(key, {})
-        need(item.get('plan_sha256') == plan_hash(plan), f'Missing/stale input asset {key}')
-        checked_file(path, item)
+        checked_asset(path, key, item, current)
         hashes[key] = item['sha256']
     return plan_hash(hashes)
 
@@ -252,18 +284,37 @@ def onboarding_errors():
     errors = []
     for tool in ('ffmpeg', 'ffprobe'):
         if not binary(tool): errors.append(f'{tool} missing')
-    intro = cfg.get('intro', {})
-    try:
-        file = LOCAL / intro['file']
-        need(file.resolve().is_relative_to(LOCAL.resolve()), 'Invalid intro location')
-        need(file.is_file() and digest(file) == intro['sha256'], 'Intro missing/changed')
-    except (KeyError, ValueError): errors.append('Valid 5–6s intro with audio missing')
+    if cfg.get('preferences', {}).get('skip_intro') is not True:
+        intro = cfg.get('intro', {})
+        try:
+            file = LOCAL / intro['file']
+            need(file.resolve().is_relative_to(LOCAL.resolve()), 'Invalid intro location')
+            need(file.is_file() and digest(file) == intro['sha256'], 'Intro missing/changed')
+        except (KeyError, ValueError): errors.append('Valid 5–6s intro with audio missing')
     for service in ('flow', 'vibes'):
         if not recent(cfg.get('browser', {}).get(service, {}).get('observed_at')):
             errors.append(f'{service} browser session needs verification')
     providers = [p for p in PROVIDERS if recent(cfg.get('browser', {}).get(p, {}).get('observed_at')) and recent(cfg.get('voices', {}).get(p, {}).get('observed_at'))]
     if not providers: errors.append('At least one audio provider session and recent voice inventory required')
     return errors
+
+
+def validate_vibes_batch_reviews(scene_key, reviews, current_plan_hash, expected_inputs):
+    """Verify all 4 take slots are accounted for cleanly with distinct URLs across generated takes."""
+    need(isinstance(reviews, dict) and set(reviews) == {'1', '2', '3', '4'},
+         f'Scene {scene_key}: review all four takes before selection')
+    need(all(r.get('plan_sha256') == current_plan_hash and r.get('input_sha256') == expected_inputs for r in reviews.values()),
+         f'Scene {scene_key}: take reviews are stale after a plan/input image change')
+    generated_urls = []
+    for slot, row in reviews.items():
+        url = (row.get('url') or '').strip()
+        if not url:
+            need(row.get('verdict') == 'reject', f'Scene {scene_key}: missing URL for passing take {slot}')
+        else:
+            generated_urls.append(url)
+    need(generated_urls and len(set(generated_urls)) == len(generated_urls),
+         f'Scene {scene_key}: reviews must identify distinct generated takes')
+    return generated_urls
 
 
 def ready(path, plan, state):
@@ -275,17 +326,14 @@ def ready(path, plan, state):
     required = [a['id'] for a in plan['characters'] + plan['backgrounds']] + [f'opening-{s["scene"]:03}' for s in plan['scenes']]
     for asset_id in required:
         item = state.get('assets', {}).get(asset_id, {})
-        need(item.get('plan_sha256') == current, f'Missing/stale asset: {asset_id}')
-        checked_file(path, item)
+        checked_asset(path, asset_id, item, current)
     for line, scene in zip(plan['script'], plan['scenes']):
         key = str(scene['scene'])
         choice = state.get('selections', {}).get(key, {})
         need(choice.get('plan_sha256') == current, f'Scene {key}: no current selected take')
         batch = state.get('reviews', {}).get(key, {}).get(choice.get('batch'), {})
-        need(set(batch) == {'1', '2', '3', '4'}, f'Scene {key}: review all four takes before selection')
         inputs = input_fingerprint(path, plan, state, scene['scene'])
-        need(all(r.get('plan_sha256') == current and r.get('input_sha256') == inputs for r in batch.values()), f'Scene {key}: take reviews are stale after a plan/input image change')
-        need(len({r.get('url') for r in batch.values()}) == 4, f'Scene {key}: reviews must identify four distinct takes')
+        validate_vibes_batch_reviews(key, batch, current, inputs)
         take = batch.get(str(choice.get('take')), {})
         need(take.get('plan_sha256') == current and take.get('verdict') == 'pass', f'Scene {key}: selected take no longer passes')
         need(choice.get('source_url') == take.get('url') and choice.get('review_sha256') == plan_hash(take), f'Scene {key}: selected file belongs to an outdated/different take review')
@@ -302,5 +350,6 @@ def ready(path, plan, state):
             audio = state.get('audio', {}).get(key, {})
             need(audio.get('plan_sha256') == current and audio.get('voice') == voice, f'Scene {key}: missing/stale speech or changed voice')
             need(audio.get('text_sha256') == hashlib.sha256(line['text'].encode()).hexdigest(), f'Scene {key}: speech text mismatch')
-            media(checked_file(path, audio), 'audio')
+            _, _, speech_dur = media(checked_file(path, audio), 'audio')
+            need(speech_dur >= 0.25, f'Scene {key}: truncated/empty narration audio ({speech_dur:.2f}s); rerun studio.py tts')
     return True

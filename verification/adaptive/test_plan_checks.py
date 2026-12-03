@@ -45,3 +45,168 @@ class PlanChecks(unittest.TestCase):
     def test_incomplete_or_duplicate_review_does_not_pass(self):
         p = plan(); r = review(p); r['scenes'] = [r['scenes'][0]] * 2
         self.assertFalse(check_plan(p, r)['ready'])
+
+    def test_rejects_mouth_hidden_contradictory_cast_unsafe_motion_and_static_repetition(self):
+        p = plan(shots=4)
+        for idx, s in enumerate(p['scenes']):
+            s.update(
+                opening=f'Room angle {idx}',
+                action=f'Meera opens drawer {idx}',
+                ending=f'Drawer open {idx}',
+                image_prompt=f'Meera by drawer {idx}',
+                motion_prompt=f'Meera opens drawer {idx}.',
+            )
+        p['scenes'][0]['opening'] = 'Empty room, Meera not in frame, desk lit.'
+        p['scenes'][0]['opening_characters'] = ['CHAR-01-MEERA']
+        p['scenes'][1]['motion_prompt'] = 'Meera stands still, mouth hidden while fire dies and corpse falls.'
+        p['scenes'][2]['action'] = 'Meera stands motionless by desk.'
+        p['scenes'][3]['action'] = 'Meera stands frozen near window.'
+        errs = '\n'.join(check_plan(p, review(p))['structural_errors'])
+        self.assertIn('absent from frame', errs)
+        self.assertIn('mouth hidden', errs)
+        self.assertIn('moderation-risky', errs)
+        self.assertIn('stands still/motionless', errs)
+
+        p2 = plan(shots=4)
+        for s in p2['scenes']:
+            s['opening'] = 'Same identical room framing every shot.'
+        res2 = check_plan(p2, review(p2))
+        self.assertTrue(res2['quality_warnings'])
+
+    def test_rejects_speaking_or_mouth_opening_in_non_native_scenes(self):
+        p = plan(shots=1)
+        p['script'][0]['speaker'] = 'CHAR-01-MEERA'
+        p['scenes'][0].update(
+            audio_mode='offscreen',
+            offscreen_staging='Over-the-shoulder rear 3/4 view toward doorway.',
+            action='Meera speaks in a chilling voice, her mouth opening wide toward the hall.',
+            motion_prompt='Camera holds as she continues speaking.',
+        )
+        errs = '\n'.join(check_plan(p, review(p))['structural_errors'])
+        self.assertIn('remove speaking/mouth-opening verbs', errs)
+
+        p_native = plan(shots=1)
+        p_native['script'][0]['speaker'] = 'CHAR-01-MEERA'
+        p_native['scenes'][0].update(
+            audio_mode='native',
+            action='Meera speaks sharply toward the doorway.',
+            motion_prompt='Subtle push-in as Meera speaks clearly.',
+        )
+        self.assertEqual([], check_plan(p_native, review(p_native))['structural_errors'])
+
+    def test_impossible_180_neck_twist_and_post_approval_backward_compat(self):
+        p = plan(shots=1)
+        p['script'][0]['speaker'] = 'CHAR-01-MEERA'
+        p['scenes'][0].update(
+            audio_mode='offscreen',
+            offscreen_staging='Over-the-shoulder rear 3/4 view toward doorway.',
+            action='Meera speaks loudly while her neck turns 180 degrees unnaturally.',
+            motion_prompt='Camera holds on 180-degree neck turn.',
+        )
+        strict = check_plan(p, review(p), pre_approval=True)
+        self.assertFalse(strict['ready'])
+        strict_errs = '\n'.join(strict['structural_errors'])
+        self.assertIn('remove speaking/mouth-opening verbs', strict_errs)
+        self.assertIn('impossible 180°/360° neck/head rotation', strict_errs)
+
+        # Already-approved plans downgrade new authoring rules to warnings rather than deadlocking Flow regeneration.
+        approved_res = check_plan(p, review(p), pre_approval=False)
+        self.assertTrue(approved_res['ready'])
+        self.assertEqual([], approved_res['structural_errors'])
+        self.assertTrue(approved_res['quality_warnings'])
+
+    def test_large_durations_enforce_minimum_scenes_and_words(self):
+        p_short = plan(seconds=600, shots=20)
+        res_short = check_plan(p_short, review(p_short), pre_approval=True)
+        self.assertFalse(res_short['ready'])
+        errs = '\n'.join(res_short['structural_errors'])
+        self.assertIn('109 scenes (got 20)', errs)
+        self.assertIn('545 words', errs)
+
+        # Post-approval check softens duration gaps to warnings so in-flight legacy runs remain runnable.
+        res_post = check_plan(p_short, review(p_short), pre_approval=False)
+        self.assertTrue(res_post['ready'])
+        self.assertTrue(res_post['quality_warnings'])
+
+        p_full = plan(seconds=600, shots=110)
+        for row in p_full['script']:
+            row['text'] = 'रात के अंधेरे में हवेली का दरवाज़ा अचानक खुद ही कांप उठा।'
+        p_full['script_options'][0]['text'] = ' '.join(row['text'] for row in p_full['script'])
+        res_full = check_plan(p_full, review(p_full), pre_approval=True)
+        self.assertTrue(res_full['ready'])
+        self.assertEqual([], res_full['structural_errors'])
+
+    def test_sound_only_phrases_in_motion_prompt_warn(self):
+        p = plan(shots=1)
+        p['scenes'][0]['motion_prompt'] = 'Knocking echoes across the hallway as shadows move.'
+        res = check_plan(p, review(p))
+        self.assertTrue(res['ready'])
+        self.assertIn('sound-only phrasing', '\n'.join(res['quality_warnings']))
+
+    def test_cli_accept_script_enforces_duration_and_append_scenes_grows_chunks(self):
+        import contextlib
+        import io
+        import json
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from studio import cli, core as c
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / 'projects' / 'duration-chunk-test'
+            proj_dir.mkdir(parents=True)
+            proj = proj_dir / 'plan.json'
+            p = plan(seconds=120, shots=14)
+            c.save(proj, p)
+            c.save(proj_dir / 'state.json', {'created_at': '2026-01-01T00:00:00Z'})
+            c.save(proj_dir / 'semantic-review.json', review(p))
+
+            with patch.object(c, 'ROOT', root), \
+                 patch.object(c, 'LOCAL', root / '.local'), \
+                 patch.object(c, 'PROJECTS', root / 'projects'), \
+                 patch('runtime.run_lifecycle.require_active'):
+                err_buf, out_buf = io.StringIO(), io.StringIO()
+                with patch.object(sys, 'argv', ['studio.py', 'accept-script', '--project', str(proj), '--source', 'option-a']), \
+                     contextlib.redirect_stderr(err_buf), contextlib.redirect_stdout(out_buf):
+                    with self.assertRaises(SystemExit) as ctx:
+                        cli.main()
+                self.assertEqual(1, ctx.exception.code)
+                self.assertIn('22 scenes (got 14)', err_buf.getvalue())
+
+                extra = plan(seconds=120, shots=24)
+                for row in extra['script']:
+                    row['text'] = 'रात के अंधेरे में हवेली का दरवाज़ा अचानक तेज़ी से हिलने लगा।'
+                extra_rev = review(extra)
+                chunk_file = proj_dir / 'chunk-2.json'
+                chunk_file.write_text(
+                    json.dumps({
+                        'script': extra['script'][14:],
+                        'scenes': extra['scenes'][14:],
+                        'review_scenes': extra_rev['scenes'][14:],
+                    }),
+                    encoding='utf-8',
+                )
+                cur_plan = c.read(proj)
+                for row in cur_plan['script']:
+                    row['text'] = 'रात के अंधेरे में हवेली का दरवाज़ा अचानक तेज़ी से हिलने लगा।'
+                cur_plan['script_options'][0]['text'] = ' '.join(row['text'] for row in cur_plan['script'])
+                c.save(proj, cur_plan)
+
+                out_buf = io.StringIO()
+                with patch.object(sys, 'argv', ['studio.py', 'append-scenes', '--project', str(proj), '--chunk', str(chunk_file), '--option', 'option-a']), \
+                     contextlib.redirect_stdout(out_buf):
+                    cli.main()
+                updated = c.read(proj)
+                self.assertEqual(24, len(updated['scenes']))
+                synced_review = c.read(proj_dir / 'semantic-review.json')
+                self.assertEqual(c.plan_hash(updated), synced_review['plan_sha256'])
+                self.assertEqual(24, len(synced_review['scenes']))
+
+                out_buf = io.StringIO()
+                with patch.object(sys, 'argv', ['studio.py', 'accept-script', '--project', str(proj), '--source', 'option-a']), \
+                     contextlib.redirect_stdout(out_buf):
+                    cli.main()
+                saved_state = c.read(proj_dir / 'state.json')
+                self.assertEqual(c.plan_hash(updated), saved_state['approval']['plan_sha256'])

@@ -1,3 +1,3 @@
 # Workspace entry point
 
-Read and follow `AGENTS.md` in this directory before acting. For `onboarding`, read `docs/agent-compatibility.md`, follow `docs/onboarding.md` and execute the local installer with your actual terminal/computer tools. For production and resume, follow `skills/horror-studio/SKILL.md`. Do not assume a clone grants Chrome permissions. Do not load another project's instructions or browser profile.
+Read and follow `AGENTS.md` in this directory before acting. For `onboarding`, follow `docs/onboarding.md` and run `./onboard.ps1`. For production and resume, follow `skills/horror-studio/SKILL.md`. Keep `.env` and `.local/chrome-profile` private and never load another project's profile.

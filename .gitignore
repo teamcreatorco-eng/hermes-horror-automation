@@ -2,6 +2,7 @@
 .env.*
 !.env.example
 .local/
+.playwright-mcp/
 projects/
 .venv/
 __pycache__/

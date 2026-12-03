@@ -1,9 +1,69 @@
 """One user-facing scene-image checkpoint, bound to current input files."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+import io
 import json
+import os
+from pathlib import Path
 import re
 import secrets
 from . import core as c
+
+
+def _preview_attachment(file_path: str | Path, scene_num: int) -> tuple[str, io.BytesIO]:
+    """Encode a fast ~45KB JPEG preview for Telegram while keeping full 2K PNGs locally on disk."""
+    src = Path(file_path)
+    try:
+        from PIL import Image
+
+        with Image.open(src) as img:
+            rgb = img.convert('RGB')
+            rgb.thumbnail((960, 540))
+            buf = io.BytesIO()
+            rgb.save(buf, format='JPEG', quality=72)
+            buf.seek(0)
+            return f'scene-{scene_num:03}.jpg', buf
+    except Exception:
+        return f'scene-{scene_num:03}.png', io.BytesIO(src.read_bytes())
+
+
+def _grid_preview_attachment(items: list[dict], title: str) -> tuple[str, str, io.BytesIO, str]:
+    """Pack up to 4 numbered scene images into one labeled 2x2 JPEG sheet for rapid Telegram review."""
+    first_n = items[0]['scene']
+    last_n = items[-1]['scene']
+    key_name = f'scenes_{first_n}_{last_n}'
+    caption = f'{title} — Scenes {first_n}–{last_n}' if first_n != last_n else f'{title} — Scene {first_n}'
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+
+        cell_w, cell_h = 800, 450
+        cols = 2 if len(items) > 1 else 1
+        rows = 2 if len(items) > 2 else 1
+        canvas = Image.new('RGB', (cols * cell_w, rows * cell_h), (12, 12, 16))
+        draw = ImageDraw.Draw(canvas)
+        try:
+            font = ImageFont.load_default(size=24)
+        except TypeError:
+            font = ImageFont.load_default()
+        for idx, item in enumerate(items):
+            col, row = idx % cols, idx // cols
+            ox, oy = col * cell_w, row * cell_h
+            with Image.open(item['file']) as img:
+                rgb = img.convert('RGB')
+                rgb.thumbnail((cell_w, cell_h))
+                px = ox + (cell_w - rgb.width) // 2
+                py = oy + (cell_h - rgb.height) // 2
+                canvas.paste(rgb, (px, py))
+            label = f'Scene {item["scene"]}'
+            draw.rectangle((ox + 10, oy + 10, ox + 170, oy + 46), fill=(12, 12, 16))
+            draw.text((ox + 18, oy + 15), label, fill=(255, 232, 120), font=font)
+        buf = io.BytesIO()
+        canvas.save(buf, format='JPEG', quality=76)
+        buf.seek(0)
+        return key_name, f'scenes-{first_n:03}-{last_n:03}.jpg', buf, caption
+    except Exception:
+        fname, buf = _preview_attachment(items[0]['file'], first_n)
+        return key_name, fname, buf, caption
 
 
 def manifest(path, plan, state):
@@ -51,16 +111,17 @@ def _decide(path, plan, state, text, *, actor, owner):
     c.need(str(actor) == str(owner) and bool(owner), 'Gallery decision must come from the bound Telegram owner')
     current = manifest(path, plan, state)
     checkpoint = state.get('gallery', {})
-    c.need(checkpoint.get('id') == current['id'] and checkpoint.get('status') == 'awaiting_decision',
-           'Publish the current scene gallery before accepting a decision')
     message = text.strip()
+    match = re.fullmatch(r'regenerate\s+(\d+(?:\s*[, ]\s*\d+)*)', message, re.I)
+    allowed_statuses = ('awaiting_decision', 'continued') if match else ('awaiting_decision',)
+    c.need(checkpoint.get('id') == current['id'] and checkpoint.get('status') in allowed_statuses,
+           'Publish the current scene gallery before accepting a decision')
     if message.lower() == 'continue':
         checkpoint.update(status='continued', actor=str(actor), at=c.now())
         c.update(path, state)
         return {'continue':True, 'next':'animation'}
     if message.lower() == 'regenerate':
         return {'continue':False, 'next':'Ask which scene numbers; for example Regenerate 1, 3, 6.'}
-    match = re.fullmatch(r'regenerate\s+(\d+(?:\s*[, ]\s*\d+)*)', message, re.I)
     c.need(match, 'Reply Continue or Regenerate followed by scene numbers, for example Regenerate 1, 3')
     numbers = sorted({int(n) for n in re.findall(r'\d+', match[1])})
     valid = {s['scene'] for s in plan['scenes']}
@@ -68,6 +129,9 @@ def _decide(path, plan, state, text, *, actor, owner):
     for n in numbers:
         state.get('assets', {}).pop(f'opening-{n:03}', None)
         state.get('selections', {}).pop(str(n), None)
+        state.get('vibes_batches', {}).pop(str(n), None)
+        state.get('replacement_batches', {}).pop(str(n), None)
+        state.get('reviews', {}).pop(str(n), None)
     checkpoint.update(status='regenerating', regenerate=numbers, deliveries={}, controls_sent=False, at=c.now())
     c.update(path, state)
     return {'continue':False, 'regenerate':numbers, 'next':'Regenerate only these scene openings, then publish a fresh gallery.'}
@@ -134,6 +198,50 @@ def callback(path, data, *, owner, user_id, chat_id, chat_type, message_id, quer
                 'project':str(path), 'gallery_id':current['id']}
 
 
+def _encode_gallery_batches(scenes: list[dict], title: str, deliveries: dict | None = None) -> list[tuple[str, list[tuple[str, str, io.BytesIO, str]]]]:
+    """Build parallel-encoded un-delivered Telegram upload batches (1:1 for <=20 scenes, 2x2 grids for larger sets)."""
+    delivered = deliveries or {}
+    if len(scenes) > 20:
+        groups = [scenes[i:i + 4] for i in range(0, len(scenes), 4)]
+        meta_batches = [groups[i:i + 10] for i in range(0, len(groups), 10)]
+        encoded: list[tuple[str, list[tuple[str, str, io.BytesIO, str]]]] = []
+        pending_jobs: list[tuple[int, int, list[dict]]] = []
+        for b_idx, grp_batch in enumerate(meta_batches):
+            key = str(b_idx * 10)
+            if key in delivered:
+                continue
+            for item_idx, grp in enumerate(grp_batch):
+                pending_jobs.append((b_idx, item_idx, grp))
+        if not pending_jobs:
+            return []
+        with ThreadPoolExecutor(max_workers=min(8, max(2, os.cpu_count() or 4))) as pool:
+            results = list(pool.map(lambda job: (job[0], _grid_preview_attachment(job[2], title)), pending_jobs))
+        grouped: dict[int, list[tuple[str, str, io.BytesIO, str]]] = {}
+        for b_idx, payload in results:
+            grouped.setdefault(b_idx, []).append(payload)
+        for b_idx in sorted(grouped):
+            encoded.append((str(b_idx * 10), grouped[b_idx]))
+        return encoded
+
+    def _single(item):
+        fname, buf = _preview_attachment(item['file'], item['scene'])
+        return 'scene' + str(item['scene']), fname, buf, f'{title} — Scene {item["scene"]}'
+
+    encoded = []
+    for start in range(0, len(scenes), 10):
+        key = str(start)
+        if key in delivered:
+            continue
+        batch_items = scenes[start:start + 10]
+        if len(batch_items) > 1:
+            with ThreadPoolExecutor(max_workers=min(8, len(batch_items))) as pool:
+                entries = list(pool.map(_single, batch_items))
+        else:
+            entries = [_single(batch_items[0])]
+        encoded.append((key, entries))
+    return encoded
+
+
 def _send(path, plan, state, api, owner):
     c.need(str(owner).isdigit(), 'Bind the Telegram owner during onboarding first')
     result = _prepare(path, plan, state)
@@ -141,19 +249,15 @@ def _send(path, plan, state, api, owner):
     if checkpoint.get('status') == 'continued':
         return {'already_continued':True, 'gallery_id':result['id']}
     deliveries = checkpoint.setdefault('deliveries', {})
-    for start in range(0, len(result['scenes']), 10):
-        batch = result['scenes'][start:start+10]
-        key = str(start)
-        if key in deliveries:
-            continue
+    batches = _encode_gallery_batches(result['scenes'], plan['title'], deliveries)
+    for key, batch in batches:
         with ExitStack() as handles:
             files = {}
             media = []
-            for item in batch:
-                name = 'scene'+str(item['scene'])
-                files[name] = (f'scene-{item["scene"]:03}.png', handles.enter_context(open(item['file'], 'rb')))
-                media.append({'type':'photo', 'media':'attach://'+name,
-                              'caption':f'{plan["title"]} — Scene {item["scene"]}'})
+            for attach_name, fname, buf, caption in batch:
+                handles.callback(buf.close)
+                files[attach_name] = (fname, buf)
+                media.append({'type':'photo', 'media':'attach://'+attach_name, 'caption':caption})
             if len(batch) == 1:
                 attachment = next(iter(files.values()))
                 response = api.call('sendPhoto', {'chat_id':str(owner),'caption':media[0]['caption']}, {'photo':attachment})
@@ -167,7 +271,7 @@ def _send(path, plan, state, api, owner):
         checkpoint.update(callback_token=secrets.token_hex(8), revision=0, selected=[], owner=str(owner))
         checkpoint.pop('submitted_decision', None)
         response = api.call('sendMessage', {'chat_id':str(owner),
-                 'text':'All scene images are generated. Select scene numbers, then Regenerate selected, or Continue to animate. You can also type Continue or Regenerate 1, 3, 6.',
+                 'text':'Image generation is complete. Tap any scene numbers to regenerate, then Regenerate selected — or tap Continue to animate. (You can also type Continue or Regenerate 1, 3.)',
                  'reply_markup':json.dumps(keyboard(plan, checkpoint))})
         checkpoint['controls_message_id'] = response['message_id']
         checkpoint['controls_sent'] = True

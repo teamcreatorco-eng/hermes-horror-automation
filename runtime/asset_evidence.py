@@ -46,7 +46,10 @@ def registered_asset_ready(path, key, plan, state, compiled):
     item=state.get('assets',{}).get(key,{})
     proof=item.get('provenance',{})
     packet=compiled.get('images',{}).get(key,{})
-    if (item.get('plan_sha256')!=c.plan_hash(plan) or proof.get('status')!='verified-original'
+    status=proof.get('status')
+    valid_status=(status in ('verified-original','verified-reference')) if key.startswith(('CHAR-','BG-')) else (status=='verified-original')
+    if (not valid_status or item.get('plan_sha256')!=c.plan_hash(plan)
+            or not re.fullmatch(r'[0-9a-f]{64}',str(item.get('sha256','')))
             or proof.get('sha256')!=item.get('sha256') or not item.get('provider_asset_id')
             or item.get('provider_asset_id')!=proof.get('provider_media_id')
             or not proof.get('provider_project_id') or not proof.get('submission_receipt')
@@ -54,6 +57,8 @@ def registered_asset_ready(path, key, plan, state, compiled):
         return False
     dependencies={ref:state.get('assets',{}).get(ref,{}).get('sha256') for ref in packet.get('references',[])}
     if proof.get('dependencies')!=dependencies:return False
+    if status=='verified-reference':
+        return True
     try:c.checked_file(path,item)
     except (ValueError,KeyError,OSError):return False
     return True

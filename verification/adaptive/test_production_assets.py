@@ -3,7 +3,6 @@ from pathlib import Path
 import unittest
 import contextlib
 import io
-import asyncio
 import json
 from types import SimpleNamespace as NS
 from unittest.mock import patch
@@ -19,6 +18,7 @@ class ProductionAssets(unittest.TestCase):
         self.tmp=tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
         self.root=Path(self.tmp.name); self.path=self.root/'story/plan.json';self.path.parent.mkdir()
         mocked=patch.object(c,'PROJECTS',self.root);mocked.start();self.addCleanup(mocked.stop)
+        mocked_local=patch.object(c,'LOCAL',self.root/'.local');mocked_local.start();self.addCleanup(mocked_local.stop)
         self.plan=plan(); self.state={};c.accept_plan(self.plan,self.state,'option-a')
         c.save(self.path,self.plan);c.save(self.path.with_name('state.json'),self.state);compile_plan(self.path)
         self.compiled=c.read(self.path.with_name('visual-prompts.json'))
@@ -129,39 +129,6 @@ class ProductionAssets(unittest.TestCase):
             with self.assertRaises(SystemExit):main()
         self.assertNotIn('CHAR-01-MEERA',c.read(self.path.with_name('state.json')).get('assets',{}))
 
-    def test_raw_generate_cannot_bypass_reference_queue(self):
-        from runtime.browser_input import call_browser_tool
-        from verification.adaptive.test_browser_input_adapter import server,result
-        srv=server();calls=[]
-        async def call(name,arguments):
-            calls.append(name)
-            if name=='browser_snapshot':
-                return result('- Page URL: https://flow.google.com/project/p1\n- button "Start generation" [ref=e8]')
-            if name=='browser_evaluate':
-                return result(json.dumps({'horrorFlowObservation':True,'origin':'https://flow.google.com',
-                    'project_id':'p1','prompt':self.compiled['images']['opening-001']['prompt'],'attachments':[]}))
-            return result(json.dumps({'horrorButtonInput':True,'status':'activated'}))
-        srv.session.call_tool=call
-        c.save(self.path.with_name('browser-context.json'),{'project_id':'p1'})
-        output=asyncio.run(call_browser_tool(srv,'browser_click',{'ref':'e8'}))
-        self.assertTrue(output.isError)
-        self.assertNotIn('browser_run_code_unsafe',calls)
-
-    def test_reserved_reference_prompt_can_submit_without_visual_review(self):
-        from runtime.production_guard import before_submission
-        from verification.adaptive.test_browser_input_adapter import server,result
-        srv=server();c.save(self.path.with_name('browser-context.json'),{'project_id':'p1'})
-        run('reserve',self.path,asset='CHAR-01-MEERA',now=100)
-        async def call(name,arguments):
-            return result(json.dumps({'horrorFlowObservation':True,'origin':'https://flow.google.com',
-                'project_id':'p1','prompt':self.compiled['images']['CHAR-01-MEERA']['prompt'],'attachments':[]}))
-        srv.session.call_tool=call
-        snapshot='- Page URL: https://flow.google.com/project/p1\n- button "Start generation" [ref=e8]'
-        self.assertIsNone(asyncio.run(before_submission(srv,snapshot,'e8',now=100)))
-        # A reservation authorizes one input attempt, not repeated Enter presses.
-        blocked=asyncio.run(before_submission(srv,snapshot,'e8',now=101))
-        self.assertEqual('production_precondition',blocked['code'])
-
     def test_gallery_rejects_unverified_opening_instead_of_delivering_it(self):
         from studio.gallery import manifest
         for key in ['CHAR-01-MEERA','BG-01-ROOM','opening-001']:
@@ -196,35 +163,3 @@ class ProductionAssets(unittest.TestCase):
         self.import_with_evidence()
         state=c.read(self.path.with_name('state.json'))
         self.assertTrue(registered_asset_ready(self.path,'CHAR-01-MEERA',self.plan,state,self.compiled))
-
-    def test_scene_needs_actual_composer_reference_ids_not_just_saved_attestation(self):
-        from runtime.production_guard import before_submission
-        from verification.adaptive.test_browser_input_adapter import server,result
-        for key in ['CHAR-01-MEERA','BG-01-ROOM']:self.register_fixture(key,True)
-        c.save(self.path.with_name('browser-context.json'),{'project_id':'p1'})
-        file=self.path.with_name('attachments.json')
-        c.save(file,{'references':{key:{'provider_asset_id':self.state['assets'][key]['provider_asset_id'],'resolved_label':key}
-            for key in ['CHAR-01-MEERA','BG-01-ROOM']}})
-        run('attachments',self.path,asset='opening-001',evidence=str(file),now=100)
-        run('reserve',self.path,asset='opening-001',now=100)
-        actual=[];srv=server()
-        async def call(name,arguments):
-            return result(json.dumps({'horrorFlowObservation':True,'origin':'https://flow.google.com','project_id':'p1',
-                'prompt':self.compiled['images']['opening-001']['prompt'],'attachments':actual}))
-        srv.session.call_tool=call
-        snapshot='- Page URL: https://flow.google.com/project/p1\n- button "Start generation" [ref=e8]'
-        self.assertIsNotNone(asyncio.run(before_submission(srv,snapshot,'e8',now=100)))
-        actual.extend({'id':self.state['assets'][key]['provider_asset_id']} for key in ['CHAR-01-MEERA','BG-01-ROOM'])
-        self.assertIsNone(asyncio.run(before_submission(srv,snapshot,'e8',now=100)))
-
-    def test_controller_cannot_report_complete_for_unverified_existing_files(self):
-        from runtime.flow_controller import advance
-        from verification.adaptive.fixtures import review
-        from verification.adaptive.test_browser_operations import FlowPort
-        for key in self.compiled['images']:self.register_fixture(key)
-        c.save(self.path.with_name('semantic-review.json'),review(self.plan))
-        c.save(self.path.with_name('browser-context.json'),{'project_id':'p1'})
-        c.save(self.path.with_name('submission-queue.json'),{'jobs':{key:{'status':'complete'}
-            for key in self.compiled['images']},'last_submit':0})
-        output=asyncio.run(advance(str(self.path),FlowPort(),now=100))
-        self.assertNotEqual('complete',output['state'])

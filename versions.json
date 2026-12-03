@@ -1,7 +1,7 @@
 {
   "hermes_repository": "https://github.com/NousResearch/hermes-agent.git",
   "hermes_commit": "39c4ac3af1a5aef0715a427fd53b5fd60940e837",
-  "playwright_mcp": "0.0.86",
+  "playwright": "1.65.2",
   "nvidia_model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
   "python_min": "3.11",
   "python_max_exclusive": "3.14"
