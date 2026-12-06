@@ -3757,6 +3757,110 @@ class VibesRunnerIntegrationTests(unittest.TestCase):
         self.assertEqual([0.0, 0.0], observed_delays)
         self.assertEqual([None, None], observed_gates)
 
+    def test_vibes_in_flight_default_settled_moderation_and_dual_escalation_ladder(self):
+        from studio import cli
+
+        vibes_args = cli.parser().parse_args(["vibes"])
+        video_args = cli.parser().parse_args(["video"])
+        self.assertEqual(4, vibes_args.in_flight)
+        self.assertEqual(4, video_args.in_flight)
+
+        # 1. _sync_batch_takes settles "All video generation submissions failed" -> real moderation error on re-fetch.
+        proj = self._setup_multi_shot_project("vp-settle-mod", shots=1)
+        st = c.read(proj.with_name("state.json"))
+        b = {
+            "id": "b-settle",
+            "phase": "submitted",
+            "take_urls": [],
+            "provider_batch_id": "pbid-settle",
+            "started_at": c.now(),
+        }
+        st["vibes_batches"] = {"1": {"active_batch_id": "b-settle", "batches": {"b-settle": b}}}
+        entry = {
+            "scene": self.plan_data["scenes"][0],
+            "opening_file": Path("assets/opening-001.png"),
+            "motion_prompt": "SCENE 01",
+            "batch": b,
+            "wait_started": 0.0,
+            "session_started": 0.0,
+        }
+        api_polls = [
+            [{"id": "pbid-settle", "type": "videos", "isComplete": True, "needsPolling": False, "hasError": True, "error": "All video generation submissions failed", "content": []}],
+            [{"id": "pbid-settle", "type": "videos", "isComplete": True, "needsPolling": False, "hasError": True, "error": "This content could not be generated. Please try a different prompt.", "content": []}],
+        ]
+        fake_page = MagicMock()
+        fake_page.url = "https://vibes.ai/projects/vp-1"
+        with patch("runtime.vibes_runner._fetch_project_batches", side_effect=api_polls), \
+             patch("runtime.vibes_runner._collect_project_grid_items", return_value=[]):
+            done = vibes_runner._sync_batch_takes(
+                fake_page, proj, st, [entry], "https://vibes.ai/projects/vp-1", "vp-1", timeout_seconds=300
+            )
+        self.assertEqual(1, len(done))
+        self.assertEqual("This content could not be generated. Please try a different prompt.", b["provider_error"])
+
+        # 2. Dual-account spillover MUST try safe/ambient/camera-only prompts before spilling after 1 ChatGPT rewrite.
+        plan_obj = c.read(proj)
+        compiled = c.read(proj.with_name("visual-prompts.json"))
+        sc = plan_obj["scenes"][0]
+        st["vibes_batches"] = {
+            "1": {
+                "active_batch_id": "b-cg",
+                "llm_rewrite_tried": True,
+                "chatgpt_rewrite_count": 1,
+                "batches": {"b-cg": {"id": "b-cg"}},
+            }
+        }
+        mod_batch = {"id": "b-cg", "take_urls": [], "provider_error": "This content could not be generated. Please try a different prompt."}
+        p_safe = vibes_runner._prepare_retry_or_raise(
+            proj,
+            st,
+            sc,
+            "ChatGPT rewrite keeping bed action",
+            mod_batch,
+            {1: 1},
+            1,
+            plan=plan_obj,
+            compiled=compiled,
+            spillover_origin="primary",
+            chatgpt_rewrite_fn=lambda p: p,
+        )
+        self.assertNotIn("CLIP LENGTH", p_safe)
+        st["vibes_batches"]["1"]["active_batch_id"] = "b-safe"
+        st["vibes_batches"]["1"]["batches"]["b-safe"] = {"id": "b-safe"}
+        p_amb = vibes_runner._prepare_retry_or_raise(
+            proj,
+            st,
+            sc,
+            p_safe,
+            {"id": "b-safe", **mod_batch},
+            {1: 1},
+            1,
+            plan=plan_obj,
+            compiled=compiled,
+            spillover_origin="primary",
+            chatgpt_rewrite_fn=lambda p: p,
+        )
+        self.assertIn("Gentle atmospheric lighting flicker", p_amb)
+
+        # 3. Repeated 'All video generation submissions failed' (transient_retry_count >= 1) runs ChatGPT rewrite instead of looping same prompt.
+        st_rep = c.read(proj.with_name("state.json"))
+        st_rep["vibes_batches"] = {"1": {"active_batch_id": "b-t2", "transient_retry_count": 1, "batches": {"b-t2": {"id": "b-t2"}}}}
+        cg_rep = []
+        rewritten_t2 = vibes_runner._prepare_retry_or_raise(
+            proj,
+            st_rep,
+            sc,
+            "Stuck prompt",
+            {"id": "b-t2", "take_urls": [], "provider_error": "All video generation submissions failed"},
+            {1: 0},
+            1,
+            plan=plan_obj,
+            compiled=compiled,
+            chatgpt_rewrite_fn=lambda p: (cg_rep.append(p) or "Rewritten cleaner motion prompt"),
+        )
+        self.assertEqual(["Stuck prompt"], cg_rep)
+        self.assertEqual("Rewritten cleaner motion prompt", rewritten_t2)
+
 
 if __name__ == "__main__":
     unittest.main()

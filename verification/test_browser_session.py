@@ -343,7 +343,7 @@ class BrowserSessionTests(unittest.TestCase):
 
         vibes_args = cli.parser().parse_args(["vibes"])
         self.assertEqual(95.0, vibes_args.gap)
-        self.assertEqual(1, vibes_args.in_flight)
+        self.assertEqual(4, vibes_args.in_flight)
         self.assertFalse(vibes_args.no_second_profile)
         self.assertFalse(vibes_args.fresh_vibes)
         self.assertFalse(vibes_args.all_scenes)

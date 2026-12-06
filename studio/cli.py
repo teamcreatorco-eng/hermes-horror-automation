@@ -47,7 +47,7 @@ def parser():
             sp.add_argument('--no-gallery', action='store_true')
         if name == 'vibes':
             sp.add_argument('--gap', type=float, default=95.0, help='Maximum wait seconds between Vibes submissions per account (default: 95s)')
-            sp.add_argument('--in-flight', type=int, default=1, help='Maximum concurrent active Vibes batches per account (default: 1)')
+            sp.add_argument('--in-flight', type=int, default=4, help='Maximum concurrent active Vibes batches per account (default: 4)')
             sp.add_argument('--second-profile', help='Optional secondary Chrome profile directory for 2x Vibes speed (defaults to .local/chrome-profile-2 if initialized)')
             sp.add_argument('--no-second-profile', action='store_true', help='Disable automatic secondary Chrome Vibes profile')
             sp.add_argument('--fresh-vibes', action='store_true', help='Create fresh Vibes projects in both Chrome profiles before submitting')
@@ -70,7 +70,7 @@ def parser():
             sp.add_argument('--provider', choices=c.VIDEO_PROVIDERS, help='Override plan video_provider (vibes | pavo)')
             sp.add_argument('--gap', type=float, help='Seconds between submissions per account')
             sp.add_argument('--stagger', type=float, default=0.0, help='Secondary Chrome stagger delay in seconds (Pavo, default: 0s)')
-            sp.add_argument('--in-flight', type=int, default=1, help='Maximum concurrent Vibes batches per account')
+            sp.add_argument('--in-flight', type=int, default=4, help='Maximum concurrent Vibes batches per account (default: 4)')
             sp.add_argument('--upscale-tabs', type=int, default=2, help='Concurrent free.upscaler.video tabs per Chrome (Pavo)')
             sp.add_argument('--no-upscale', action='store_true', help='Skip 2K Detail upscaling (Pavo)')
             sp.add_argument('--second-profile', help='Optional secondary Chrome profile directory')

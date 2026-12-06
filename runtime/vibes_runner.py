@@ -1378,11 +1378,27 @@ def _sync_batch_takes(
                 _save_state(path, state)
             finished.append(entry)
         elif failed_complete:
+            settled_err = provider_error or batch.get("provider_error") or "Generation failed on Vibes."
+            if (
+                api_batches is not None
+                and batch.get("provider_batch_id")
+                and re.search(r"all\s+video\s+generation\s+submissions\s+failed", settled_err, re.I)
+            ):
+                try:
+                    page.wait_for_timeout(1500)
+                    refetched = _fetch_project_batches(page, project_id) or []
+                    settled_api = next((b for b in refetched if b.get("id") == batch["provider_batch_id"]), None)
+                    if settled_api is not None:
+                        better_err = _extract_api_batch_error(settled_api)
+                        if better_err:
+                            settled_err = better_err
+                except Exception:
+                    pass
             with _STATE_LOCK:
                 batch["take_urls"] = []
                 batch["api_complete"] = True
                 batch["phase"] = "generated"
-                batch["provider_error"] = provider_error or batch.get("provider_error") or "Generation failed on Vibes."
+                batch["provider_error"] = settled_err
                 _save_state(path, state)
             finished.append(entry)
         elif live_elapsed >= timeout_seconds or (wall_elapsed >= timeout_seconds and grace_elapsed >= 60.0):
@@ -2433,6 +2449,7 @@ def _prepare_retry_or_raise(
             node = state.setdefault("vibes_batches", {}).setdefault(str(n), {})
             rewrite_tried = bool(node.get("llm_rewrite_tried"))
             chatgpt_tries = int(node.get("chatgpt_rewrite_count", 0))
+            transient_used_pre = int(node.get("transient_retry_count", 0))
         if spillover_origin is not None and _is_vibes_generation_limit_error(batch) and not batch.get("take_urls"):
             _record_replacement_and_clear(path, state, n, batch["id"])
             rewritten = _rewrite_motion_prompt_from_approved(
@@ -2440,7 +2457,7 @@ def _prepare_retry_or_raise(
             )
             raise _SpilloverScene(scene, spillover_origin, rewritten, provider_err or "generation limit")
         should_skip_rewrite_for_throttle = bool(
-            (is_rate_limit or (is_transient and not is_moderation and not batch.get("take_urls")))
+            (is_rate_limit or (is_transient and not is_moderation and transient_used_pre == 0 and not batch.get("take_urls")))
             and chatgpt_rewrite_fn is not None
             and llm_rewrite_fn is None
         )
@@ -2473,10 +2490,13 @@ def _prepare_retry_or_raise(
                 flush=True,
             )
             return rewritten
-        if spillover_origin is not None and rewrite_tried:
+        if spillover_origin is not None and rewrite_tried and not (
+            is_moderation and not batch.get("take_urls") and current_prompt != _camera_only_motion_prompt()
+        ):
             if chatgpt_rewrite_fn is not None and llm_rewrite_fn is None:
                 _record_replacement_and_clear(path, state, n, batch["id"])
-                raise _SpilloverScene(scene, spillover_origin, current_prompt, provider_err or "all takes rejected")
+                spill_prompt = _camera_only_motion_prompt() if is_moderation else current_prompt
+                raise _SpilloverScene(scene, spillover_origin, spill_prompt, provider_err or "all takes rejected")
             rewritten = _rewrite_motion_prompt_from_approved(
                 scene, plan, compiled, state, current_prompt, provider_err, llm_fn=llm_rewrite_fn, allow_live_llm=allow_live_llm
             )
@@ -3605,7 +3625,7 @@ def run_vibes(
     vision_fn=vision_fallback.call_vision_json,
     timeout_seconds: int = 420,
     submit_gap_seconds: float = 30.0,
-    max_in_flight: int = 3,
+    max_in_flight: int = 4,
     poll_seconds: float = 2.0,
     min_takes_to_review: int = 1,
     fresh_vibes: bool = False,
