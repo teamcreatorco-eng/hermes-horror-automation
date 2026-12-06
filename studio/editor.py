@@ -97,29 +97,13 @@ def clean_speech(source, output, seconds, *, trim_to_speech: bool = False, fps: 
     c.need(kept_tight and speech_seconds > .10, f'Speech file contains no usable speech ({source.name}, {duration:.2f}s); rerun studio.py tts to regenerate narration.')
     c.need(not (len(cuts) == 1 and cuts[0][0] == 0 and cuts[0][1] >= duration - .1), 'Speech file is effectively silent')
 
-    # Keep the voiceover completely intact without internal cuts whenever the spoken span fits naturally at 1.0x.
+    # Keep the voiceover completely intact without any internal cuts — outer leading/trailing silence trim only.
     head_cut = cuts[0][1] if (cuts and cuts[0][0] == 0) else 0.0
     tail_cut = cuts[-1][0] if (cuts and cuts[-1][1] >= duration - 0.001) else duration
     span_dur = max(0.10, tail_cut - head_cut) if tail_cut > head_cut else duration
     max_spoken = max(.1, seconds - .025)
-    if span_dur <= max_spoken:
-        kept = [(head_cut, tail_cut)]
-        active_seconds = span_dur
-    elif seconds >= 4.0 and span_dur + 0.16 <= seconds:
-        # Collapse only genuinely dead >0.55s gaps internally down to 0.35s so horror pacing stays natural without awkward hangs.
-        kept, cur_pos = [], head_cut
-        for start, end in cuts:
-            if start <= head_cut or end >= tail_cut:
-                continue
-            if (end - start) >= 0.55:
-                kept.append((cur_pos, start + 0.16))
-                cur_pos = end - 0.14
-        if tail_cut > cur_pos:
-            kept.append((cur_pos, tail_cut))
-        active_seconds = sum(e - s for s, e in kept) if kept else span_dur
-    else:
-        kept = kept_tight
-        active_seconds = speech_seconds
+    kept = [(head_cut, tail_cut)]
+    active_seconds = span_dur
 
     rate = 1.0
     req = active_seconds / max_spoken
@@ -162,6 +146,210 @@ def clean_speech(source, output, seconds, *, trim_to_speech: bool = False, fps: 
             'tempo_multiplier': rate, 'output_seconds': samples / 48000,
             'trimmed_seconds': max(0.0, seconds - samples / 48000), 'kept_frames': kept_frames,
             'review_limit': 'Conservative amplitude-based silence detection is not speech recognition; listen to line boundaries.'}
+
+
+def _measure_continuous_span(source: Path) -> tuple[float, float, float, float]:
+    """Inspect a continuous voiceover file for outer leading/trailing silence without internal slicing."""
+    _, _, duration = c.media(source, 'audio')
+    scan = ff(['-i', str(source), '-af', 'aresample=48000,silencedetect=noise=-40dB:d=0.15', '-f', 'null', '-']).stderr
+    starts = [float(x) for x in re.findall(r'silence_start: ([\d.]+)', scan)]
+    ends = [float(x) for x in re.findall(r'silence_end: ([\d.]+)', scan)]
+    cuts = []
+    for start, end in zip(starts, ends):
+        if end - start < .15:
+            continue
+        if start < .025:
+            cuts.append((0.0, max(0.0, end - .02)))
+        elif end >= duration - .025:
+            cuts.append((min(duration, start + .04), duration))
+        else:
+            cuts.append((start + .04, end - .04))
+    kept_tight, cursor = [], 0.0
+    for start, end in cuts:
+        if start > cursor:
+            kept_tight.append((cursor, start))
+        cursor = end
+    if cursor < duration:
+        kept_tight.append((cursor, duration))
+    speech_seconds = sum(e - s for s, e in kept_tight)
+    c.need(kept_tight and speech_seconds > .10, f'Speech file contains no usable speech ({source.name}, {duration:.2f}s); rerun studio.py tts to regenerate narration.')
+    c.need(not (len(cuts) == 1 and cuts[0][0] == 0 and cuts[0][1] >= duration - .1), 'Speech file is effectively silent')
+    head_cut = cuts[0][1] if (cuts and cuts[0][0] == 0) else 0.0
+    tail_cut = cuts[-1][0] if (cuts and cuts[-1][1] >= duration - 0.001) else duration
+    span_dur = max(0.10, tail_cut - head_cut) if tail_cut > head_cut else duration
+    return duration, head_cut, tail_cut, span_dur
+
+
+def _allocate_block_video_frames(orig_frames_list: list[int], weights: list[int], target_total_frames: int, fps: Fraction) -> list[int]:
+    """Allocate whole video frames per scene (cutting only video tails) totaling target_total_frames."""
+    k = len(orig_frames_list)
+    if k == 0:
+        return []
+    total_orig = sum(orig_frames_list)
+    goal = max(k, min(total_orig, int(target_total_frames)))
+    if goal >= total_orig:
+        return list(orig_frames_list)
+    floors = [min(orig, max(6, round(min(3.50, orig / float(fps)) * float(fps)))) for orig in orig_frames_list]
+    if sum(floors) > goal:
+        scale = float(goal) / float(max(1, sum(floors)))
+        floors = [max(1, min(orig, int(f * scale))) for f, orig in zip(floors, orig_frames_list)]
+    frames = list(floors)
+    rem = goal - sum(frames)
+    safe_weights = [max(1.0, float(w)) for w in weights]
+    while rem > 0:
+        room = [i for i in range(k) if frames[i] < orig_frames_list[i]]
+        if not room:
+            break
+        wsum = sum(safe_weights[i] for i in room)
+        added = 0
+        for i in room:
+            share = int(round(rem * (safe_weights[i] / wsum)))
+            give = min(orig_frames_list[i] - frames[i], share)
+            if give > 0:
+                frames[i] += give
+                added += give
+        rem = goal - sum(frames)
+        if added == 0:
+            for i in sorted(room, key=lambda idx: (orig_frames_list[idx] - frames[idx], safe_weights[idx]), reverse=True):
+                if rem <= 0:
+                    break
+                take = min(rem, orig_frames_list[i] - frames[i])
+                frames[i] += take
+                rem -= take
+            break
+    while sum(frames) > goal:
+        over = sum(frames) - goal
+        reducible = [i for i in range(k) if frames[i] > 1]
+        if not reducible:
+            break
+        for i in sorted(reducible, key=lambda idx: frames[idx], reverse=True):
+            if over <= 0:
+                break
+            cut = min(over, frames[i] - 1)
+            frames[i] -= cut
+            over -= cut
+    return frames
+
+
+def _render_continuous_audio_block(
+    path: Path,
+    work: Path,
+    block_entry: dict,
+    group_indices: list[int],
+    plan: dict,
+    sources: list[Path],
+    durations: list[float],
+    original_hashes: list[list[str]],
+    fps: Fraction,
+    trim_to_speech: bool,
+    keep_full_scenes: bool,
+    min_trim_excess: float,
+) -> tuple[Path, float, dict[int, int], list[dict]]:
+    """Process one unbroken multi-scene voiceover file with zero internal cuts; trim only video tails."""
+    blk_src = c.checked_file(path, block_entry)
+    duration, head_cut, tail_cut, active_span = _measure_continuous_span(blk_src)
+    orig_frames_list = [len(original_hashes[idx]) for idx in group_indices]
+    block_raw_video = sum(durations[idx] for idx in group_indices)
+    max_spoken = max(0.10, block_raw_video - 0.025)
+    req = active_span / max_spoken
+    c.need(
+        active_span <= max_spoken,
+        f'{blk_src.name}: continuous narration requires {req:.2f}x speed (exceeds 1.0x natural velocity limit; '
+        f'{active_span:.2f}s > {max_spoken:.2f}s across {len(group_indices)} clips={block_raw_video:.2f}s). '
+        f'Generate slightly brisker once in AI Studio or lengthen/adjust clips; no audio speedup, internal cut, or video hold was added.',
+    )
+
+    should_trim = bool(trim_to_speech and not keep_full_scenes)
+    total_orig_frames = sum(orig_frames_list)
+    if should_trim:
+        natural = min(block_raw_video, active_span + 0.35) if (active_span + 0.35 <= block_raw_video) else min(block_raw_video, active_span + 0.12)
+        excess = max(0.0, block_raw_video - natural)
+        min_cut_frames = max(3, round(max(0.0, float(min_trim_excess)) * float(fps)))
+        want_total_frames = min(total_orig_frames, max(len(group_indices) * 6, math.ceil(natural * float(fps))))
+        if excess >= max(0.0, float(min_trim_excess)) and (total_orig_frames - want_total_frames) >= min_cut_frames:
+            weights = [
+                max(2, len(re.sub(r'\s+', '', str(plan['script'][idx].get('text') or ''))))
+                for idx in group_indices
+            ]
+            kept_frames_list = _allocate_block_video_frames(orig_frames_list, weights, want_total_frames, fps)
+        else:
+            kept_frames_list = list(orig_frames_list)
+    else:
+        kept_frames_list = list(orig_frames_list)
+
+    block_out_frames = sum(kept_frames_list)
+    block_used_dur = block_out_frames / float(fps)
+    s_a = plan['scenes'][group_indices[0]]['scene']
+    s_b = plan['scenes'][group_indices[-1]]['scene']
+    blk_out = work / f'block-{s_a:03}-{s_b:03}.wav'
+    samples_out = round(block_used_dur * 48000)
+    lead_delay_ms = 100 if (active_span + 0.25 <= block_used_dur) else 15
+    ff([
+        '-v', 'error', '-i', str(blk_src), '-vn',
+        '-af', (
+            f'atrim=start={head_cut:.6f}:end={tail_cut:.6f},asetpts=PTS-STARTPTS,'
+            f'aresample=48000,loudnorm=I=-14:TP=-2:LRA=7,'
+            f'adelay={lead_delay_ms}:all=1,apad,atrim=end_sample={samples_out}'
+        ),
+        '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le', str(blk_out),
+    ])
+
+    # Preserve subtle Vibes ambient bed continuously under block if any source clip carries audio.
+    if plan.get('workflow_mode') == 'chatgpt' and any(
+        any(s.get('codec_type') == 'audio' for s in c.probe(sources[idx])['streams'])
+        for idx in group_indices
+    ):
+        try:
+            sfx_parts = []
+            sfx_inputs = []
+            for j, idx in enumerate(group_indices):
+                src = sources[idx]
+                used_scene_dur = kept_frames_list[j] / float(fps)
+                scene_samples = round(used_scene_dur * 48000)
+                if any(s.get('codec_type') == 'audio' for s in c.probe(src)['streams']):
+                    sfx_inputs.extend(['-i', str(src)])
+                    sfx_parts.append(f'[{len(sfx_inputs) // 2 - 1}:a]aresample=48000,apad,atrim=end_sample={scene_samples},asetpts=PTS-STARTPTS[sx{j}]')
+                else:
+                    sfx_inputs.extend(['-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000'])
+                    sfx_parts.append(f'[{len(sfx_inputs) // 2 - 1}:a]atrim=end_sample={scene_samples},asetpts=PTS-STARTPTS[sx{j}]')
+            bed_wav = work / f'block-{s_a:03}-{s_b:03}-sfx.wav'
+            bed_graph = ';'.join(sfx_parts) + ';' + ''.join(f'[sx{j}]' for j in range(len(group_indices))) + f'concat=n={len(group_indices)}:v=0:a=1[bed]'
+            ff(['-v', 'error', *sfx_inputs, '-filter_complex', bed_graph, '-map', '[bed]', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le', str(bed_wav)])
+            mixed_wav = work / f'block-{s_a:03}-{s_b:03}-mix.wav'
+            ff([
+                '-v', 'error', '-i', str(blk_out), '-i', str(bed_wav),
+                '-filter_complex',
+                f'[1:a]aresample=48000,apad,atrim=end_sample={samples_out},volume=0.18[sfx];'
+                f'[0:a][sfx]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.95[out]',
+                '-map', '[out]', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le', str(mixed_wav),
+            ])
+            mixed_wav.replace(blk_out)
+        except Exception:
+            pass
+
+    trim_targets: dict[int, int] = {}
+    audits: list[dict] = []
+    for j, idx in enumerate(group_indices):
+        kf = kept_frames_list[j]
+        used_d = kf / float(fps)
+        orig_d = durations[idx]
+        if kf < orig_frames_list[j]:
+            trim_targets[idx] = kf
+        mode = 'native-tts-fallback' if plan['scenes'][idx]['audio_mode'] == 'native' else plan['scenes'][idx]['audio_mode']
+        audits.append({
+            'mode': mode,
+            'continuous_block': blk_src.name,
+            'original_seconds': duration,
+            'speech_seconds': active_span,
+            'kept_intervals': [[head_cut, tail_cut]],
+            'internal_audio_cuts': 0,
+            'tempo_multiplier': 1.0,
+            'output_seconds': used_d,
+            'trimmed_seconds': max(0.0, orig_d - used_d),
+            'kept_frames': kf,
+            'review_limit': 'Continuous unbroken full-block voiceover; zero internal audio cuts.',
+        })
+    return blk_out, block_used_dur, trim_targets, audits
 
 
 def concat_file(file, entries):
@@ -219,13 +407,84 @@ def render(path, plan, state, *, trim_to_speech: bool = True, keep_full_scenes: 
     used_durations = list(durations)
     used_hashes = [list(h) for h in original_hashes]
     trim_jobs = []
+    has_vid_audio_flags = [
+        any(s.get('codec_type') == 'audio' for s in c.probe(src)['streams'])
+        for src in sources
+    ]
+    use_native_flags = [
+        scene['audio_mode'] == 'ambient'
+        or (scene['audio_mode'] == 'native' and (has_vid_audio_flags[idx] or str(scene['scene']) not in state.get('audio', {})))
+        for idx, scene in enumerate(plan['scenes'])
+    ]
+    current_plan_hash = c.plan_hash(plan)
+    scene_num_to_idx = {scene['scene']: idx for idx, scene in enumerate(plan['scenes'])}
+    block_starts: dict[int, tuple[dict, list[int]]] = {}
+    covered_by_block: set[int] = set()
+    for blk in (state.get('audio_blocks') or []):
+        if not isinstance(blk, dict) or blk.get('plan_sha256') != current_plan_hash:
+            continue
+        sc_nums = blk.get('scenes') or []
+        if len(sc_nums) < 2 or not all(sn in scene_num_to_idx for sn in sc_nums):
+            continue
+        idxs = [scene_num_to_idx[sn] for sn in sc_nums]
+        if idxs != list(range(idxs[0], idxs[0] + len(idxs))):
+            continue
+        if any(idx in covered_by_block or use_native_flags[idx] for idx in idxs):
+            continue
+        expected_speech = c.plan_hash([plan['script'][idx]['text'] for idx in idxs])
+        if blk.get('speech_sha256') != expected_speech:
+            continue
+        blk_voice = blk.get('voice') or {}
+        blk_voice_key = (blk_voice.get('provider'), blk_voice.get('id'), blk_voice.get('name'), blk_voice.get('plan_sha256'))
+        if any(
+            (
+                (v := state.get('voices', {}).get(plan['script'][idx]['speaker']) or {}).get('provider'),
+                v.get('id'),
+                v.get('name'),
+                v.get('plan_sha256'),
+            ) != blk_voice_key
+            for idx in idxs
+        ):
+            continue
+        try:
+            c.checked_file(path, blk)
+        except Exception:
+            continue
+        block_starts[idxs[0]] = (blk, idxs)
+        covered_by_block.update(idxs)
+
+    processed_indices: set[int] = set()
     for idx, (scene, src, duration) in enumerate(zip(plan['scenes'], sources, durations)):
+        if idx in processed_indices:
+            continue
+        if idx in block_starts:
+            blk_entry, group_idxs = block_starts[idx]
+            blk_out, block_used_dur, trim_targets, audits = _render_continuous_audio_block(
+                path,
+                work,
+                blk_entry,
+                group_idxs,
+                plan,
+                sources,
+                durations,
+                original_hashes,
+                fps,
+                trim_to_speech,
+                keep_full_scenes,
+                min_trim_excess,
+            )
+            audio_files.append((blk_out, block_used_dur))
+            for g_idx, g_audit in zip(group_idxs, audits):
+                processed_indices.add(g_idx)
+                used_durations[g_idx] = g_audit['output_seconds']
+                if g_idx in trim_targets:
+                    g_scene_num = plan['scenes'][g_idx]['scene']
+                    trim_jobs.append((g_idx, sources[g_idx], work / f'scene-{g_scene_num:03}-trim.mp4', trim_targets[g_idx]))
+                records.append({'scene': plan['scenes'][g_idx]['scene'], 'source': str(sources[g_idx]), 'duration': g_audit['output_seconds'], **g_audit})
+            continue
         n = scene['scene']; wav = work/f'line-{n:03}.wav'
-        has_vid_audio = any(s.get('codec_type') == 'audio' for s in c.probe(src)['streams'])
-        use_native_track = (
-            scene['audio_mode'] == 'ambient'
-            or (scene['audio_mode'] == 'native' and (has_vid_audio or str(n) not in state.get('audio', {})))
-        )
+        has_vid_audio = has_vid_audio_flags[idx]
+        use_native_track = use_native_flags[idx]
         if use_native_track:
             # Native character audio / ambient SFX and original motion remain on one clock.
             if has_vid_audio:
@@ -248,7 +507,7 @@ def render(path, plan, state, *, trim_to_speech: bool = True, keep_full_scenes: 
             kept_frames = audit.get('kept_frames')
             used_dur = audit['output_seconds']
             # In ChatGPT workflow, preserve subtle ambient/SFX from Vibes underneath narrator speech when present.
-            if plan.get('workflow_mode') == 'chatgpt' and any(s.get('codec_type') == 'audio' for s in c.probe(src)['streams']):
+            if plan.get('workflow_mode') == 'chatgpt' and has_vid_audio:
                 mixed_wav = work / f'line-{n:03}-mix.wav'
                 samples_out = round(used_dur * 48000)
                 try:

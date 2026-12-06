@@ -151,7 +151,12 @@ def _select_aistudio_voice(page, chosen_voice: str | None) -> str | None:
     while time.monotonic() < search_deadline:
         search_box = page.locator(search_sel).first
         if search_box.is_visible():
-            search_box.fill(chosen_voice)
+            try:
+                search_box.click(timeout=2000)
+                search_box.fill("")
+                search_box.type(chosen_voice, delay=35)
+            except Exception:
+                search_box.fill(chosen_voice)
             break
         page.wait_for_timeout(150)
 
@@ -592,80 +597,37 @@ def _speech_exceeds_video_budget(
 
 
 def _compact_excess_pauses(audio_file: Path, clip_budget: float) -> bool:
-    """Losslessly trim leading/trailing dead air and excess pauses gently without altering voice speed."""
+    """Trim only outer leading/trailing dead air as one unbroken span — never make internal voiceover cuts."""
     if clip_budget <= 0 or not audio_file.is_file():
         return False
 
-    def _run_pass(min_sil: float, pad: float, noise_db: int = -36) -> bool:
-        try:
-            dur, gaps = _detect_silence_gaps(audio_file, noise_db=noise_db, min_silence=min_sil)
-        except Exception:
-            return False
-        if not gaps or dur <= _MIN_SPEECH_DURATION_SECONDS:
-            return False
-        cuts: list[tuple[float, float]] = []
-        for st, en in gaps:
-            if st <= 0.02:
-                cuts.append((0.0, max(0.0, en - 0.02)))
-            elif en >= dur - 0.02:
-                cuts.append((min(dur, st + 0.02), dur))
-            elif en - st >= min_sil and (st + pad) < (en - pad):
-                cuts.append((st + pad, en - pad))
-        if not cuts:
-            return False
-        kept: list[tuple[float, float]] = []
-        cur = 0.0
-        for st, en in cuts:
-            if st > cur + 0.01:
-                kept.append((cur, st))
-            cur = max(cur, en)
-        if cur < dur - 0.01:
-            kept.append((cur, dur))
-        active = sum(en - st for st, en in kept)
-        if not kept or active < _MIN_SPEECH_DURATION_SECONDS or active >= dur - 0.04:
-            return False
-        tmp = audio_file.with_suffix(".compact.wav")
-        try:
-            graph = [f"[0:a]asplit={len(kept)}" + "".join(f"[s{i}]" for i in range(len(kept)))]
-            for i, (st, en) in enumerate(kept):
-                seg = max(0.005, en - st)
-                fout = max(0.0, seg - 0.002)
-                graph.append(
-                    f"[s{i}]atrim=start={st:.4f}:end={en:.4f},asetpts=PTS-STARTPTS,"
-                    f"afade=t=in:d=0.002,afade=t=out:st={fout:.4f}:d=0.002[p{i}]"
-                )
-            graph.append("".join(f"[p{i}]" for i in range(len(kept))) + f"concat=n={len(kept)}:v=0:a=1[out]")
-            editor.ff(["-v", "error", "-i", str(audio_file), "-filter_complex", ";".join(graph), "-map", "[out]", "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", str(tmp)])
-            _, _, new_dur = c.media(tmp, "audio")
-            if new_dur >= _MIN_SPEECH_DURATION_SECONDS and new_dur < dur - 0.04:
-                tmp.replace(audio_file)
-                return True
-        except Exception:
-            pass
-        finally:
-            tmp.unlink(missing_ok=True)
+    try:
+        dur, gaps = _detect_silence_gaps(audio_file, noise_db=-40, min_silence=0.12)
+    except Exception:
         return False
-
-    # Pass 1: preserve natural <0.30s breathing pauses, trimming only long dead gaps & edges.
-    target_cap = max(0.2, clip_budget - 0.03)
-    changed = _run_pass(0.30, 0.06, noise_db=-36)
-    _, _, now_dur = c.media(audio_file, "audio")
-    if now_dur <= target_cap:
-        return changed
-    # Pass 2: tighten shorter >=0.11s silences if still slightly over clip_budget at 1.0x.
-    if _run_pass(0.11, 0.015, noise_db=-36):
-        changed = True
-        _, _, now_dur = c.media(audio_file, "audio")
-        if now_dur <= target_cap:
-            return changed
-    # Pass 3 & 4: trim AI Studio ambient/breath room-tone pauses (-31dB / -28dB) when still just over budget.
-    for min_sil, pad, ndb in ((0.10, 0.012, -31), (0.06, 0.004, -28)):
-        if _run_pass(min_sil, pad, noise_db=ndb):
-            changed = True
-            _, _, now_dur = c.media(audio_file, "audio")
-            if now_dur <= target_cap:
-                return changed
-    return changed
+    if not gaps or dur <= _MIN_SPEECH_DURATION_SECONDS:
+        return False
+    head_cut = max(0.0, gaps[0][1] - 0.02) if gaps[0][0] <= 0.02 else 0.0
+    tail_cut = min(dur, gaps[-1][0] + 0.02) if gaps[-1][1] >= dur - 0.02 else dur
+    active = tail_cut - head_cut
+    if active < _MIN_SPEECH_DURATION_SECONDS or active >= dur - 0.04:
+        return False
+    tmp = audio_file.with_suffix(".compact.wav")
+    try:
+        editor.ff([
+            "-v", "error", "-i", str(audio_file),
+            "-af", f"atrim=start={head_cut:.4f}:end={tail_cut:.4f},asetpts=PTS-STARTPTS",
+            "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", str(tmp),
+        ])
+        _, _, new_dur = c.media(tmp, "audio")
+        if new_dur >= _MIN_SPEECH_DURATION_SECONDS and new_dur < dur - 0.04:
+            tmp.replace(audio_file)
+            return True
+    except Exception:
+        pass
+    finally:
+        tmp.unlink(missing_ok=True)
+    return False
 
 
 def _generate_aistudio_with_pace_fit(
@@ -940,6 +902,116 @@ def _contiguous_missing_blocks(
     return blocks
 
 
+def _contiguous_audio_subgroups(
+    plan: dict,
+    block: list[tuple[dict, dict]],
+    project_path: Path,
+    state: dict,
+) -> list[list[tuple[dict, dict]]]:
+    """Group scenes inside block into uninterrupted runs separated only by real-audio native/ambient scenes."""
+    block_map = {sc["scene"]: (ln, sc) for ln, sc in block}
+    groups: list[list[tuple[dict, dict]]] = []
+    cur: list[tuple[dict, dict]] = []
+    for scene in plan.get("scenes", []):
+        n = scene["scene"]
+        if n in block_map:
+            is_separated = (
+                scene.get("audio_mode") == "ambient"
+                or (scene.get("audio_mode") == "native" and not _native_clip_needs_tts_fallback(project_path, state, n))
+            )
+            if is_separated:
+                if cur:
+                    groups.append(cur)
+                    cur = []
+            else:
+                cur.append(block_map[n])
+        elif cur:
+            groups.append(cur)
+            cur = []
+    if cur:
+        groups.append(cur)
+    return groups or [list(block)]
+
+
+def _process_continuous_block_wav(
+    block_wav: Path,
+    block: list[tuple[dict, dict]],
+    plan: dict,
+    project_path: Path,
+    state: dict,
+    narration_dir: Path,
+    identity_direction: str,
+    chosen_voice: str | None,
+    existing: dict[int, Path],
+) -> list[dict]:
+    """Validate and keep continuous sub-block audio unbroken (zero internal cuts) plus compatibility slices."""
+    sub_groups = _contiguous_audio_subgroups(plan, block, project_path, state)
+    budgets_by_scene = {sc["scene"]: _clip_budget_seconds(project_path, state, sc["scene"]) for _, sc in block}
+
+    if len(sub_groups) == 1:
+        sub_wav_pairs: list[tuple[list[tuple[dict, dict]], Path]] = [(sub_groups[0], block_wav)]
+    else:
+        combined_rows: list[tuple[dict, dict]] = []
+        sub_targets: list[Path] = []
+        sub_budgets: list[float] = []
+        for grp in sub_groups:
+            sa, sb = grp[0][1]["scene"], grp[-1][1]["scene"]
+            combined_rows.append(({"text": " ".join(ln["text"] for ln, _ in grp)}, {"scene": sa}))
+            if len(grp) == 1:
+                sub_targets.append(narration_dir / f"narration-{sa:04}.wav")
+            else:
+                sub_targets.append(narration_dir / f"narration-subblock-{sa:04}-{sb:04}.wav")
+            g_buds = [budgets_by_scene.get(sc["scene"], 0.0) for _, sc in grp]
+            sub_budgets.append(sum(g_buds) if all(b > 0 for b in g_buds) else 0.0)
+        split_block_wav_to_scenes(block_wav, combined_rows, sub_targets, clip_budgets=sub_budgets)
+        sub_wav_pairs = list(zip(sub_groups, sub_targets))
+
+    block_errors: list[str] = []
+    block_records: list[dict] = []
+    for grp, sub_wav in sub_wav_pairs:
+        g_buds = [budgets_by_scene.get(sc["scene"], 0.0) for _, sc in grp]
+        total_vid = sum(g_buds)
+        has_all_clips = bool(g_buds) and all(b > 0 for b in g_buds)
+        if has_all_clips:
+            _, _, _, active_span = editor._measure_continuous_span(sub_wav)
+            max_spoken = max(0.10, total_vid - 0.025)
+            if active_span > max_spoken:
+                sa, sb = grp[0][1]["scene"], grp[-1][1]["scene"]
+                lbl = f"Scene {sa}" if sa == sb else f"Scenes {sa}-{sb}"
+                block_errors.append(
+                    f"{lbl} ({active_span:.2f}s continuous voiceover > {max_spoken:.2f}s across {len(grp)} clips)"
+                )
+                continue
+
+        if len(grp) == 1:
+            ln, sc = grp[0]
+            n = sc["scene"]
+            target_wav = narration_dir / f"narration-{n:04}.wav"
+            if sub_wav.resolve() != target_wav.resolve():
+                shutil.copy2(sub_wav, target_wav)
+            save_narration_identity(target_wav, narration_identity(ln["text"], identity_direction, chosen_voice))
+            existing[n] = target_wav
+        else:
+            ref_files = [narration_dir / f"narration-{sc['scene']:04}.wav" for _, sc in grp]
+            split_block_wav_to_scenes(sub_wav, grp, ref_files, clip_budgets=g_buds)
+            for (ln, sc), rf in zip(grp, ref_files):
+                save_narration_identity(rf, narration_identity(ln["text"], identity_direction, chosen_voice))
+                existing[sc["scene"]] = rf
+            block_records.append({
+                "scenes": [sc["scene"] for _, sc in grp],
+                "wav": sub_wav,
+                "speech_sha256": c.plan_hash([ln["text"] for ln, _ in grp]),
+            })
+
+    if block_errors:
+        raise RuntimeError(
+            f"Single-go full-script voiceover downloaded cleanly (1 download), but {'; '.join(block_errors)} "
+            "exceeded total selected clip duration at 1.0x natural velocity (no audio cuts added). "
+            "Adjust script length or re-run once — do NOT slice or speed up voiceover."
+        )
+    return block_records
+
+
 def run_tts(
     project: str | Path,
     *,
@@ -992,25 +1064,66 @@ def run_tts(
                 n = scene["scene"]
                 for ext in ("wav", "mp3", "m4a"):
                     _archive_stale_narration(narration_dir / f"narration-{n:04}.{ext}")
+            state["audio_blocks"] = []
 
         existing: dict[int, Path] = {}
+        pending_block_records: list[dict] = []
+        valid_cached_block_scenes: set[int] = set()
+        for blk in (state.get("audio_blocks") or []):
+            if not isinstance(blk, dict) or blk.get("plan_sha256") != current_hash:
+                continue
+            sc_list = blk.get("scenes") or []
+            if len(sc_list) < 2:
+                continue
+            try:
+                blk_wav = c.checked_file(path, blk)
+                buds = [_clip_budget_seconds(path, state, sn) for sn in sc_list]
+                if all(b > 0 for b in buds):
+                    _, _, _, active_span = editor._measure_continuous_span(blk_wav)
+                    if active_span <= max(0.10, sum(buds) - 0.025):
+                        valid_cached_block_scenes.update(sc_list)
+                        pending_block_records.append({
+                            "scenes": list(sc_list),
+                            "wav": blk_wav,
+                            "speech_sha256": blk.get("speech_sha256"),
+                        })
+                else:
+                    valid_cached_block_scenes.update(sc_list)
+                    pending_block_records.append({
+                        "scenes": list(sc_list),
+                        "wav": blk_wav,
+                        "speech_sha256": blk.get("speech_sha256"),
+                    })
+            except Exception:
+                continue
+
         if from_audio is not None:
             src_audio = Path(from_audio).expanduser().resolve()
             c.media(src_audio, "audio")
             narration_dir.mkdir(parents=True, exist_ok=True)
             block_wav = narration_dir / "narration-supplied-full.wav"
             shutil.copy2(src_audio, block_wav)
-            budgets = [_clip_budget_seconds(path, state, sc["scene"]) for _, sc in speech_rows]
-            out_files = [narration_dir / f"narration-{sc['scene']:04}.wav" for _, sc in speech_rows]
-            split_block_wav_to_scenes(block_wav, speech_rows, out_files, clip_budgets=budgets)
-            for (line, scene), out_wav in zip(speech_rows, out_files):
+            if len(speech_rows) >= 2:
+                pending_block_records = _process_continuous_block_wav(
+                    block_wav,
+                    speech_rows,
+                    plan,
+                    path,
+                    state,
+                    narration_dir,
+                    identity_direction,
+                    chosen_voice,
+                    existing,
+                )
+            else:
+                line, scene = speech_rows[0]
                 n = scene["scene"]
-                ferr, vd = _speech_exceeds_video_budget(out_wav, path, state, n)
-                if ferr and _compact_excess_pauses(out_wav, vd):
-                    ferr, _ = _speech_exceeds_video_budget(out_wav, path, state, n)
+                out_wav = narration_dir / f"narration-{n:04}.wav"
+                shutil.copy2(block_wav, out_wav)
+                ferr, _ = _speech_exceeds_video_budget(out_wav, path, state, n)
                 if ferr:
                     _archive_stale_narration(out_wav)
-                    continue
+                    raise RuntimeError(f"Scene {n}: {ferr}")
                 save_narration_identity(out_wav, narration_identity(line["text"], identity_direction, chosen_voice))
                 existing[n] = out_wav
 
@@ -1034,13 +1147,11 @@ def run_tts(
                         raise
                     _archive_stale_narration(candidate)
                     continue
-                fit_err, vdur = _speech_exceeds_video_budget(candidate, path, state, n)
-                if fit_err and _compact_excess_pauses(candidate, vdur):
-                    save_narration_identity(candidate, expected_identity)
+                if n not in valid_cached_block_scenes:
                     fit_err, _ = _speech_exceeds_video_budget(candidate, path, state, n)
-                if fit_err:
-                    _archive_stale_narration(candidate)
-                    continue
+                    if fit_err:
+                        _archive_stale_narration(candidate)
+                        continue
                 existing[n] = candidate
                 break
 
@@ -1095,12 +1206,12 @@ def run_tts(
                             if target_seconds is not None:
                                 block_target = float(target_seconds) * (len(block) / float(len(speech_rows)))
                                 if total_budget > 0:
-                                    block_target = min(block_target, total_budget * 0.94)
+                                    block_target = min(block_target, total_budget * 0.90)
                             elif total_budget > 0:
-                                block_target = total_budget * 0.88
+                                block_target = total_budget * 0.85
                             else:
                                 plan_target = plan.get("target_seconds")
-                                block_target = (float(plan_target) * (len(block) / float(max(1, len(plan.get("scenes", []))))) * 0.90) if plan_target else (len(block) * 4.5)
+                                block_target = (float(plan_target) * (len(block) / float(max(1, len(plan.get("scenes", []))))) * 0.88) if plan_target else (len(block) * 4.5)
 
                             total_words = sum(len((line.get("text") or "").split()) for line, _ in block)
                             positive_budgets = [b for b in budgets if b > 0]
@@ -1113,16 +1224,16 @@ def run_tts(
                                 )
                             )
                             if tight_pace:
-                                tight_target = max(4.0, (total_budget * 0.80) if total_budget > 0 else block_target)
+                                tight_target = max(4.0, (total_budget * 0.75) if total_budget > 0 else block_target)
                                 block_dir_hint = (
-                                    f"Calm, suspenseful, deep conversational North Indian Hinglish horror storyteller, "
-                                    f"crisp connected delivery pacing naturally over roughly {tight_target:.0f} seconds "
-                                    f"across {len(block)} lines with brief 0.2s line transitions"
+                                    f"Calm, suspenseful, crisp conversational North Indian Hinglish horror storyteller, "
+                                    f"connected brisk natural delivery finishing all {len(block)} lines comfortably under {tight_target:.0f} seconds "
+                                    f"with short natural breaths and NO long pauses"
                                 )
                             else:
                                 block_dir_hint = (
                                     f"{voice_direction}; pace naturally over roughly {max(4.0, block_target):.0f} seconds "
-                                    f"across {len(block)} lines with a clean pause at every blank line"
+                                    f"across {len(block)} lines with brief clean pauses"
                                 )
                             joined_text = "\n\n".join(line["text"].strip() for line, _ in block)
                             first_n, last_n = block[0][1]["scene"], block[-1][1]["scene"]
@@ -1130,39 +1241,19 @@ def run_tts(
                             if block_wav.exists():
                                 _archive_stale_narration(block_wav)
                             generate_narration(page, joined_text, block_dir_hint, block_wav)
-                            out_files = [narration_dir / f"narration-{sc['scene']:04}.wav" for _, sc in block]
-                            split_block_wav_to_scenes(block_wav, block, out_files, clip_budgets=budgets)
-
-                            def _check_block_fits() -> list[tuple[dict, dict, Path]]:
-                                bad: list[tuple[dict, dict, Path]] = []
-                                for (ln, sc), ow in zip(block, out_files):
-                                    ferr, vd = _speech_exceeds_video_budget(ow, path, state, sc["scene"])
-                                    if ferr and _compact_excess_pauses(ow, vd):
-                                        ferr, _ = _speech_exceeds_video_budget(ow, path, state, sc["scene"])
-                                    if ferr:
-                                        bad.append((ln, sc, ow))
-                                return bad
-
-                            overflowed = _check_block_fits()
-                            overflow_nums = {sc["scene"] for _, sc, _ in overflowed}
-                            for (line, scene), out_wav in zip(block, out_files):
-                                n = scene["scene"]
-                                if n in overflow_nums:
-                                    _archive_stale_narration(out_wav)
-                                    continue
-                                save_narration_identity(out_wav, narration_identity(line["text"], identity_direction, chosen_voice))
-                                existing[n] = out_wav
+                            new_records = _process_continuous_block_wav(
+                                block_wav,
+                                block,
+                                plan,
+                                path,
+                                state,
+                                narration_dir,
+                                identity_direction,
+                                chosen_voice,
+                                existing,
+                            )
+                            pending_block_records.extend(new_records)
                             aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
-                            if overflowed:
-                                bad_parts = [
-                                    f"Scene {sc['scene']} ({len((ln.get('text') or '').split())}w / {_clip_budget_seconds(path, state, sc['scene']):.2f}s)"
-                                    for ln, sc, _ in overflowed
-                                ]
-                                raise RuntimeError(
-                                    f"Single-go full-script voiceover downloaded cleanly (1 download), but {', '.join(bad_parts)} "
-                                    "exceeded the selected clip's 1.0x natural velocity budget after pause compaction. "
-                                    "Valid scene WAVs are saved; shorten the listed scene line(s) or re-run only missing scenes with --chunk-mode scene — do NOT loop full TTS again."
-                                )
                         else:
                             for line, scene in block:
                                 n = scene["scene"]
@@ -1192,6 +1283,7 @@ def run_tts(
         final_voice_name = chosen_voice or "selected-ui-voice"
         if chosen_voice and not voice_lock_file.exists():
             store.save(voice_lock_file, {"voice_name": final_voice_name})
+        voice_chosen_at = c.now()
         speaker_voices: dict[str, dict] = {}
         for line, scene in speech_rows:
             n = scene["scene"]
@@ -1204,7 +1296,7 @@ def run_tts(
                     "id": final_voice_name,
                     "name": final_voice_name,
                     "plan_sha256": current_hash,
-                    "chosen_at": c.now(),
+                    "chosen_at": voice_chosen_at,
                 }
                 speaker_voices[speaker] = voice_record
             state.setdefault("voices", {})[speaker] = voice_record
@@ -1217,6 +1309,26 @@ def run_tts(
                 evidence=f"Verified {selected_provider} ({final_voice_name}) output via deterministic runner.",
             )
             state.setdefault("audio", {})[str(n)] = item
+        imported_blocks: list[dict] = []
+        seen_block_scenes: set[tuple[int, ...]] = set()
+        for blk_rec in pending_block_records:
+            key = tuple(blk_rec["scenes"])
+            if key in seen_block_scenes:
+                continue
+            seen_block_scenes.add(key)
+            first_sc = blk_rec["scenes"][0]
+            last_sc = blk_rec["scenes"][-1]
+            blk_speaker = plan["script"][first_sc - 1]["speaker"]
+            blk_voice = speaker_voices.get(blk_speaker) or next(iter(speaker_voices.values()))
+            blk_item = c.import_file(path, blk_rec["wav"], "audio", f"block-{first_sc:03}-{last_sc:03}")
+            blk_item.update(
+                scenes=list(blk_rec["scenes"]),
+                plan_sha256=current_hash,
+                speech_sha256=blk_rec["speech_sha256"],
+                voice=blk_voice.copy(),
+            )
+            imported_blocks.append(blk_item)
+        state["audio_blocks"] = imported_blocks
         c.update(path, state)
 
         return {

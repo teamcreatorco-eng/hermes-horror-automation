@@ -683,7 +683,7 @@ class TTSRunnerTests(unittest.TestCase):
         self.assertGreater(d1, 20.0)
         self.assertGreater(d2, 3.0)
 
-    def test_compact_excess_pauses_rescues_paused_take_without_regeneration(self):
+    def test_compact_excess_pauses_trims_only_outer_dead_air_never_cuts_internal_speech(self):
         proj = self.root / "projects/pause-compact/plan.json"
         (proj.parent / "videos").mkdir(parents=True)
         (proj.parent / "narration").mkdir(parents=True)
@@ -707,21 +707,15 @@ class TTSRunnerTests(unittest.TestCase):
 
         def fake_generate(_page, _text, _dir, target):
             gen_calls.append(Path(target))
-            # 9 x 0.25s speech tones (2.25s total speech -> 1.05x on 2.2s video) separated by 8 x 0.13s gaps (1.04s < 0.15s clean_speech min_silence, raw 3.29s -> 1.54x fail).
-            inputs = []
-            parts = []
-            idx = 0
-            for k in range(9):
-                inputs.extend(["-f", "lavfi", "-i", f"sine=frequency={330 + 20 * k}:sample_rate=24000:duration=0.25"])
-                parts.append(f"[{idx}:a]")
-                idx += 1
-                if k < 8:
-                    inputs.extend(["-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=0.13"])
-                    parts.append(f"[{idx}:a]")
-                    idx += 1
+            # 0.40s outer lead silence + (0.80s speech + 0.25s internal breath + 0.80s speech = 1.85s unbroken interior) + 0.80s outer tail silence = 3.05s > 2.60s clip.
             editor.ff([
-                "-v", "error", *inputs,
-                "-filter_complex", "".join(parts) + f"concat=n={idx}:v=0:a=1[out]",
+                "-v", "error",
+                "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=0.40",
+                "-f", "lavfi", "-i", "sine=frequency=340:sample_rate=24000:duration=0.80",
+                "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=0.25",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=24000:duration=0.80",
+                "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=0.80",
+                "-filter_complex", "[0:a][1:a][2:a][3:a][4:a]concat=n=5:v=0:a=1[out]",
                 "-map", "[out]", "-c:a", "pcm_s16le", str(target),
             ])
             return Path(target)
@@ -735,10 +729,25 @@ class TTSRunnerTests(unittest.TestCase):
              patch("runtime.tts_runner.generate_narration", side_effect=fake_generate):
             tts_runner.run_tts(proj, voice_name="Riko")
 
-        # Rescued in a single generation call by lossless pause compaction.
+        # Rescued in 1 generation cleanly without touching the internal 0.25s pause; direct _compact_excess_pauses trims ONLY outer dead air.
         self.assertEqual(1, len(gen_calls))
-        _, _, dur = c.media(proj.parent / "narration/narration-0001.wav", "audio")
-        self.assertLess(dur, 2.75)
+        out_wav = proj.parent / "narration/narration-0001.wav"
+        self.assertTrue(tts_runner._compact_excess_pauses(out_wav, 2.00))
+        _, _, dur = c.media(out_wav, "audio")
+        self.assertLessEqual(dur, 2.00)
+        self.assertGreaterEqual(dur, 1.80)
+
+        # Pure internal multi-pause audio MUST NOT be chopped internally if outer trim does not suffice.
+        chopped_guard = self.root / "no-internal-chop.wav"
+        editor.ff([
+            "-v", "error",
+            "-f", "lavfi", "-i", "sine=frequency=360:sample_rate=24000:duration=0.90",
+            "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=0.35",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=24000:duration=0.90",
+            "-filter_complex", "[0:a][1:a][2:a]concat=n=3:v=0:a=1[out]",
+            "-map", "[out]", "-c:a", "pcm_s16le", str(chopped_guard),
+        ])
+        self.assertFalse(tts_runner._compact_excess_pauses(chopped_guard, 1.80))
 
     def test_silent_native_vibes_clip_gets_tts_fallback_in_ready_and_editor(self):
         proj = self.root / "projects/silent-native/plan.json"
@@ -958,7 +967,8 @@ class TTSRunnerTests(unittest.TestCase):
         self.assertIn(p_gap["script"][0]["text"], gap_calls[0][0])
         self.assertIn(p_gap["script"][2]["text"], gap_calls[0][0])
 
-        # 2. In full mode, even when one slice still overflows clip budget, never regenerate a 2nd block or fan out per-scene calls.
+        # 2. In full mode, continuous voiceover fits across two clips (5.50s <= 6.00s total) without internal cuts,
+        #    while true total overflow (>6.00s) fails cleanly after strictly 1 download (never retrying/chopping audio).
         proj = self.root / "projects/full-one-go-overflow/plan.json"
         (proj.parent / "narration").mkdir(parents=True)
         (proj.parent / "videos").mkdir(parents=True)
@@ -979,7 +989,7 @@ class TTSRunnerTests(unittest.TestCase):
 
         seen_calls = []
 
-        def fake_generate(_page, text, direction, target):
+        def fake_generate_fit(_page, text, direction, target):
             seen_calls.append((text, direction))
             editor.ff([
                 "-v", "error",
@@ -997,12 +1007,44 @@ class TTSRunnerTests(unittest.TestCase):
              patch("runtime.tts_runner._wait_for_ready_input"), \
              patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
              patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
-             patch("runtime.tts_runner.generate_narration", side_effect=fake_generate):
-            with self.assertRaisesRegex(RuntimeError, r"1 download.*Scene 1.*do NOT loop full TTS"):
-                tts_runner.run_tts(proj, voice_name="Riko")
+             patch("runtime.tts_runner.generate_narration", side_effect=fake_generate_fit):
+            res_fit = tts_runner.run_tts(proj, voice_name="Riko")
+            # Re-running cached must NOT open Chrome again even though Scene 1 alone was 3.50s > 3.0s clip 1!
+            res_fit_2 = tts_runner.run_tts(proj, voice_name="Riko")
 
-        self.assertEqual(1, len(seen_calls))  # Strictly 1 go, 1 download — zero whole-block retry or per-scene fan-out!
-        self.assertTrue((proj.parent / "narration/narration-0002.wav").is_file())  # Scene 2 valid slice preserved!
+        self.assertEqual(2, res_fit["narrated_scenes"])
+        self.assertEqual(2, res_fit_2["narrated_scenes"])
+        self.assertEqual(1, len(seen_calls))
+        saved_state = c.read(proj.with_name("state.json"))
+        self.assertEqual(1, len(saved_state.get("audio_blocks", [])))
+        self.assertEqual([1, 2], saved_state["audio_blocks"][0]["scenes"])
+
+        # True total overflow (>6.00s) fails after strictly 1 download without retrying or chopping pauses.
+        seen_calls.clear()
+
+        def fake_generate_over(_page, text, direction, target):
+            seen_calls.append((text, direction))
+            editor.ff([
+                "-v", "error",
+                "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=24000:duration=4.50",
+                "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=0.40",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=24000:duration=3.00",
+                "-filter_complex", "[0:a][1:a][2:a]concat=n=3:v=0:a=1[out]",
+                "-map", "[out]", "-c:a", "pcm_s16le", str(target),
+            ])
+            return Path(target)
+
+        with patch("runtime.tts_runner.open_session", return_value=cm), \
+             patch("runtime.tts_runner.select_page", return_value=fake_page), \
+             patch("runtime.tts_runner._open_aistudio_composer"), \
+             patch("runtime.tts_runner._wait_for_ready_input"), \
+             patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
+             patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
+             patch("runtime.tts_runner.generate_narration", side_effect=fake_generate_over):
+            with self.assertRaisesRegex(RuntimeError, r"1 download.*exceeded total selected clip duration"):
+                tts_runner.run_tts(proj, voice_name="Riko", force=True)
+
+        self.assertEqual(1, len(seen_calls))  # Strictly 1 go, 1 download — zero retries!
 
         # 3. Pre-flight check rejects absurdly bloated script lines (>20w / ~4.5w/s) BEFORE opening Chrome (0 voices generated).
         p["script"][0]["text"] = " ".join(["शब्द"] * 65)

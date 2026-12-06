@@ -226,6 +226,71 @@ class SkipIntroTests(unittest.TestCase):
             self.assertLess(rgb_bytes[px_in + 1], 40)
             self.assertLess(rgb_bytes[px_out], 20)
 
+    def test_continuous_audio_block_never_slices_voiceover_trims_only_video_clips(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src1 = root / 'clip-1.mp4'
+            src2 = root / 'clip-2.mp4'
+            for src in (src1, src2):
+                editor.ff([
+                    '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=24',
+                    '-t', '5.0', '-c:v', 'libx264', '-profile:v', 'high', '-level:v', '3.1',
+                    '-pix_fmt', 'yuv420p', '-an', src,
+                ])
+            # Unbroken 7.4s continuous block: 5.30s first clause (>5.0s clip1) + 0.30s breath + 1.80s second clause.
+            blk_wav = root / 'block-full.wav'
+            editor.ff([
+                '-v', 'error',
+                '-f', 'lavfi', '-i', 'sine=frequency=340:sample_rate=48000:duration=5.30',
+                '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=mono:d=0.30',
+                '-f', 'lavfi', '-i', 'sine=frequency=480:sample_rate=48000:duration=1.80',
+                '-filter_complex', '[0:a][1:a][2:a]concat=n=3:v=0:a=1[out]',
+                '-map', '[out]', '-c:a', 'pcm_s16le', blk_wav,
+            ])
+            plan = {
+                'title': 'Continuous Voiceover Test',
+                'scenes': [
+                    {'scene': 1, 'audio_mode': 'narration'},
+                    {'scene': 2, 'audio_mode': 'narration'},
+                ],
+                'script': [
+                    {'scene': 1, 'speaker': 'NARRATOR', 'text': 'Peepal ke ped ke neeche bahut gehra sannata aur andhera tha.'},
+                    {'scene': 2, 'speaker': 'NARRATOR', 'text': 'Ravi chaukanna tha.'},
+                ],
+            }
+            p_hash = c.plan_hash(plan)
+            voice = {'provider': 'google-ai-studio', 'id': 'Riko', 'name': 'Riko', 'plan_sha256': p_hash}
+            project = root / 'proj'
+            project.mkdir()
+            cfg = {'preferences': {'skip_intro': True}}
+            state = {
+                'selections': {'1': {'file': str(src1)}, '2': {'file': str(src2)}},
+                'voices': {'NARRATOR': voice},
+                'audio_blocks': [{
+                    'scenes': [1, 2],
+                    'file': str(blk_wav),
+                    'sha256': c.digest(blk_wav),
+                    'plan_sha256': p_hash,
+                    'speech_sha256': c.plan_hash([row['text'] for row in plan['script']]),
+                    'voice': voice,
+                }],
+            }
+            with patch.object(c, 'LOCAL', root), patch.object(c, 'config', return_value=cfg), \
+                 patch.object(c, 'ready'), patch.object(c, 'update'), \
+                 patch.object(c, 'checked_file', side_effect=lambda _p, item: Path(item['file'])):
+                res = editor.render(project / 'plan.json', plan, state)
+
+            rep = c.read(res['edit_report'])
+            self.assertEqual(2, len(rep['scenes']))
+            for sc_rep in rep['scenes']:
+                self.assertEqual(1, len(sc_rep['kept_intervals']))
+                self.assertEqual(0, sc_rep['internal_audio_cuts'])
+                self.assertEqual(1.0, sc_rep['tempo_multiplier'])
+            self.assertGreater(rep['dead_tail_trimmed_seconds'], 1.5)
+            speech_ffconcat = (Path(res['edit_report']).parent / 'speech.ffconcat').read_text(encoding='utf-8')
+            self.assertEqual(1, speech_ffconcat.count('file '))
+            self.assertEqual(rep['story_frames'], len(editor.frame_hashes(res['video_path'])))
+
 
 if __name__ == '__main__':
     unittest.main()

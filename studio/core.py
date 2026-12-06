@@ -240,6 +240,10 @@ def accept_plan(plan, state, source):
             if audio.get('plan_sha256')==old.get('plan_sha256'):
                 audio['plan_sha256']=current
                 if audio.get('voice'):audio['voice']['plan_sha256']=current
+        for blk in state.get('audio_blocks',[]):
+            if isinstance(blk, dict) and blk.get('plan_sha256')==old.get('plan_sha256'):
+                blk['plan_sha256']=current
+                if blk.get('voice'):blk['voice']['plan_sha256']=current
     state['approval']={'by':'script-intake','source':source,'plan_sha256':current,
                        'visual_sha256':visual,'speech_sha256':speech,'at':now()}
 

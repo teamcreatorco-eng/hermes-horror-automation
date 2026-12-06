@@ -41,7 +41,7 @@ Run each stage sequentially without asking per-shot permissions:
 4. **Final Edit & Delivery (`studio.py edit`):**
    - `python studio.py ready --project PROJECT/plan.json`
    - `python studio.py edit --project PROJECT/plan.json`
-   - Never speeds up voiceover (`1.0x`) or video (`fps` untouched), leaves spoken audio continuous without internal slicing whenever it fits, trims only excess trailing silence/clip tail, and composites any onboarded intro (`studio.py intro`) and proportional bottom-right channel logo (`studio.py logo`: `h=76`, `right=72`, `bottom=75` at `1280x720`). Deliver final MP4 from `delivery.json` to Telegram.
+   - Never speeds up voiceover (`1.0x`) or video (`fps` untouched), NEVER makes any internal cut/slice/pause-chop anywhere inside the voiceover (keeps contiguous multi-scene voiceovers as 1 unbroken track, trimming **only** excess video clip tails to align visuals), and composites any onboarded intro (`studio.py intro`) and proportional bottom-right channel logo (`studio.py logo`: `h=76`, `right=72`, `bottom=75` at `1280x720`). Deliver final MP4 from `delivery.json` to Telegram.
 
 ## 3. Onboarding, login & blockers
 
