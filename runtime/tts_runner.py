@@ -24,7 +24,7 @@ DEFAULT_VOICE_DIRECTION = (
     "Calm, suspenseful, deep conversational North Indian Hinglish horror storyteller, "
     "deliberate unhurried natural pacing, clear pauses between lines, never rushed"
 )
-_FULL_BLOCK_MAX_SCENES = 60
+_FULL_BLOCK_MAX_SCENES = 120
 
 
 def narration_identity(text: str, direction: str, voice_name: str | None) -> str:
@@ -359,6 +359,8 @@ def _wait_for_settled_aistudio_audio(
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     short_seen_at: float | None = None
     dl_checked_at = 0.0
+    dl_attempts = 0
+    dl_cooldown_s = 5.0 if timeout_ms >= 5000 else 1.5
     saw_generating = False
     saw_audio_reset = False
     stable_src: str | None = None
@@ -397,8 +399,9 @@ def _wait_for_settled_aistudio_audio(
                 now = time.monotonic()
                 if short_seen_at is None:
                     short_seen_at = now
-                if now - short_seen_at >= settle_for_download_s and now - dl_checked_at >= 2.0:
+                if dl_attempts < 3 and now - short_seen_at >= settle_for_download_s and now - dl_checked_at >= dl_cooldown_s:
                     dl_checked_at = now
+                    dl_attempts += 1
                     dl_raw = _download_aistudio_wav(page)
                     if dl_raw is not None:
                         return dl_raw
@@ -414,8 +417,9 @@ def _wait_for_settled_aistudio_audio(
             now = time.monotonic()
             if short_seen_at is None:
                 short_seen_at = now
-            if now - short_seen_at >= settle_for_download_s and now - dl_checked_at >= 2.0:
+            if dl_attempts < 3 and now - short_seen_at >= settle_for_download_s and now - dl_checked_at >= dl_cooldown_s:
                 dl_checked_at = now
+                dl_attempts += 1
                 dl_raw = _download_aistudio_wav(page)
                 if dl_raw is not None:
                     return dl_raw
@@ -910,25 +914,17 @@ def _contiguous_missing_blocks(
     *,
     max_lines: int = _FULL_BLOCK_MAX_SCENES,
 ) -> list[list[tuple[dict, dict]]]:
-    """Group consecutive missing speech scenes together in one cohesive block (breaking only on non-TTS scenes or max_lines)."""
-    pos_by_scene = {sc["scene"]: idx for idx, sc in enumerate(plan.get("scenes", []))}
+    """Group missing speech scenes into one single-go block when max_lines > 1, or 1-per-scene when max_lines == 1."""
     blocks: list[list[tuple[dict, dict]]] = []
     cur: list[tuple[dict, dict]] = []
-    last_pos: int | None = None
     for line, scene in speech_rows:
         n = scene["scene"]
         if n in existing:
-            if cur:
-                blocks.append(cur)
-                cur = []
-            last_pos = None
             continue
-        pos = pos_by_scene.get(n, n)
-        if cur and (len(cur) >= max_lines or (last_pos is not None and pos != last_pos + 1)):
+        cur.append((line, scene))
+        if len(cur) >= max_lines:
             blocks.append(cur)
             cur = []
-        cur.append((line, scene))
-        last_pos = pos
     if cur:
         blocks.append(cur)
     return blocks
@@ -978,9 +974,7 @@ def run_tts(
         if not speech_rows:
             return {"project": str(path), "narrated_scenes": 0, "native_only": True}
 
-        effective_direction = voice_direction
-        if target_seconds is not None:
-            effective_direction = f"{voice_direction} [target_seconds={float(target_seconds):.1f}]"
+        identity_direction = voice_direction
 
         narration_dir = path.parent / "narration"
         if (force or from_audio is not None) and narration_dir.is_dir():
@@ -1001,14 +995,14 @@ def run_tts(
             split_block_wav_to_scenes(block_wav, speech_rows, out_files, clip_budgets=budgets)
             for (line, scene), out_wav in zip(speech_rows, out_files):
                 n = scene["scene"]
-                save_narration_identity(out_wav, narration_identity(line["text"], effective_direction, chosen_voice))
+                save_narration_identity(out_wav, narration_identity(line["text"], identity_direction, chosen_voice))
                 existing[n] = out_wav
 
         for line, scene in speech_rows:
             n = scene["scene"]
             if n in existing:
                 continue
-            expected_identity = narration_identity(line["text"], effective_direction, chosen_voice)
+            expected_identity = narration_identity(line["text"], identity_direction, chosen_voice)
             for ext in ("wav", "mp3", "m4a"):
                 candidate = narration_dir / f"narration-{n:04}.{ext}"
                 if not candidate.is_file():
@@ -1035,6 +1029,18 @@ def run_tts(
                 break
 
         if len(existing) < len(speech_rows):
+            for line, scene in speech_rows:
+                n = scene["scene"]
+                if n in existing:
+                    continue
+                vdur = _clip_budget_seconds(path, state, n)
+                if vdur > 0:
+                    words = len((line.get("text") or "").split())
+                    if words > max(20, int(vdur * 4.5)):
+                        raise RuntimeError(
+                            f"Scene {n} script text ({words} words) cannot fit at 1.0x speed inside its {vdur:.2f}s video clip; "
+                            "fix that scene's text cleanly instead of generating voices repeatedly."
+                        )
             aud_progress = notifications.LiveProgress(path, "audio")
             aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
             dl_dir = Path(download_dir or default_download_dir()).resolve()
@@ -1121,29 +1127,25 @@ def run_tts(
                                 return bad
 
                             overflowed = _check_block_fits()
-                            # Keep cohesive single-take narration whenever any scene overflows: retry WHOLE script once calmly before individual fallback.
-                            if overflowed:
-                                _archive_stale_narration(block_wav)
-                                for ow in out_files:
-                                    _archive_stale_narration(ow)
-                                retry_target = max(4.0, (total_budget * 0.82) if total_budget > 0 else (block_target * 0.85))
-                                retry_dir = (
-                                    f"Calm, suspenseful, deep conversational North Indian Hinglish horror storyteller, "
-                                    f"steady natural pace smoothly completing all {len(block)} lines within {retry_target:.0f} seconds with concise pauses"
-                                )
-                                generate_narration(page, joined_text, retry_dir, block_wav)
-                                split_block_wav_to_scenes(block_wav, block, out_files, clip_budgets=budgets)
-                                overflowed = _check_block_fits()
-
                             overflow_nums = {sc["scene"] for _, sc, _ in overflowed}
                             for (line, scene), out_wav in zip(block, out_files):
                                 n = scene["scene"]
                                 if n in overflow_nums:
                                     _archive_stale_narration(out_wav)
-                                    _generate_aistudio_with_pace_fit(page, line["text"], voice_direction, out_wav, path, state, n)
-                                save_narration_identity(out_wav, narration_identity(line["text"], effective_direction, chosen_voice))
+                                    continue
+                                save_narration_identity(out_wav, narration_identity(line["text"], identity_direction, chosen_voice))
                                 existing[n] = out_wav
                             aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
+                            if overflowed:
+                                bad_parts = [
+                                    f"Scene {sc['scene']} ({len((ln.get('text') or '').split())}w / {_clip_budget_seconds(path, state, sc['scene']):.2f}s)"
+                                    for ln, sc, _ in overflowed
+                                ]
+                                raise RuntimeError(
+                                    f"Single-go full-script voiceover downloaded cleanly (1 download), but {', '.join(bad_parts)} "
+                                    "exceeded the selected clip's 1.0x natural velocity budget after pause compaction. "
+                                    "Valid scene WAVs are saved; shorten the listed scene line(s) or re-run only missing scenes with --chunk-mode scene — do NOT loop full TTS again."
+                                )
                         else:
                             for line, scene in block:
                                 n = scene["scene"]
@@ -1153,7 +1155,7 @@ def run_tts(
                                         raise RuntimeError("AI Studio narrator voice changed during generation; restore locked voice before continuing.")
                                 out_wav = narration_dir / f"narration-{n:04}.wav"
                                 _generate_aistudio_with_pace_fit(page, line["text"], voice_direction, out_wav, path, state, n)
-                                save_narration_identity(out_wav, narration_identity(line["text"], effective_direction, chosen_voice))
+                                save_narration_identity(out_wav, narration_identity(line["text"], identity_direction, chosen_voice))
                                 existing[n] = out_wav
                                 aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
                 else:
@@ -1165,7 +1167,7 @@ def run_tts(
                             continue
                         out_mp3 = narration_dir / f"narration-{n:04}.mp3"
                         _generate_elevenlabs(page, line["text"], out_mp3)
-                        save_narration_identity(out_mp3, narration_identity(line["text"], effective_direction, chosen_voice))
+                        save_narration_identity(out_mp3, narration_identity(line["text"], identity_direction, chosen_voice))
                         existing[n] = out_mp3
                         aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
             aud_progress.update(f"Voiceover is complete ({len(existing)} / {len(speech_rows)} lines).")

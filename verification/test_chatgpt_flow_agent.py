@@ -1554,6 +1554,71 @@ class ChatGPTAndFlowAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("Vadodara ke paas ek chhote se gaon mein Raghav akela rehta tha.", script_rows[0]["text"])
         self.assertTrue(plan_doc["script_options"][0]["full_story"].startswith("Vadodara ke paas"))
 
+        # Hinglish native character dialogue stays audio_mode='native' and narr_missing never duplicates covered lines.
+        hinglish_story = (
+            "Peepal Ke Ped\n\n"
+            "Ravi roz raat gaon ke purane peepal ke ped ke neeche Meera se milne jaata tha. "
+            "Meera khoobsurat thi, lekin usne kabhi apne ghar ka pata nahi bataya.\n\n"
+            "Agle din Ravi ne gaon ki daadi ko tasveer dikhayi.\n\n"
+            'Woh boli, "Beta, Meera toh tees saal pehle isi ped ke neeche mar gayi thi!"\n\n'
+            "Us raat Ravi phir ped ke paas gaya. Meera muskurayi.\n\n"
+            '"Ab tum bhi mujhe chhodkar nahi jaa sakte."'
+        )
+        hinglish_chars = cp.parse_character_prompts(
+            "| @CHAR-01-RAVI | Ravi | villager |\n"
+            "| @CHAR-02-MEERA | Meera | ghostly woman in red saree |\n"
+            "| @CHAR-03-DAADI | Daadi | elderly village woman |\n"
+        )
+        hinglish_anim = (
+            "SCENE 01 — Raat\n"
+            "TIMESTAMP: 00:00 – 00:05 (5 sec)\n"
+            "ASSETS: Village tree + @CHAR-01-RAVI\n"
+            "SPEAKER: NARRATOR (layer in edit)\n"
+            "STILL IMAGE PROMPT:\n2D cartoon village night tree, @CHAR-01-RAVI, --ar 16:9.\n"
+            "ANIMATION + AUDIO PROMPT:\nCLIP LENGTH: 5 seconds\nSCENE ACTION: @CHAR-01-RAVI stands under the tree.\n"
+            "MOUTH / DIALOGUE RULE: All characters keep relaxed closed mouths in quiet silence.\n"
+            "CAMERA MOVEMENT: Slow push-in.\n"
+            'SOUND DESIGN: Night wind. (Narrator VO "Ravi roz raat gaon ke purane peepal ke ped ke neeche Meera se milne jaata tha." layered in editing.)\n\n'
+            "SCENE 02 — Daadi Ka Raaz\n"
+            "TIMESTAMP: 00:05 – 00:10 (5 sec)\n"
+            "ASSETS: Cottage + @CHAR-01-RAVI, @CHAR-03-DAADI\n"
+            "SPEAKER: @CHAR-03-DAADI\n"
+            "STILL IMAGE PROMPT:\n2D cartoon cottage, @CHAR-03-DAADI, @CHAR-01-RAVI, --ar 16:9.\n"
+            "ANIMATION + AUDIO PROMPT:\nCLIP LENGTH: 5 seconds\nSCENE ACTION: @CHAR-03-DAADI raises her gaze gently.\n"
+            'MOUTH / DIALOGUE RULE: Only @CHAR-03-DAADI speaks in native Indian Hindi accent: "Beta, Meera toh tees saal pehle isi ped ke neeche mar gayi thi!" All other characters remain calmly silent.\n'
+            "CAMERA MOVEMENT: Slow push-in.\n"
+            "SOUND DESIGN: Lamp crackle.\n\n"
+            "SCENE 03 — Wapsi\n"
+            "TIMESTAMP: 00:10 – 00:15 (5 sec)\n"
+            "ASSETS: Tree + @CHAR-01-RAVI, @CHAR-02-MEERA\n"
+            "SPEAKER: NARRATOR (layer in edit)\n"
+            "STILL IMAGE PROMPT:\n2D cartoon tree night, @CHAR-01-RAVI, @CHAR-02-MEERA, --ar 16:9.\n"
+            "ANIMATION + AUDIO PROMPT:\nCLIP LENGTH: 5 seconds\nSCENE ACTION: @CHAR-01-RAVI turns slightly as leaves sway.\n"
+            "MOUTH / DIALOGUE RULE: All characters keep relaxed closed mouths in quiet silence.\n"
+            "CAMERA MOVEMENT: Slow push-in.\n"
+            "SOUND DESIGN: Night breeze.\n\n"
+            "SCENE 04 — Muskurahat\n"
+            "TIMESTAMP: 00:15 – 00:20 (5 sec)\n"
+            "ASSETS: Tree + @CHAR-02-MEERA\n"
+            "SPEAKER: @CHAR-02-MEERA\n"
+            "STILL IMAGE PROMPT:\n2D cartoon tree mist, @CHAR-02-MEERA, --ar 16:9.\n"
+            "ANIMATION + AUDIO PROMPT:\nCLIP LENGTH: 5 seconds\nSCENE ACTION: @CHAR-02-MEERA forms a faint smile.\n"
+            'MOUTH / DIALOGUE RULE: Only @CHAR-02-MEERA speaks in native Indian Hindi accent: "Ab tum bhi mujhe chhodkar nahi jaa sakte." All other characters remain calmly silent.\n'
+            "CAMERA MOVEMENT: Slow push-in.\n"
+            "SOUND DESIGN: Low drone.\n"
+        )
+        parsed_h = cp.parse_animation_prompts(hinglish_anim, characters=hinglish_chars, story_text=hinglish_story)
+        self.assertEqual("native", parsed_h["scenes"][1]["audio_mode"])
+        self.assertEqual("CHAR-03-DAADI", parsed_h["scenes"][1]["speaker"])
+        self.assertEqual("Beta, Meera toh tees saal pehle isi ped ke neeche mar gayi thi!", parsed_h["scenes"][1]["speech_text"])
+        self.assertEqual("native", parsed_h["scenes"][3]["audio_mode"])
+        self.assertEqual("CHAR-02-MEERA", parsed_h["scenes"][3]["speaker"])
+        self.assertEqual("Ab tum bhi mujhe chhodkar nahi jaa sakte.", parsed_h["scenes"][3]["speech_text"])
+        # Scene 3 (only narration scene missing VO) gets ONLY remaining story lines (not Scene 1/2/4 duplicates!).
+        sc3_words = len(parsed_h["scenes"][2]["speech_text"].split())
+        self.assertLessEqual(sc3_words, 30)
+        self.assertNotIn("peepal ke ped ke neeche", parsed_h["scenes"][2]["speech_text"].lower())
+
     def test_rewrite_prompt_in_thread_offloads_when_called_inside_running_asyncio_loop(self):
         import asyncio
         from types import SimpleNamespace as NS

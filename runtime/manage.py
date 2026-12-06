@@ -117,6 +117,7 @@ def configure():
         "python studio.py video (Vibes.ai), python studio.py tts, and python studio.py edit "
         "using the persistent .local/chrome-profile.\n"
         "Only Idea selection (3 ChatGPT ideas) and the numbered Telegram scene gallery are creative checkpoints. "
+        "studio.py tts runs the full narrator script in one go (1 download, never loop retries or switch providers on fit error). "
         "Never print .env or secrets. Resume saved projects without duplicating queued jobs.\n"
         + telegram_policy
         + "\n"

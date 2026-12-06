@@ -562,17 +562,29 @@ def parse_animation_prompts(
         scene_action = " ".join(_strip_md_bold(action_m.group(1)).split()) if action_m else ""
         scene_camera = " ".join(_strip_md_bold(cam_m.group(1)).split()) if cam_m else ""
         effects_text = " ".join(_strip_md_bold(effects_m.group(1)).split()) if effects_m else ""
-        dial_raw = " ".join(_strip_md_bold(dial_m.group(1)).split()).strip('"\' ') if dial_m else ""
-        if not dial_raw:
-            mouth_rule_m = re.search(r'(?is)MOUTH\s*/\s*DIALOGUE\s+RULE\s*:.*?["“]([^"”]+)["”]', anim_prompt)
-            if mouth_rule_m and _DEVANAGARI_RE.search(mouth_rule_m.group(1)):
-                dial_raw = " ".join(mouth_rule_m.group(1).split())
-        snd_raw = " ".join(_strip_md_bold(snd_m.group(1)).split()) if snd_m else ""
-
         sp_tag_m = _CHAR_TAG_RE.search(speaker_line)
         spoken_char = _normalize_char_id(sp_tag_m.group(1)) if sp_tag_m else ""
         is_explicit_none = bool(re.match(r"^none\b", speaker_line, re.I))
         is_narrator = ("narrator" in speaker_line.casefold()) or (not sp_tag_m and not is_explicit_none)
+
+        dial_raw = " ".join(_strip_md_bold(dial_m.group(1)).split()).strip('"\' ') if dial_m else ""
+        if not dial_raw:
+            mouth_rule_m = re.search(
+                r'(?is)MOUTH\s*/\s*DIALOGUE\s+RULE\s*:.*?(?:speaks[^"\n:]{0,60}:\s*|saying[^"\n:]{0,40}:\s*)?["“]([^"”]+)["”]',
+                anim_prompt,
+            )
+            if mouth_rule_m:
+                cand_dial = " ".join(mouth_rule_m.group(1).split()).strip()
+                if cand_dial and cand_dial.casefold() not in (
+                    "none",
+                    "n/a",
+                    "[none]",
+                    "no dialogue",
+                    "closed mouth",
+                    "quiet silence",
+                ) and (_DEVANAGARI_RE.search(cand_dial) or (spoken_char and any(ch.isalpha() for ch in cand_dial))):
+                    dial_raw = cand_dial
+        snd_raw = " ".join(_strip_md_bold(snd_m.group(1)).split()) if snd_m else ""
 
         if spoken_char and spoken_char in known_chars and dial_raw and dial_raw.casefold() not in ("none", "n/a", "[none]", "no dialogue"):
             audio_mode = "native"
@@ -619,17 +631,41 @@ def parse_animation_prompts(
             }
         )
 
-    # Fill any narration scene missing extracted Narrator VO text sequentially from the Step 3 story sentences.
+    # Fill only genuinely unallocated story sentences into any narration scene missing extracted Narrator VO text.
     narr_missing = [row for row in parsed_raw if row["audio_mode"] == "narration" and not row["speech_text"]]
     if narr_missing:
         story_sentences = _split_story_sentences(story_text)
-        if story_sentences:
+        used_joined = " ".join(
+            row["speech_text"] for row in parsed_raw if row.get("speech_text") and row.get("audio_mode") != "ambient"
+        )
+        used_norm = " ".join(re.findall(r"[^\W_]+", used_joined.casefold()))
+
+        def _sentence_already_covered(sentence: str) -> bool:
+            toks = re.findall(r"[^\W_]+", (sentence or "").casefold())
+            if not toks or not used_norm:
+                return False
+            phrase = " ".join(toks)
+            if phrase in used_norm:
+                return True
+            if len(toks) < 3:
+                return False
+            trigrams = [" ".join(toks[i : i + 3]) for i in range(len(toks) - 2)]
+            hits = sum(1 for tg in trigrams if tg in used_norm)
+            return (hits / float(len(trigrams))) >= 0.5
+
+        unused_sentences = [s for s in story_sentences if not _sentence_already_covered(s)]
+        if unused_sentences:
             total = len(narr_missing)
+            all_narr_missing = total == sum(1 for row in parsed_raw if row["audio_mode"] == "narration")
             for idx, row in enumerate(narr_missing):
-                lo = (idx * len(story_sentences)) // total
-                hi = ((idx + 1) * len(story_sentences)) // total
-                chunk = " ".join(story_sentences[lo : max(lo + 1, hi)]).strip()
-                row["speech_text"] = chunk or story_sentences[min(idx, len(story_sentences) - 1)]
+                lo = (idx * len(unused_sentences)) // total
+                hi = ((idx + 1) * len(unused_sentences)) // total
+                slice_sents = unused_sentences[lo : max(lo + 1, hi)]
+                if not all_narr_missing:
+                    slice_sents = slice_sents[:2]
+                chunk = " ".join(slice_sents).strip()
+                if chunk:
+                    row["speech_text"] = chunk
         for row in narr_missing:
             if not row["speech_text"]:
                 row["speech_text"] = f"सीन {row['scene']} का रहस्य।"

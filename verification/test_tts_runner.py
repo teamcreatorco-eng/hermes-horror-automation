@@ -895,8 +895,71 @@ class TTSRunnerTests(unittest.TestCase):
         for row in p["script"]:
             self.assertIn(row["text"], seen_calls[0][0])
 
-    def test_whole_script_retries_full_block_before_individual_fallback(self):
-        proj = self.root / "projects/full-retry/plan.json"
+    def test_whole_script_single_go_one_download_never_regenerates_or_splits_on_native(self):
+        # 1. Native dialogue scenes in the middle do NOT fragment narration into multiple downloads; all narrator lines stay in 1 go.
+        proj_gap = self.root / "projects/full-gap-native/plan.json"
+        (proj_gap.parent / "narration").mkdir(parents=True)
+        (proj_gap.parent / "videos").mkdir(parents=True)
+        p_gap = plan(shots=3)
+        p_gap["scenes"][1]["audio_mode"] = "native"
+        p_gap["script"][1]["speaker"] = "CHAR-01-MEERA"
+        if p_gap.get("script_options"):
+            p_gap["script_options"][0]["lines"] = list(p_gap["script"])
+        st_gap = {}
+        c.accept_plan(p_gap, st_gap, "option-a")
+        h_gap = c.plan_hash(p_gap)
+        native_vid = proj_gap.parent / "videos/scene-002-native.mp4"
+        editor.ff([
+            "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=640x360:r=24:d=3.0",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=3.0",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", str(native_vid),
+        ])
+        v2 = c.import_file(proj_gap, native_vid, "videos", "scene-002-take-1")
+        v2.update(batch="b1", take=1, provider="vibes", source_url="https://vibes.ai/u/2", plan_sha256=h_gap)
+        st_gap["selections"] = {"2": v2}
+        c.save(proj_gap, p_gap)
+        c.save(proj_gap.with_name("state.json"), st_gap)
+        c.save(proj_gap.with_name("narrator-voice.json"), {"voice_name": "Riko"})
+
+        gap_calls = []
+
+        def fake_gap_gen(_page, text, direction, target):
+            gap_calls.append((text, direction))
+            editor.ff([
+                "-v", "error",
+                "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=24000:duration=1.10",
+                "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=0.40",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=24000:duration=1.10",
+                "-filter_complex", "[0:a][1:a][2:a]concat=n=3:v=0:a=1[out]",
+                "-map", "[out]", "-c:a", "pcm_s16le", str(target),
+            ])
+            return Path(target)
+
+        fake_page = unittest.mock.MagicMock()
+        fake_page.url = "https://aistudio.google.com/generate-speech"
+        cm = unittest.mock.MagicMock()
+        cm.__enter__.return_value = (unittest.mock.MagicMock(), self.root / "dl")
+        cm.__exit__.return_value = False
+
+        with patch("runtime.tts_runner.open_session", return_value=cm), \
+             patch("runtime.tts_runner.select_page", return_value=fake_page), \
+             patch("runtime.tts_runner._open_aistudio_composer"), \
+             patch("runtime.tts_runner._wait_for_ready_input"), \
+             patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
+             patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
+             patch("runtime.tts_runner.generate_narration", side_effect=fake_gap_gen):
+            res_gap = tts_runner.run_tts(proj_gap, voice_name="Riko")
+            # Changing target_seconds on subsequent check must NOT invalidate cached identities or re-download.
+            res_cached = tts_runner.run_tts(proj_gap, voice_name="Riko", target_seconds=20.0)
+
+        self.assertEqual(2, res_gap["narrated_scenes"])
+        self.assertEqual(2, res_cached["narrated_scenes"])
+        self.assertEqual(1, len(gap_calls))  # Scenes 1 + 3 joined across native Scene 2 in ONE call, cached thereafter.
+        self.assertIn(p_gap["script"][0]["text"], gap_calls[0][0])
+        self.assertIn(p_gap["script"][2]["text"], gap_calls[0][0])
+
+        # 2. In full mode, even when one slice still overflows clip budget, never regenerate a 2nd block or fan out per-scene calls.
+        proj = self.root / "projects/full-one-go-overflow/plan.json"
         (proj.parent / "narration").mkdir(parents=True)
         (proj.parent / "videos").mkdir(parents=True)
         p = plan(shots=2)
@@ -918,22 +981,15 @@ class TTSRunnerTests(unittest.TestCase):
 
         def fake_generate(_page, text, direction, target):
             seen_calls.append((text, direction))
-            seg_dur = "3.40" if len(seen_calls) == 1 else "1.80"
             editor.ff([
                 "-v", "error",
-                "-f", "lavfi", "-i", f"sine=frequency=330:sample_rate=24000:duration={seg_dur}",
+                "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=24000:duration=3.50",
                 "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=0.40",
-                "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=24000:duration={seg_dur}",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=24000:duration=1.60",
                 "-filter_complex", "[0:a][1:a][2:a]concat=n=3:v=0:a=1[out]",
                 "-map", "[out]", "-c:a", "pcm_s16le", str(target),
             ])
             return Path(target)
-
-        fake_page = unittest.mock.MagicMock()
-        fake_page.url = "https://aistudio.google.com/generate-speech"
-        cm = unittest.mock.MagicMock()
-        cm.__enter__.return_value = (unittest.mock.MagicMock(), self.root / "dl")
-        cm.__exit__.return_value = False
 
         with patch("runtime.tts_runner.open_session", return_value=cm), \
              patch("runtime.tts_runner.select_page", return_value=fake_page), \
@@ -942,13 +998,24 @@ class TTSRunnerTests(unittest.TestCase):
              patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
              patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
              patch("runtime.tts_runner.generate_narration", side_effect=fake_generate):
-            res = tts_runner.run_tts(proj, voice_name="Riko")
+            with self.assertRaisesRegex(RuntimeError, r"1 download.*Scene 1.*do NOT loop full TTS"):
+                tts_runner.run_tts(proj, voice_name="Riko")
 
-        self.assertEqual(2, res["narrated_scenes"])
-        self.assertEqual(2, len(seen_calls))  # Whole block retried ONCE together; no solo fallbacks.
-        for call_text, _ in seen_calls:
-            for row in p["script"]:
-                self.assertIn(row["text"], call_text)
+        self.assertEqual(1, len(seen_calls))  # Strictly 1 go, 1 download — zero whole-block retry or per-scene fan-out!
+        self.assertTrue((proj.parent / "narration/narration-0002.wav").is_file())  # Scene 2 valid slice preserved!
+
+        # 3. Pre-flight check rejects absurdly bloated script lines (>20w / ~4.5w/s) BEFORE opening Chrome (0 voices generated).
+        p["script"][0]["text"] = " ".join(["शब्द"] * 65)
+        if p.get("script_options"):
+            p["script_options"][0]["lines"] = list(p["script"])
+            p["script_options"][0]["text"] = " ".join(row["text"] for row in p["script"])
+        c.accept_plan(p, state, "option-a")
+        c.save(proj, p)
+        c.save(proj.with_name("state.json"), state)
+        with patch("runtime.tts_runner.open_session") as open_mock:
+            with self.assertRaisesRegex(RuntimeError, r"Scene 1 script text \(65 words\).*cannot fit"):
+                tts_runner.run_tts(proj, voice_name="Riko")
+        open_mock.assert_not_called()
 
     def test_compact_excess_pauses_preserves_short_breaths_when_trimming_long_gaps_suffices(self):
         wav = self.root / "breath-plus-tail.wav"

@@ -37,7 +37,7 @@ Run each stage sequentially without asking per-shot permissions:
    - Pastes ChatGPT's simplified `ANIMATION + AUDIO PROMPT` for each scene alongside that scene's opening image; keeps native dialogue / lip-sync when a character `@CHAR-*` speaks (`audio_mode="native"`).
 3. **Narrator Voiceover (`studio.py tts`):**
    `python studio.py tts --project PROJECT/plan.json`
-   - Generates whole-script Hindi voiceover in Google AI Studio using the locked single voice `Riko` (never speeding up audio), skipping `"native"` clips that carry real speech and `"ambient"` SFX-only beats so native lip-sync speech is preserved intact.
+   - Generates the entire narrator script **in one go (1 AI Studio text paste, 1 generation, 1 download, 1 pause-aligned split)** in Google AI Studio using the locked single voice `Riko` (never speeding up audio), skipping `"native"` character-dialogue clips and `"ambient"` SFX-only beats so native lip-sync speech stays intact. Never loop/re-run `studio.py tts` repeatedly with varying `--target-seconds`, `--chunk-mode scene`, or `--provider elevenlabs` if a scene text exceeds clip budget — inspect/fix the script line or report once.
 4. **Final Edit & Delivery (`studio.py edit`):**
    - `python studio.py ready --project PROJECT/plan.json`
    - `python studio.py edit --project PROJECT/plan.json`
