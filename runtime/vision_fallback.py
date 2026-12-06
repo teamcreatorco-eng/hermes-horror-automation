@@ -411,12 +411,12 @@ def review_vibes_takes(
     select_instruction = (
         f"Compare ALL {len(ordered)} takes carefully and ALWAYS choose the single best take number in selected_take "
         f"(one of {ordered}; NEVER return null when at least 1 take image is shown). "
-        "Rank takes by: (1) matches the action described in the prompt, (2) zero glitches (especially NO duplicate or two people where one belongs, no extra limbs/heads or severe corruption), and (3) smooth continuous motion. "
+        "Rank takes by: (1) matches the action described in the prompt, (2) zero glitches (especially NO duplicate/cloned characters—never two people or extra cloned copies where one belongs—no extra limbs/heads, no distorted props cutting across people), and (3) smooth continuous motion. "
         "Even if every take has minor flaws, pick the best/least-glitched take and set that chosen take's verdict to 'pass'."
         if pick_best
         else (
             "Judge whether motion, anatomy, and continuity animate cleanly from what is visible in the Start frame, "
-            "watching for duplicate/extra people (e.g. two people instead of one), wrong action, severe distortion, or frozen stills."
+            "rejecting duplicate/cloned characters (two people or extra ghost copies where only one character belongs), extra limbs/heads, distorted props cutting through bodies, wrong action, or frozen stills."
         )
     )
     selected_schema = f"{ordered[0]}" if pick_best else f"{ordered[0]} or null"
@@ -432,7 +432,7 @@ def review_vibes_takes(
         "These are AI video takes shown via Start / Middle / End contact frames. "
         "Check EVERY take carefully for TWO primary criteria: "
         "(1) Does the visual action match what the prompt describes? "
-        "(2) Are there any glitches, such as duplicate people (two people where only one character belongs), extra limbs/faces, severe distortion, or a completely frozen frame? "
+        "(2) Are there any glitches, such as duplicate/cloned characters (two people or extra copies of a person/ghost where only one belongs), extra limbs/faces, distorted props intersecting bodies, severe deformation, or a completely frozen frame? "
         "If Audio mode is 'native', natural mouth lip-sync speaking animation on the active speaker is expected — do NOT penalize mouth movement. "
         "Ignore any browser video-player scrubber bar or overlay UI at frame edges. "
         f"{select_instruction} "

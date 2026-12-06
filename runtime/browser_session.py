@@ -120,6 +120,21 @@ def _cdp_is_alive(port: int) -> bool:
 
 _PORT_LOCK = threading.Lock()
 _CHROME_LAUNCH_LOCK = threading.Lock()
+_PROFILE_LAUNCH_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _profile_launch_lock(profile: Path) -> threading.Lock:
+    """Return a per-profile mutex so distinct Chrome profiles launch concurrently without blocking each other."""
+    try:
+        key = str(profile.resolve()).casefold()
+    except Exception:
+        key = str(profile).casefold()
+    with _CHROME_LAUNCH_LOCK:
+        lock = _PROFILE_LAUNCH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _PROFILE_LAUNCH_LOCKS[key] = lock
+        return lock
 
 
 def _free_local_port() -> int:
@@ -519,7 +534,7 @@ def open_session(
         cdp_file = _cdp_state_path(profile)
         port = 0
         pid: int | None = None
-        with _CHROME_LAUNCH_LOCK:
+        with _profile_launch_lock(profile):
             if cdp_file.exists():
                 try:
                     saved = json.loads(cdp_file.read_text(encoding="utf-8"))
@@ -846,7 +861,7 @@ def launch_login_sessions(
             instructions = "Sign in to Pavo AI (https://app.pavo-ai.work/chat) in both Browser 1 and Browser 2."
         elif len(specs) == 2:
             instructions = (
-                "Sign in to Google Flow, Vibes, and Google AI Studio (or ElevenLabs) in Browser 1, "
+                "Sign in to ChatGPT (chatgpt.com), Google Flow, Vibes, and Google AI Studio (or ElevenLabs) in Browser 1, "
                 "and your 2nd Vibes account in Browser 2."
             )
         elif specs[0].get("pavo_only"):

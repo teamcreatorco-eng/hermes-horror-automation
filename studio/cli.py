@@ -512,7 +512,7 @@ def main():
                 secondary_profile_dir=secondary,
                 fresh_vibes=bool(getattr(args, 'fresh_vibes', False)),
                 clear_selections=bool(args.all_scenes),
-                min_takes_to_review=4,
+                min_takes_to_review=3,
                 pick_best=True,
             )); return
         if command == 'tts':

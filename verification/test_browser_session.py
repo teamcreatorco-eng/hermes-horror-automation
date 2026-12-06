@@ -596,6 +596,64 @@ class BrowserSessionTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "isolated shell desktop"):
                 manage.start()
 
+    def test_open_session_launches_distinct_profiles_concurrently(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import ExitStack
+
+        prof1 = self.root / ".local/conc-prof-1"
+        prof2 = self.root / ".local/conc-prof-2"
+        dl1 = self.root / ".local/conc-dl-1"
+        dl2 = self.root / ".local/conc-dl-2"
+        prof1.mkdir(parents=True, exist_ok=True)
+        prof2.mkdir(parents=True, exist_ok=True)
+
+        both_in_cdp_poll = threading.Barrier(2, timeout=2.5)
+        port_calls: dict[int, int] = {}
+        call_lock = threading.Lock()
+
+        def fake_popen(cmd, **kwargs):
+            port_arg = next(a for a in cmd if a.startswith("--remote-debugging-port="))
+            port = int(port_arg.split("=", 1)[1])
+            proc = MagicMock(pid=10000 + port)
+            proc.poll.return_value = None
+            return proc
+
+        def fake_cdp_alive(port):
+            if not port or port <= 0:
+                return False
+            with call_lock:
+                port_calls[port] = port_calls.get(port, 0) + 1
+                first_hit = port_calls[port] == 1
+            if first_hit:
+                # Would deadlock and time out if a global _CHROME_LAUNCH_LOCK serialized both Chrome launches.
+                both_in_cdp_poll.wait()
+            return True
+
+        fake_ctx = MagicMock(pages=[MagicMock(url="about:blank")])
+        fake_pw = MagicMock()
+        fake_pw.__enter__.return_value = fake_pw
+        fake_pw.chromium.connect_over_cdp.return_value = MagicMock(contexts=[fake_ctx])
+
+        with ExitStack() as stack:
+            stack.enter_context(patch("runtime.browser_session._find_installed_chrome", return_value="C:/Chrome/chrome.exe"))
+            stack.enter_context(patch("runtime.browser_session._profile_chrome_pids", return_value=[]))
+            stack.enter_context(patch("runtime.browser_session._cdp_is_alive", side_effect=fake_cdp_alive))
+            stack.enter_context(patch("runtime.browser_session.subprocess.Popen", side_effect=fake_popen))
+            stack.enter_context(patch("playwright.sync_api.sync_playwright", return_value=fake_pw))
+            stack.enter_context(patch("runtime.browser_session._surface_profile_window"))
+            stack.enter_context(patch("runtime.browser_session._close_cdp_browser"))
+
+            def open_one(prof, dl):
+                with browser_session.open_session(prof, headless=False, download_dir=dl):
+                    return True
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                f1 = pool.submit(open_one, prof1, dl1)
+                f2 = pool.submit(open_one, prof2, dl2)
+                self.assertTrue(f1.result(timeout=5.0))
+                self.assertTrue(f2.result(timeout=5.0))
+
 
 if __name__ == "__main__":
     unittest.main()

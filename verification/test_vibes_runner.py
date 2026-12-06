@@ -2887,11 +2887,18 @@ class VibesRunnerIntegrationTests(unittest.TestCase):
         self.assertIn("pale floating figure", safe_p.lower())
 
         ambient_p = vibes_runner._minimal_ambient_motion_prompt(scene)
-        self.assertIn("Locked medium shot at eye level", ambient_p)
+        self.assertIn("Locked medium shot at eye level, slow pan right", ambient_p)
         self.assertNotIn("Rohan", ambient_p)
         self.assertNotIn("wrapped bell", ambient_p)
         self.assertNotIn("ghost child", ambient_p.lower())
         self.assertNotIn("..", ambient_p)
+
+        push_ambient = vibes_runner._minimal_ambient_motion_prompt(
+            {"scene": 2, "camera": "Slow cinematic push-in toward @CHAR-02-MAA.", "audio_mode": "narration"}
+        )
+        self.assertIn("Slow cinematic push-in", push_ambient)
+        self.assertNotIn("@CHAR", push_ambient)
+        self.assertNotIn("MAA", push_ambient)
 
     def test_pipelined_defers_single_scene_camera_only_failure_until_remaining_scenes_finish(self):
         plan_obj = c.read(self.proj)
@@ -3860,6 +3867,665 @@ class VibesRunnerIntegrationTests(unittest.TestCase):
         )
         self.assertEqual(["Stuck prompt"], cg_rep)
         self.assertEqual("Rewritten cleaner motion prompt", rewritten_t2)
+
+    def test_moderation_rewrite_guidance_sanitization_and_live_progress_helpers(self):
+        from runtime import chatgpt_runner, notifications
+
+        proj = self._setup_multi_shot_project("vp-mod-norm", shots=2)
+        plan_obj = c.read(proj)
+        compiled = c.read(proj.with_name("visual-prompts.json"))
+        sc = plan_obj["scenes"][0]
+
+        # 1. ChatGPT thread rewrite prompt includes moderation-safe instructions AND ends with 'Rewrite this prompt.'
+        rewrite_msg = chatgpt_runner._build_rewrite_thread_message("SCENE 02 Action")
+        self.assertIn("content moderation", rewrite_msg.lower())
+        self.assertIn("500 characters", rewrite_msg.lower())
+        self.assertTrue(rewrite_msg.endswith("Rewrite this prompt."))
+
+        # 2. Structured ChatGPT moderation rewrite gets cleaned of trigger words + 'no lip movement' before Vibes retry.
+        st = c.read(proj.with_name("state.json"))
+        st["vibes_batches"] = {"1": {"active_batch_id": "b-cg-norm", "batches": {"b-cg-norm": {"id": "b-cg-norm"}}}}
+        dirty_cg_reply = (
+            "SCENE 01 — Bedside\nCLIP LENGTH: 6 seconds\n"
+            "SCENE ACTION: @CHAR-01-MEERA stands nervously looking worried beside the empty bed.\n"
+            "MOUTH / DIALOGUE RULE: All characters keep their mouths closed with no lip movement. No dialogue.\n"
+            "CAMERA MOVEMENT: Slow push-in."
+        )
+        cleaned_retry = vibes_runner._prepare_retry_or_raise(
+            proj,
+            st,
+            sc,
+            "SCENE 01 original",
+            {"id": "b-cg-norm", "take_urls": [], "provider_error": "This content could not be generated. Please try a different prompt."},
+            {1: 0},
+            1,
+            plan=plan_obj,
+            compiled=compiled,
+            chatgpt_rewrite_fn=lambda _p: dirty_cg_reply,
+        )
+        low_retry = cleaned_retry.lower()
+        self.assertNotIn("nervously", low_retry)
+        self.assertNotIn("worried", low_retry)
+        self.assertNotIn("empty bed", low_retry)
+        self.assertNotIn("no lip movement", low_retry)
+        self.assertNotIn("no dialogue", low_retry)
+        self.assertIn("Slow push-in.", cleaned_retry)
+
+        # 3. _safe_retry_motion_prompt also sanitizes frozen/bed/emerge triggers when escalating.
+        st["vibes_batches"]["1"]["active_batch_id"] = "b-safe-esc"
+        st["vibes_batches"]["1"]["batches"]["b-safe-esc"] = {"id": "b-safe-esc"}
+        sc_bed = {
+            **sc,
+            "action": "@CHAR-01-MEERA stands frozen beside the empty bed as mist ghost slowly emerges from darkness.",
+            "camera": "Slow downward tilt toward @CHAR-01-MEERA",
+        }
+        p_safe = vibes_runner._safe_retry_motion_prompt(sc_bed, "old")
+        self.assertNotIn("stands frozen", p_safe.lower())
+        self.assertNotIn("empty bed", p_safe.lower())
+        self.assertNotIn("emerges from darkness", p_safe.lower())
+        self.assertIn("Slow downward tilt", p_safe)
+
+        # 4. Compact progress formatting helpers & live worker status updates on single-line Telegram status.
+        self.assertEqual("A1", vibes_runner._short_worker_tag("Account 1"))
+        self.assertEqual("A2", vibes_runner._short_worker_tag("Account 2"))
+        self.assertEqual("Spill", vibes_runner._short_worker_tag("Spillover"))
+        self.assertEqual("Sc2,Sc4", vibes_runner._format_active_scenes([{"scene": {"scene": 4}}, {"scene": {"scene": 2}}]))
+        self.assertEqual(
+            "moderation",
+            vibes_runner._retry_status_reason({"provider_error": "This content could not be generated. Please try a different prompt."}),
+        )
+
+        # Verify _run_pipelined_vibes reports running -> retry -> done via on_status_change without breaking callers.
+        statuses = []
+        fake_pg = MagicMock(url="https://vibes.ai/projects/vp-prog")
+        fake_pg.is_closed.return_value = False
+        sub_calls = {"n": 0}
+
+        def fake_sub(pg, pth, snum, op, mp, st_d, **kw):
+            sub_calls["n"] += 1
+            return {"id": f"b-p-{sub_calls['n']}", "phase": "generated", "take_urls": ["https://vibes.ai/content/b-0"]}
+
+        with patch("runtime.vibes_runner._submit_vibes_batch", side_effect=fake_sub), \
+             patch("runtime.vibes_runner._sync_batch_takes", side_effect=lambda *a, **k: list(a[3])), \
+             patch("runtime.vibes_runner._review_and_download_batch", return_value=True), \
+             patch("runtime.vibes_runner._wait_for_vibes_composer"), \
+             patch.object(notifications.LiveProgress, "update", return_value=True):
+            vibes_runner._run_pipelined_vibes(
+                fake_pg,
+                proj,
+                plan_obj,
+                [sc],
+                compiled,
+                st,
+                "https://vibes.ai/projects/vp-prog",
+                self.root / "dl-prog",
+                lambda *a, **k: {},
+                max_replacements=1,
+                timeout_seconds=10,
+                submit_gap_seconds=0.05,
+                max_in_flight=1,
+                poll_seconds=0.05,
+                on_status_change=statuses.append,
+                worker_label="Account 1",
+            )
+        self.assertTrue(any("Sc1 running" in s for s in statuses))
+        self.assertEqual("", statuses[-1])
+
+    def test_cross_origin_take_uses_ffmpeg_full_res_frames_and_single_take_glitch_guard(self):
+        import subprocess
+        from functools import partial
+        from http.server import SimpleHTTPRequestHandler
+        from PIL import Image
+        from runtime import chatgpt_prompts as cp
+
+        # 1. Story template clarifies pure spoken word count while preserving render_story_prompt formatting.
+        story_p = cp.render_story_prompt({"title": "Jhula", "hook": "Midnight", "monster": "Ghost"}, duration_seconds=60)
+        self.assertIn("Word Count: 150 words", story_p)
+        self.assertIn("pure spoken story words", story_p)
+
+        # 2. _effective_batch_pick_best never force-passes a single glitched take when replacement retries remain.
+        self.assertFalse(vibes_runner._effective_batch_pick_best(True, {1: Path("s1.jpg")}, attempts_count=0, max_replacements=1))
+        self.assertTrue(vibes_runner._effective_batch_pick_best(True, {1: Path("s1.jpg")}, attempts_count=1, max_replacements=1))
+        self.assertTrue(vibes_runner._effective_batch_pick_best(True, {1: Path("s1.jpg"), 2: Path("s2.jpg")}, attempts_count=0, max_replacements=1))
+
+        # 3. Cross-origin / canvas-blocked take extracts full 1280x720 frames via FFmpeg instead of small Edit-video UI screenshots.
+        mp4_path = self.root / "hd_take.mp4"
+        subprocess.run(
+            [c.binary("ffmpeg"), "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=teal:s=1280x720:d=1.2", "-pix_fmt", "yuv420p", str(mp4_path)],
+            check=True,
+        )
+        (self.root / "hd_view.html").write_text(
+            '<html><body><video src="/hd_take.mp4" controls width="315" height="178"></video>'
+            '<a download="take.mp4" href="/hd_take.mp4">Download</a></body></html>',
+            encoding="utf-8",
+        )
+        server = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=str(self.root)))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+        take_url = f"http://127.0.0.1:{port}/hd_view.html"
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+            context = browser.new_context()
+            page = context.new_page()
+            try:
+                rev_dir = self.root / "rev_hd"
+                rev_dir.mkdir()
+                with patch("runtime.vibes_runner._capture_video_canvas_frame", return_value=False):
+                    frames = vibes_runner._sample_single_take_frames(page, take_url, rev_dir, 1)
+                self.assertIsInstance(frames, list)
+                self.assertEqual(3, len(frames))
+                for fp in frames:
+                    with Image.open(fp) as im:
+                        self.assertEqual((1280, 720), im.size)
+                self.assertFalse((rev_dir / ".sample-1.mp4").exists())
+            finally:
+                context.close()
+                browser.close()
+
+    def test_api_video_url_map_and_adaptive_partial_timeout_caps(self):
+        api_batch = {
+            "id": "b-adapt",
+            "type": "videos",
+            "isComplete": False,
+            "needsPolling": True,
+            "content": [
+                {"contentItemId": "c1", "orderIndex": 0, "videoUrl": "https://cdn.example.com/v1.mp4", "isLoading": False},
+                {"contentItemId": "c2", "orderIndex": 1, "videoUrl": "https://cdn.example.com/v2.mp4", "isLoading": False},
+                {"contentItemId": "c3", "orderIndex": 2, "videoUrl": "/rel.mp4", "isLoading": False},
+                {"contentItemId": "c4", "orderIndex": 3, "videoUrl": "https://cdn.example.com/loading.mp4", "isLoading": True},
+            ],
+        }
+        vmap = vibes_runner._extract_api_video_url_map(api_batch, "https://vibes.ai/projects/vp-1")
+        self.assertEqual(
+            {
+                "https://vibes.ai/projects/vp-1/content/c1": "https://cdn.example.com/v1.mp4",
+                "https://vibes.ai/projects/vp-1/content/c2": "https://cdn.example.com/v2.mp4",
+            },
+            vmap,
+        )
+        # Adaptive timeout tightens live 420s windows once 1-2 takes are ready while leaving short test windows untouched.
+        self.assertEqual(60.0, vibes_runner._adaptive_partial_timeout_seconds(2, 60))
+        self.assertEqual(420.0, vibes_runner._adaptive_partial_timeout_seconds(0, 420))
+        self.assertEqual(300.0, vibes_runner._adaptive_partial_timeout_seconds(1, 420))
+        self.assertEqual(240.0, vibes_runner._adaptive_partial_timeout_seconds(2, 420))
+
+        # 2 ready takes under 420s live window finish early at >= 240s instead of stalling to 420s.
+        import time
+        proj = self._setup_multi_shot_project("vp-adapt", shots=1)
+        st = c.read(proj.with_name("state.json"))
+        batch = {"id": "b-adapt-local", "provider_batch_id": "b-adapt", "phase": "submitted", "baseline_urls": [], "baseline_batch_ids": []}
+        st["vibes_batches"] = {"1": {"active_batch_id": "b-adapt-local", "batches": {"b-adapt-local": batch}}}
+        entry = {
+            "scene": c.read(proj)["scenes"][0],
+            "batch": batch,
+            "wait_started": time.monotonic() - 245.0,
+            "session_started": time.monotonic() - 245.0,
+            "motion_prompt": "Slow push-in",
+        }
+        pg = MagicMock(url="https://vibes.ai/projects/vp-adapt")
+        with patch("runtime.vibes_runner._collect_project_grid_items", return_value=[]), \
+             patch("runtime.vibes_runner._fetch_project_batches", return_value=[api_batch]):
+            done = vibes_runner._sync_batch_takes(
+                pg, proj, st, [entry], "https://vibes.ai/projects/vp-adapt", "vp-adapt", timeout_seconds=420, min_takes_to_review=3
+            )
+        self.assertEqual(1, len(done))
+        self.assertTrue(batch["partial_timeout"])
+        self.assertEqual(
+            {
+                "https://vibes.ai/projects/vp-adapt/content/c1": "https://cdn.example.com/v1.mp4",
+                "https://vibes.ai/projects/vp-adapt/content/c2": "https://cdn.example.com/v2.mp4",
+            },
+            batch["take_video_urls"],
+        )
+
+    def test_direct_http_capture_caches_and_reuses_winner_mp4_without_browser_review_nav(self):
+        import subprocess
+        from http.server import BaseHTTPRequestHandler
+
+        mp4_src = self.root / "cdn_src.mp4"
+        subprocess.run(
+            [c.binary("ffmpeg"), "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=navy:s=1280x720:d=1.2", "-pix_fmt", "yuv420p", str(mp4_src)],
+            check=True,
+        )
+        mp4_bytes = mp4_src.read_bytes()
+        hits = {"t1": 0, "t2": 0}
+
+        class _CdnHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_GET(self):
+                if self.path == "/take-1.mp4":
+                    hits["t1"] += 1
+                elif self.path == "/take-2.mp4":
+                    hits["t2"] += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "video/mp4")
+                self.send_header("Content-Length", str(len(mp4_bytes)))
+                self.end_headers()
+                self.wfile.write(mp4_bytes)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _CdnHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+
+        proj = self._setup_multi_shot_project("vp-direct", shots=1)
+        plan_obj = c.read(proj)
+        compiled = c.read(proj.with_name("visual-prompts.json"))
+        state = c.read(proj.with_name("state.json"))
+        sc = plan_obj["scenes"][0]
+        batch_row = {
+            "id": "b-dir-1",
+            "provider_batch_id": "srv-dir-1",
+            "phase": "submitted",
+            "baseline_urls": [],
+            "baseline_batch_ids": [],
+            "started_at": c.now(),
+        }
+        state["vibes_batches"] = {"1": {"active_batch_id": "b-dir-1", "batches": {"b-dir-1": batch_row}}}
+        vibes_runner._save_state(proj, state)
+
+        api_batches = [
+            {
+                "id": "srv-dir-1",
+                "type": "videos",
+                "isComplete": True,
+                "needsPolling": False,
+                "content": [
+                    {"contentItemId": "c-1", "orderIndex": 0, "videoUrl": f"http://127.0.0.1:{port}/take-1.mp4", "isLoading": False},
+                    {"contentItemId": "c-2", "orderIndex": 1, "videoUrl": f"http://127.0.0.1:{port}/take-2.mp4", "isLoading": False},
+                ],
+            }
+        ]
+        submit_pg = MagicMock(url="https://vibes.ai/projects/vp-direct")
+        submit_pg.is_closed.return_value = False
+        submit_pg.context.new_page.side_effect = AssertionError("direct HTTP capture should never open a second review tab")
+
+        with patch("runtime.vibes_runner._collect_project_grid_items", return_value=[]), \
+             patch("runtime.vibes_runner._fetch_project_batches", return_value=api_batches), \
+             patch("runtime.vibes_runner._on_vibes_project_root", return_value=True):
+            vibes_runner._run_pipelined_vibes(
+                submit_pg,
+                proj,
+                plan_obj,
+                [sc],
+                compiled,
+                state,
+                "https://vibes.ai/projects/vp-direct",
+                self.root / "dl-direct",
+                lambda *a, **k: {
+                    "takes": {
+                        "1": {"verdict": "pass", "start": "ok", "middle": "ok", "end": "ok", "motion": "ok", "speech": "N/A", "continuity": "ok"},
+                        "2": {"verdict": "reject", "reason": "slight flicker", "start": "ok", "middle": "ok", "end": "ok", "motion": "ok", "speech": "N/A", "continuity": "ok"},
+                    },
+                    "selected_take": 1,
+                },
+                max_replacements=1,
+                timeout_seconds=10,
+                submit_gap_seconds=0.05,
+                max_in_flight=1,
+                poll_seconds=0.05,
+                min_takes_to_review=2,
+            )
+
+        # Winner MP4 downloaded once for capture and reused cleanly without re-fetching HTTP or navigating browser pages.
+        self.assertEqual(1, hits["t1"])
+        self.assertEqual(1, hits["t2"])
+        submit_pg.goto.assert_not_called()
+        final_state = c.read(proj.with_name("state.json"))
+        self.assertEqual(1, final_state["selections"]["1"]["take"])
+        rev_dir = proj.parent / "review" / "scene-001-b-dir-1"
+        self.assertEqual([], list(rev_dir.glob(".cache-*.mp4*")))
+
+    def test_prestage_prepares_next_scene_during_cooldown_while_preserving_submit_gap(self):
+        import time
+        proj = self._setup_multi_shot_project("vp-prestage", shots=2)
+        plan_obj = c.read(proj)
+        compiled = c.read(proj.with_name("visual-prompts.json"))
+        state = c.read(proj.with_name("state.json"))
+        events: list[tuple[str, float, object]] = []
+
+        fake_pg = MagicMock(url="https://vibes.ai/projects/vp-prestage")
+        fake_pg.is_closed.return_value = False
+        gen_btn = MagicMock()
+        gen_btn.is_enabled.return_value = True
+        gen_btn.click.side_effect = lambda **kw: events.append(("click", time.monotonic(), len(events)))
+
+        def fake_prepare(pg, op, mp, **kw):
+            events.append(("prepare", time.monotonic(), mp))
+            return "https://vibes.ai/projects/vp-prestage", "vp-prestage", ""
+
+        # Sync returns empty until both scenes clicked Generate, then completes them immediately.
+        def fake_sync(pg, pth, st, entries, base, pid, **kw):
+            done = []
+            for e in entries:
+                b = e["batch"]
+                b["phase"] = "generated"
+                b["take_urls"] = [f"{base}/content/{b['id']}-1"]
+                done.append(e)
+            return done
+
+        def fake_dl(pg, pth, sc, b, st, dl_dir, winner, take_urls, current_hash, **kw):
+            st.setdefault("selections", {})[str(sc["scene"])] = {"take": winner, "plan_sha256": current_hash}
+            vibes_runner._save_state(pth, st)
+
+        orig_open = vibes_runner._ORIG_OPEN_SESSION
+        with patch("runtime.vibes_runner._prepare_vibes_composer_inputs", side_effect=fake_prepare) as prep_mock, \
+             patch("runtime.vibes_runner._collect_project_grid_items", return_value=[]), \
+             patch("runtime.vibes_runner._fetch_project_batches", return_value=[]), \
+             patch("runtime.vibes_runner._raise_if_composer_limited"), \
+             patch("runtime.vibes_runner._wait_for_generate_enabled", return_value=gen_btn), \
+             patch("runtime.vibes_runner._on_vibes_project_root", return_value=True), \
+             patch("runtime.vibes_runner._sync_batch_takes", side_effect=fake_sync), \
+             patch("runtime.vibes_runner._capture_take_contact_sheets", return_value=({}, {})), \
+             patch("runtime.vision_fallback.review_vibes_takes", return_value={"takes": {"1": {"verdict": "pass", "start": "ok", "middle": "ok", "end": "ok", "motion": "ok", "speech": "N/A", "continuity": "ok"}}, "selected_take": 1}), \
+             patch("runtime.vibes_runner._download_and_select_winner_resilient", side_effect=fake_dl), \
+             patch("runtime.vibes_runner._download_and_select_winner", side_effect=fake_dl):
+            vibes_runner._run_pipelined_vibes(
+                fake_pg,
+                proj,
+                plan_obj,
+                plan_obj["scenes"],
+                compiled,
+                state,
+                "https://vibes.ai/projects/vp-prestage",
+                self.root / "dl-pre",
+                lambda *a, **k: {
+                    "takes": {"1": {"verdict": "pass", "start": "ok", "middle": "ok", "end": "ok", "motion": "ok", "speech": "N/A", "continuity": "ok"}},
+                    "selected_take": 1,
+                },
+                timeout_seconds=30,
+                submit_gap_seconds=5.0,
+                max_in_flight=4,
+                poll_seconds=0.1,
+                min_takes_to_review=1,
+                max_replacements=1,
+            )
+
+        self.assertEqual(2, prep_mock.call_count)
+        preps = [t for kind, t, _ in events if kind == "prepare"]
+        clicks = [t for kind, t, _ in events if kind == "click"]
+        self.assertEqual(2, len(clicks))
+        # Scene 2 was pre-staged BEFORE Scene 2's Generate click, yet Generate gap stayed >= 5.0s!
+        self.assertLess(preps[1], clicks[1])
+        self.assertGreaterEqual(clicks[1] - clicks[0], 4.85)
+        self.assertIsNotNone(orig_open)
+
+    def test_run_vibes_live_defaults_effective_min_takes_to_three(self):
+        proj = self._setup_multi_shot_project("vp-min3", shots=2)
+        recorded_min: list[int] = []
+        pg = MagicMock(url="https://vibes.ai/projects/vp-min3")
+        pg.is_closed.return_value = False
+
+        @contextmanager
+        def live_ctx(*args, **kwargs):
+            yield (MagicMock(pages=[pg]), self.root / "dl-min3")
+
+        def capture_pipe(*args, **kwargs):
+            recorded_min.append(kwargs.get("min_takes_to_review"))
+            plan_obj = args[2]
+            c_hash = c.plan_hash(plan_obj)
+            st = args[5]
+            for s in plan_obj["scenes"]:
+                st["selections"][str(s["scene"])] = {"take": 1, "plan_sha256": c_hash}
+            vibes_runner._save_state(proj, st)
+
+        with patch("runtime.vibes_runner.open_session", new=live_ctx), \
+             patch("runtime.vibes_runner._ORIG_OPEN_SESSION", new=live_ctx), \
+             patch("runtime.vibes_runner.select_page", return_value=pg), \
+             patch("runtime.vibes_runner._ensure_vibes_project", return_value={"vibes_project_url": "https://vibes.ai/projects/vp-min3"}), \
+             patch("runtime.vibes_runner.gallery.require_continue"), \
+             patch("runtime.vibes_runner.c.approved", return_value=True), \
+             patch("runtime.vibes_runner._ChatGPTRewriteBroker"), \
+             patch("runtime.vibes_runner.notifications.LiveProgress.update"), \
+             patch("runtime.vibes_runner._run_pipelined_vibes", side_effect=capture_pipe):
+            vibes_runner.run_vibes(
+                proj,
+                vision_fn=lambda *a, **k: {},
+                submit_gap_seconds=95,
+                min_takes_to_review=1,
+                max_in_flight=2,
+                secondary_profile_dir=False,
+            )
+        self.assertEqual([3], recorded_min)
+
+    def test_aimd_cooldown_and_pre_submit_prompt_diagnosis_guard(self):
+        # 1. Transient rate limits use shorter 120s initial recovery at fast gaps while preserving hit-2 (360s) & gen-limit (600s+).
+        self.assertEqual(120.0, vibes_runner._rate_limit_cooldown_seconds(30.0, 1, generation_limit=False))
+        self.assertEqual(360.0, vibes_runner._rate_limit_cooldown_seconds(30.0, 2, generation_limit=False))
+        self.assertEqual(600.0, vibes_runner._rate_limit_cooldown_seconds(30.0, 1, generation_limit=True))
+
+        # 2. _build_scene_request auto-heals unsafe/negative unsubmitted prompts before Vibes sees them.
+        proj = self._setup_multi_shot_project("vp-diag", shots=1)
+        plan_obj = c.read(proj)
+        compiled = c.read(proj.with_name("visual-prompts.json"))
+        st = c.read(proj.with_name("state.json"))
+        compiled["motions"]["1"]["prompt"] = (
+            "SCENE 01 — Test\n\nCLIP LENGTH: 5 seconds\n"
+            "SCENE ACTION: @CHAR-01-MEERA shivers and stumbles backward as whip pan closes in.\n"
+            "MOUTH / DIALOGUE RULE: No lip movement.\n"
+            "CAMERA MOVEMENT: Whip pan toward @CHAR-01-MEERA."
+        )
+        req = vibes_runner._build_scene_request(proj, plan_obj["scenes"][0], compiled, st)
+        self.assertIn("@CHAR-01-MEERA", req["motion_prompt"])
+        self.assertNotIn("shivers", req["motion_prompt"].lower())
+        self.assertNotIn("stumbles backward", req["motion_prompt"].lower())
+        self.assertNotIn("whip pan", req["motion_prompt"].lower())
+        self.assertIn("All characters keep relaxed closed mouths in quiet silence.", req["motion_prompt"])
+
+    def test_dual_account_workers_start_concurrently_and_surface_early_failure(self):
+        import io
+        import time as _time
+        from contextlib import redirect_stdout
+
+        prof2 = self.root / ".local/chrome-profile-2"
+        (prof2 / "Default").mkdir(parents=True, exist_ok=True)
+        proj = self._setup_multi_shot_project("vp-conc", shots=4)
+        c.save(
+            proj.with_name("browser-context.json"),
+            {
+                "vibes_project_url": "https://vibes.ai/projects/acct-1",
+                "vibes_project_id": "acct-1",
+                "vibes_project_url_2": "https://vibes.ai/projects/acct-2",
+                "vibes_project_id_2": "acct-2",
+            },
+        )
+
+        open_barrier = threading.Barrier(2, timeout=2.0)
+        entry_times: dict[str, float] = {}
+        entry_lock = threading.Lock()
+
+        @contextmanager
+        def simultaneous_open(profile_dir=None, *, headless=False, download_dir=None):
+            acct = "acct-2" if profile_dir is not None and Path(profile_dir).resolve() == prof2.resolve() else "acct-1"
+            with entry_lock:
+                entry_times[acct] = _time.monotonic()
+            open_barrier.wait()
+            pg = MagicMock(url=f"https://vibes.ai/projects/{acct}")
+            pg.is_closed.return_value = False
+            yield MagicMock(pages=[pg]), Path(download_dir or self.root / "dl")
+
+        def fake_pipeline(*args, **kwargs):
+            plan_obj = args[2]
+            c_hash = c.plan_hash(plan_obj)
+            st = args[5]
+            for s in args[3]:
+                st.setdefault("selections", {})[str(s["scene"])] = {"take": 1, "plan_sha256": c_hash}
+            vibes_runner._save_state(proj, st)
+
+        ensure_vals = {
+            "vibes_project_url": "https://vibes.ai/projects/acct-1",
+            "vibes_project_id": "acct-1",
+            "vibes_project_url_2": "https://vibes.ai/projects/acct-2",
+            "vibes_project_id_2": "acct-2",
+        }
+
+        with patch("studio.gallery.require_continue"), \
+             patch("runtime.vibes_runner.open_session", simultaneous_open), \
+             patch("runtime.vibes_runner._ensure_vibes_project", return_value=ensure_vals), \
+             patch("runtime.vibes_runner._run_pipelined_vibes", side_effect=fake_pipeline), \
+             patch.object(c, "checked_file", side_effect=lambda _p, item: Path(item["file"])):
+            res = vibes_runner.run_vibes(proj, submit_gap_seconds=0.0, max_in_flight=2)
+
+        self.assertEqual(4, res["selected_scenes"])
+        self.assertLess(abs(entry_times["acct-2"] - entry_times["acct-1"]), 0.45)
+
+        # Part B: When Account 2 fails early while Account 1 is still running, as_completed reports the failure immediately.
+        events: list[str] = []
+        ev_lock = threading.Lock()
+        st_b = c.read(proj.with_name("state.json"))
+        st_b["selections"] = {}
+        c.save(proj.with_name("state.json"), st_b)
+
+        @contextmanager
+        def fail_acct2_early(profile_dir=None, *, headless=False, download_dir=None):
+            is_sec = profile_dir is not None and Path(profile_dir).resolve() == prof2.resolve()
+            if is_sec:
+                raise RuntimeError("Account 2 early boom")
+            pg = MagicMock(url="https://vibes.ai/projects/acct-1")
+            pg.is_closed.return_value = False
+            yield MagicMock(pages=[pg]), Path(download_dir or self.root / "dl")
+
+        orig_print = print
+        failure_seen_before_acct1 = {"val": False}
+
+        def spying_print(*pargs, **pkwargs):
+            text = " ".join(str(a) for a in pargs)
+            if "[Account 2] Worker failed:" in text:
+                with ev_lock:
+                    failure_seen_before_acct1["val"] = "acct1_initial_done" not in events
+            return orig_print(*pargs, **pkwargs)
+
+        def slow_acct1_pipeline(*args, **kwargs):
+            sc_nums = [s["scene"] for s in args[3]]
+            if sc_nums == [1, 2]:
+                _time.sleep(0.25)
+                with ev_lock:
+                    events.append("acct1_initial_done")
+            plan_obj = args[2]
+            c_hash = c.plan_hash(plan_obj)
+            st = args[5]
+            for s in args[3]:
+                st.setdefault("selections", {})[str(s["scene"])] = {"take": 1, "plan_sha256": c_hash}
+            vibes_runner._save_state(proj, st)
+
+        buf = io.StringIO()
+        with patch("studio.gallery.require_continue"), \
+             patch("runtime.vibes_runner.open_session", fail_acct2_early), \
+             patch("runtime.vibes_runner._ensure_vibes_project", return_value={"vibes_project_url": "https://vibes.ai/projects/acct-1", "vibes_project_id": "acct-1"}), \
+             patch("runtime.vibes_runner._run_pipelined_vibes", side_effect=slow_acct1_pipeline), \
+             patch.object(c, "checked_file", side_effect=lambda _p, item: Path(item["file"])), \
+             patch("builtins.print", side_effect=spying_print), \
+             redirect_stdout(buf):
+            res2 = vibes_runner.run_vibes(proj, submit_gap_seconds=0.0, max_in_flight=2)
+
+        self.assertEqual(4, res2["selected_scenes"])
+        self.assertTrue(failure_seen_before_acct1["val"])
+        out_text = buf.getvalue()
+        self.assertIn("[Account 2] Worker failed: Account 2 early boom", out_text)
+        self.assertIn("[Recovery] secondary exited early", out_text)
+
+    def test_transient_composer_ui_error_retries_without_killing_worker(self):
+        from runtime.ui_actions import SelectorNotFoundError
+
+        # 1. _wait_for_generate_enabled survives transient selector miss + disabled state before returning enabled button.
+        btn_disabled = MagicMock()
+        btn_disabled.is_enabled.return_value = False
+        btn_ready = MagicMock()
+        btn_ready.is_enabled.return_value = True
+        mock_pg = MagicMock()
+        mock_pg.evaluate.return_value = False
+        find_calls = {"n": 0}
+
+        def flaky_find(*args, **kwargs):
+            find_calls["n"] += 1
+            if find_calls["n"] == 1:
+                raise SelectorNotFoundError("transient rerender")
+            if find_calls["n"] == 2:
+                return btn_disabled
+            return btn_ready
+
+        with patch("runtime.vibes_runner.find_first", side_effect=flaky_find), \
+             patch("runtime.vibes_runner._dismiss_vibes_backdrop") as dismiss_mock:
+            got_btn = vibes_runner._wait_for_generate_enabled(mock_pg, timeout_ms=3000)
+        self.assertIs(got_btn, btn_ready)
+        dismiss_mock.assert_called_once()
+
+        # 2. Unmocked _submit_vibes_batch retries cleanly on transient post-upload UI error (phase='new') instead of crashing worker.
+        proj = self._setup_multi_shot_project("vp-uiretry", shots=1)
+        plan_obj = c.read(proj)
+        compiled = c.read(proj.with_name("visual-prompts.json"))
+        st = c.read(proj.with_name("state.json"))
+        pg = MagicMock(url="https://vibes.ai/projects/vp-uiretry")
+        pg.is_closed.return_value = False
+        pg.evaluate.return_value = False
+
+        prep_calls = {"n": 0}
+
+        def flaky_prepare(page_arg, opening_arg, motion_arg, **kwargs):
+            prep_calls["n"] += 1
+            if prep_calls["n"] == 1:
+                raise RuntimeError("Describe a video... readback mismatch after fill.")
+            return ("https://vibes.ai/projects/vp-uiretry", "vp-uiretry", "")
+
+        gen_btn = MagicMock()
+        gen_btn.is_enabled.return_value = True
+        pass_review = {
+            "takes": {"1": {"verdict": "pass", "start": "ok", "middle": "ok", "end": "ok", "motion": "ok", "speech": "N/A", "continuity": "ok"}},
+            "selected_take": 1,
+        }
+
+        def fake_sync(page_arg, pa, st_arg, inf, *a, **k):
+            done = []
+            for entry in list(inf):
+                entry["batch"]["phase"] = "generated"
+                entry["batch"]["take_urls"] = ["https://vibes.ai/projects/vp-uiretry/content/1-0"]
+                done.append(entry)
+            return done
+
+        def fake_dl(page_arg, pa, sc, batch, st_arg, dl_dir, winner, take_urls, chash, **kwargs):
+            with vibes_runner._STATE_LOCK:
+                st_arg.setdefault("selections", {})[str(sc["scene"])] = {"take": winner, "plan_sha256": chash}
+                vibes_runner._save_state(pa, st_arg)
+
+        with patch("runtime.vibes_runner._on_vibes_project_root", return_value=True), \
+             patch("runtime.vibes_runner._wait_for_vibes_composer", return_value=None), \
+             patch("runtime.vibes_runner._prepare_vibes_composer_inputs", side_effect=flaky_prepare), \
+             patch("runtime.vibes_runner._collect_project_grid_items", return_value=[]), \
+             patch("runtime.vibes_runner._fetch_project_batches", return_value=[]), \
+             patch("runtime.vibes_runner._wait_for_generate_enabled", return_value=gen_btn), \
+             patch("runtime.vibes_runner._sync_batch_takes", side_effect=fake_sync), \
+             patch("runtime.vibes_runner._capture_take_contact_sheets", return_value=({}, {})), \
+             patch("runtime.vision_fallback.review_vibes_takes", return_value=pass_review), \
+             patch("runtime.vibes_runner._download_and_select_winner_resilient", side_effect=fake_dl):
+            vibes_runner._run_pipelined_vibes(
+                pg,
+                proj,
+                plan_obj,
+                plan_obj["scenes"],
+                compiled,
+                st,
+                "https://vibes.ai/projects/vp-uiretry",
+                self.root / "dl-uiretry",
+                vision_fn=lambda *a, **k: {},
+                max_replacements=1,
+                submit_gap_seconds=0.0,
+                max_in_flight=1,
+                poll_seconds=0.02,
+                timeout_seconds=5,
+                worker_label="Account 1",
+            )
+
+        self.assertEqual(2, prep_calls["n"])
+        gen_btn.click.assert_called_once()
+        self.assertEqual(1, st["selections"]["1"]["take"])
+        self.assertEqual(1, len(st["vibes_batches"]["1"]["batches"]))
 
 
 if __name__ == "__main__":

@@ -3,7 +3,7 @@ Story Title (Hindi + English): {STORY_TITLE}
 Tagline/Hook: {TAGLINE_HOOK}
 Language: {LANGUAGE}
 Duration: {DURATION}
-Word Count: {WORD_COUNT}
+Word Count: {WORD_COUNT} (count ONLY pure spoken story words excluding title headers and 'Author/1-Minute' tags so voiceover fills {DURATION} at natural 1.0x speed)
 Monster/Entity: {MONSTER_ENTITY}
 GOLDEN RULE:
 Any real location/date/name/event must be 100% real and verifiable; label disputed real claims "maana jata hai". Original supernatural plot is fiction; never present fiction as real news.

@@ -13,7 +13,7 @@ Keep each scene DIRECT, SIMPLE, and COMPACT so it works straight in image-to-vid
 2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, [full vivid 2D environment description], [characters by their locked look + position + expression using @CHAR tags], [camera angle], [lighting], flat 2D vector art, no text, no watermark, --ar 16:9.
 **ANIMATION + AUDIO PROMPT:**
 CLIP LENGTH: [5/6 seconds]
-SCENE ACTION: [1–2 calm visual-only sentences using subtle restraint motion and 1 gentle atmospheric detail (flickering oil lamp, drifting mist, swaying breeze); never include sound effects (no creaks/echoes/footsteps) or full-body bending, floor pickups, shaking limbs, blood, or graphic verbs, and use NO negative keyword lists]
+SCENE ACTION: [1–2 concise visual-only sentences keeping the entire ANIMATION + AUDIO PROMPT under 500 characters, using calm observable physical micro-motion (gentle gaze shift, lantern raise, curtain or sleeve sway) and 1 atmospheric detail (flickering oil lamp, drifting mist, swaying breeze); never include sound effects (no creaks/echoes/footsteps), panic or stillness-fear adjectives, bed/sleeping poses, dark-emergence verbs, full-body bending, floor pickups, trembling limbs, blood, or negative keyword lists]
 MOUTH / DIALOGUE RULE: [If SPEAKER is NARRATOR or none: All characters keep relaxed closed mouths in quiet silence. | If SPEAKER is @CHAR-XX-NAME: Only @CHAR-XX-NAME speaks in native Indian Hindi accent: "[exact Hindi dialogue from Step 2]". All other characters remain calmly silent.]
 CAMERA MOVEMENT: [1 concise continuous camera move, e.g. Slow cinematic push-in toward @CHAR-01-NAME]
 **SOUND DESIGN:** [ambient + SFX; if SPEAKER is NARRATOR include: *(Narrator VO "[exact Devanagari line from Step 2]" layered in editing.)*]
@@ -28,11 +28,11 @@ WORKED EXAMPLES — copy this exact compact shape:
 **ASSETS:** Desolate moonlit village road under ancient peepal tree + @CHAR-01-KABIR
 **SPEAKER:** NARRATOR (layer in edit)
 **STILL IMAGE PROMPT:**
-2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, desolate Indian village road beneath an ancient peepal tree at midnight, @CHAR-01-KABIR standing tight with fear holding a glowing iron lantern, swirling ground fog, wide shot, cold teal-blue moonlight contrasting with warm lantern glow, flat 2D vector art, no text, no watermark, --ar 16:9.
+2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, desolate Indian village road beneath an ancient peepal tree at midnight, @CHAR-01-KABIR standing watchfully holding a warm glowing iron lantern, swirling ground fog, wide shot, cold teal-blue moonlight contrasting with warm lantern glow, flat 2D vector art, no text, no watermark, --ar 16:9.
 **ANIMATION + AUDIO PROMPT:**
 CLIP LENGTH: 7 seconds
-SCENE ACTION: @CHAR-01-KABIR stands frozen beside the peepal tree gripping his flickering lantern as cold mist drifts past his boots and leaves rustle.
-MOUTH / DIALOGUE RULE: @CHAR-01-KABIR keeps his mouth completely closed. No dialogue or lip movement.
+SCENE ACTION: @CHAR-01-KABIR gently holds up his flickering lantern beside the peepal tree as cool mist drifts slowly across the path and leaves sway in the breeze.
+MOUTH / DIALOGUE RULE: All characters keep relaxed closed mouths in quiet silence.
 CAMERA MOVEMENT: Slow cinematic push-in toward @CHAR-01-KABIR.
 **SOUND DESIGN:** Low howling night wind and rustling leaves. *(Narrator VO "रात के बारह बज चुके थे। पीपल के पेड़ के नीचे ठंडी हवा चल रही थी।" layered in editing.)*
 
@@ -43,10 +43,10 @@ CAMERA MOVEMENT: Slow cinematic push-in toward @CHAR-01-KABIR.
 **ASSETS:** Misty lane behind courtyard wall + @CHAR-01-KABIR, @CHAR-02-CHUDAIL
 **SPEAKER:** @CHAR-02-CHUDAIL
 **STILL IMAGE PROMPT:**
-2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, misty village lane behind a weathered courtyard wall, @CHAR-01-KABIR frozen mid-step while @CHAR-02-CHUDAIL hovers behind him with glowing white eyes, medium two-shot, cold teal fog and eerie under-lighting, flat 2D vector art, no text, no watermark, --ar 16:9.
+2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, misty village lane behind a weathered courtyard wall, @CHAR-01-KABIR pausing cautiously while @CHAR-02-CHUDAIL drifts softly behind him with glowing white eyes, medium two-shot, cold teal fog and eerie under-lighting, flat 2D vector art, no text, no watermark, --ar 16:9.
 **ANIMATION + AUDIO PROMPT:**
 CLIP LENGTH: 7 seconds
-SCENE ACTION: @CHAR-02-CHUDAIL drifts slightly forward behind @CHAR-01-KABIR in swirling cold fog while Kabir stays stiff.
-MOUTH / DIALOGUE RULE: Only @CHAR-02-CHUDAIL's mouth animates in native Indian Hindi accent saying: "कबीर... पीछे मुड़कर मत देखना।" @CHAR-01-KABIR keeps his mouth closed.
-CAMERA MOVEMENT: Steady medium two-shot with slight tense push-in.
+SCENE ACTION: @CHAR-02-CHUDAIL drifts gently behind @CHAR-01-KABIR as cool mist glides past the courtyard wall.
+MOUTH / DIALOGUE RULE: Only @CHAR-02-CHUDAIL speaks in native Indian Hindi accent: "कबीर... पीछे मुड़कर मत देखना।". All other characters remain calmly silent.
+CAMERA MOVEMENT: Steady medium two-shot with slow gentle push-in.
 **SOUND DESIGN:** Soft spectral wind beneath the whisper.

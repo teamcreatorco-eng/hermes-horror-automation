@@ -291,3 +291,76 @@ class VisualPromptsTests(unittest.TestCase):
         self.assertNotIn("hanging chain", motion_p.lower())
         self.assertIn("pale floating figure", motion_p.lower())
         self.assertIn("suspended brass fixture", motion_p.lower())
+
+    def test_animation_template_and_chatgpt_sanitizer_strip_policy_triggers_and_bloat(self):
+        from pathlib import Path
+        from runtime.visual_prompts import sanitize_chatgpt_vibes_motion
+
+        tpl = (Path(__file__).resolve().parents[1] / "prompts/chatgpt/6-animation-prompts.txt").read_text(encoding="utf-8")
+        examples_tpl = tpl.split("WORKED EXAMPLES", 1)[1].lower()
+        for bad_example in ("stands frozen", "tight with fear", "frozen mid-step", "stays stiff", "no dialogue or lip movement"):
+            self.assertNotIn(bad_example, examples_tpl)
+
+        bloated = (
+            "SCENE 02 — Empty Bed\n"
+            "CLIP LENGTH: 6 seconds\n"
+            "SCENE ACTION: @CHAR-02-MAA sits motionless on the bed looking worried and frightened as she stands frozen beside the empty bed "
+            "while Bound Pret slowly emerges from darkness and warm lantern light flickers across the patterned curtains with soft night wind "
+            "drifting over every wooden beam in the quiet ancestral room across the courtyard before the evening clock finishes winding down slowly.\n"
+            "MOUTH / DIALOGUE RULE: All characters keep their mouths completely closed with no lip movement. No dialogue.\n"
+            "CAMERA MOVEMENT: Slow cinematic push-in toward @CHAR-02-MAA."
+        )
+        cleaned = sanitize_chatgpt_vibes_motion(bloated, "narration")
+        low = cleaned.lower()
+        for banned in ("on the bed", "empty bed", "stands frozen", "worried", "frightened", "emerges from darkness", "no lip movement", "no dialogue"):
+            self.assertNotIn(banned, low)
+        self.assertIn("All characters keep relaxed closed mouths in quiet silence.", cleaned)
+        self.assertIn("CAMERA MOVEMENT: Slow cinematic push-in toward @CHAR-02-MAA.", cleaned)
+        self.assertLessEqual(len(cleaned), 580)
+
+        native_prompt = (
+            "CLIP LENGTH: 6 seconds\n"
+            "SCENE ACTION: @CHAR-01-KABIR turns nervously toward the lantern.\n"
+            "MOUTH / DIALOGUE RULE: Only @CHAR-01-KABIR speaks in native Indian Hindi accent: \"कौन है वहाँ?\".\n"
+            "CAMERA MOVEMENT: Slow push-in."
+        )
+        cleaned_native = sanitize_chatgpt_vibes_motion(native_prompt, "native")
+        self.assertIn("कौन है वहाँ?", cleaned_native)
+        self.assertNotIn("nervously", cleaned_native.lower())
+
+    def test_prompt_diagnosis_catches_horror_triggers_preserves_char_tags_and_enforces_460_budget(self):
+        from runtime.visual_prompts import diagnose_vibes_prompt, sanitize_opening_still_prompt
+
+        bad = (
+            "SCENE 03 — Haunted Shrine\n\n"
+            "CLIP LENGTH: 5 seconds\n"
+            "SCENE ACTION: @CHAR-02-CHUDAIL as a terrifying witch stumbles backward and shivers while the cursed demon rushes forward "
+            "past the flickering lantern beam across the courtyard pathway and dusty stones near the old shrine pillars while leaves flutter.\n"
+            "MOUTH / DIALOGUE RULE: Never open mouth. No dialogue.\n"
+            "CAMERA MOVEMENT: Whip pan toward @CHAR-02-CHUDAIL."
+        )
+        diag = diagnose_vibes_prompt(bad, audio_mode="narration", apply_fix=True)
+        self.assertFalse(diag["ok"])
+        self.assertIn("policy_trigger_term", diag["issues"])
+        self.assertIn("negative_rule_phrase", diag["issues"])
+        fixed = diag["fixed_prompt"]
+        self.assertIn("@CHAR-02-CHUDAIL", fixed)
+        self.assertNotIn("witch", fixed.lower())
+        self.assertNotIn("demon", fixed.lower())
+        self.assertNotIn("stumbles backward", fixed.lower())
+        self.assertNotIn("shivers", fixed.lower())
+        self.assertNotIn("rushes forward", fixed.lower())
+        self.assertNotIn("whip pan", fixed.lower())
+        self.assertNotIn("never open mouth", fixed.lower())
+        self.assertIn("All characters keep relaxed closed mouths in quiet silence.", fixed)
+        self.assertLessEqual(len(fixed), 460)
+
+        recheck = diagnose_vibes_prompt(fixed, audio_mode="narration", apply_fix=False)
+        self.assertTrue(recheck["ok"], f"Expected repaired prompt to pass diagnosis, got: {recheck['issues']}")
+
+        still = sanitize_opening_still_prompt(
+            "2D semi-realistic cartoon illustration, @CHAR-02-CHUDAIL watching @CHAR-01-KABIR tight with fear beside blood stain, --ar 16:9."
+        )
+        self.assertIn("@CHAR-02-CHUDAIL", still)
+        self.assertNotIn("tight with fear", still.lower())
+        self.assertNotIn("blood", still.lower())

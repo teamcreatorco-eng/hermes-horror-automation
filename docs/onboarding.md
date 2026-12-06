@@ -4,21 +4,26 @@ This release is native Windows. Keep credentials in `.env` and browser logins in
 
 ## Fast Codex / Student setup
 
-After cloning the repo, open Codex (or Antigravity / Claude Code) in the repository folder and send **`onboarding`**. Codex handles automated setup end-to-end and gives you only the exact human login/pairing steps needed:
+After cloning the repo, open Codex (or Antigravity / Claude Code) in the repository folder and send **`onboard`**. The coding agent handles all setup automatically and gives you only the exact browser/Telegram login steps needed:
 
-1. **One upfront prompt:** Provide your `NVIDIA_API_KEY` and `TELEGRAM_BOT_TOKEN` (from `@BotFather`, plus optional `GEMINI_API_KEY`) — or put them in `.env` yourself — and tell Codex either the file path to your **5–6 second intro video (with audio)** to attach at the start of every video, or **`skip`** to start videos without an intro.
-2. **Automatic installation (`./onboard.ps1`):** Codex copies `.env.example` -> `.env` silently and runs `./onboard.ps1`. This ensures Git, FFmpeg/FFprobe, and Python 3.11–3.13 are installed, clones the pinned Hermes runtime into `.local/runtime/hermes-agent`, installs Python dependencies (`playwright`, `psutil`, `httpx`, `certifi`, `requests`, `pillow`, `pyyaml`, `pywin32`, `python-telegram-bot`, plus Playwright Chromium if Chrome is missing), configures `.local/hermes-home` (NVIDIA model + TLS trust + Git Bash + quiet Telegram), initializes `.local/config.json`, creates `.local/chrome-profile`, and adds **`Start Hermes Agent`** to your Desktop.
-3. **Optional 5–6s intro (attached before Scene 1 on every video):** If you gave Codex a file path in step 1, it runs:
-   `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py intro --file "PATH_TO_INTRO.mp4"`
-   (Otherwise intro is skipped by default; you can change or add an intro anytime later with that same command.)
-4. **Telegram owner pairing:** Run (or let Codex run and hand you the link):
+1. **One upfront prompt:** Provide:
+   - Your **API keys**: `NVIDIA_API_KEY` and `TELEGRAM_BOT_TOKEN` (from `@BotFather`, plus optional `GEMINI_API_KEY` vision fallback) — paste them in chat or put them in `.env`.
+   - Your optional **5–6 second intro video (with audio)** path to prepend before Scene 1, or reply **`skip`** to render without an intro.
+   - Your optional **channel logo PNG/JPG/WebP** path for the bottom-right corner, or reply **`skip`** to render without a logo watermark.
+   - How many Chrome browsers (`1` on low-RAM PCs, or `2` on 8 GB+ RAM for 2x parallel Vibes/Pavo speed).
+2. **Automatic installation (`./onboard.ps1`):** Your agent writes `.env` silently and runs `./onboard.ps1`. This ensures Git, FFmpeg/FFprobe, and Python 3.11–3.13 are installed, clones the pinned Hermes runtime into `.local/runtime/hermes-agent`, installs Python dependencies (`playwright`, `psutil`, `httpx`, `certifi`, `requests`, `pillow`, `pyyaml`, `pywin32`, `python-telegram-bot`, plus Playwright Chromium if Chrome is missing), configures `.local/hermes-home` (NVIDIA model + TLS trust + Git Bash + quiet Telegram), initializes `.local/config.json`, creates `.local/chrome-profile`, and adds **`Start Hermes Agent`** to your Desktop.
+3. **Optional 5–6s intro & channel logo (both skippable):** If you provided file paths in step 1, your agent runs:
+   - `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py intro --file "PATH_TO_INTRO.mp4"`
+   - `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py logo --file "PATH_TO_LOGO.png"`
+   (Any skipped option keeps `--skip-intro` / `--skip-logo`; you can add or change either anytime later with those commands.)
+4. **Telegram owner pairing:** Run (or let your agent run and hand you the link):
    `cd /d "<REPO_PATH>" && .\.local\runtime\hermes-agent\venv\Scripts\python.exe setup\onboard.py pair`
    Open the printed `https://t.me/...` link in your Telegram account and tap **Start**.
-5. **Choose `1` or `2` Chrome browsers & log in:**
-   At the end of setup, Codex asks how many Chrome browsers you want (`1` for a single Chrome account — best for 4 GB / low-RAM PCs — or `2` on 8 GB+ RAM to open **both** Chrome windows at once so Browser 2 adds a 2nd Vibes account splitting Vibes Scenes `1–60` / `61–120` for 2x parallel speed):
+5. **Log into all platforms (`1` or `2` Chrome browsers):**
+   Your agent opens Chrome via:
    `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py login --count 2 --detach`
-   (Use `--count 1 --detach` for a single Chrome browser; or if your agent IDE hides browser windows, paste `cd /d "<REPO_PATH>" && .\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py login --count 2 --detach` in Command Prompt / `Set-Location "<REPO_PATH>"; ...` in PowerShell.)
-   Sign into **Google Flow** (`https://flow.google.com/`), **Vibes** (`https://vibes.ai/`), and **Google AI Studio** (`https://aistudio.google.com/generate-speech`) or **ElevenLabs** (`https://elevenlabs.io/app/`) in Browser 1, and your 2nd Vibes account in Browser 2.
+   (Use `--count 1 --detach` for a single Chrome browser; or if an agent sandbox hides browser windows, paste `cd /d "<REPO_PATH>" && .\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py login --count 2 --detach` in Command Prompt / `Set-Location "<REPO_PATH>"; ...` in PowerShell.)
+   Sign into **ChatGPT** (`https://chatgpt.com/`), **Google Flow** (`https://flow.google.com/`), **Vibes** (`https://vibes.ai/`), and **Google AI Studio** (`https://aistudio.google.com/generate-speech`) or **ElevenLabs** (`https://elevenlabs.io/app/`) — plus **Pavo AI** (`https://app.pavo-ai.work/chat`) if using Pavo — in Browser 1, and your 2nd Vibes/Pavo account in Browser 2.
 6. **Reply `done` to finish everything:**
    Reply **`done`** once you've logged into all accounts. Codex runs:
    - `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py login --finish --count 2` (gracefully closes open login Chrome windows so cookies save cleanly and records `.local/config.json`)

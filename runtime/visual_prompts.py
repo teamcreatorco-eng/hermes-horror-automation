@@ -62,9 +62,48 @@ _TRAILING_META_RE = re.compile(
     r",?\s*\b(?:plain\s+white\s+background|white\s+(?:studio\s+)?(?:background|backdrop)|empty\s+(?:background|set)(?:,\s*no\s+people)?|no\s+(?:people|characters)|adult\s+human\s+anatomy|flat\s+2D\s+vector\s+art)\b[.,\s]*$",
     re.I,
 )
-_MOTION_SANITIZE_RES: tuple[tuple[re.Pattern[str], str], ...] = (
+_SHARED_POLICY_REWRITES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bmouth\s+hidden\b", re.I), "mouth calmly closed"),
     (re.compile(r"\bbody\s+tense\b", re.I), "posture still"),
+    (re.compile(r"\b(?:stands?|standing)\s+(?:frozen|stiff|rigid|motionless)\b", re.I), "stands calmly still"),
+    (re.compile(r"\b(?:stays?|remains?|remaining)\s+(?:frozen|stiff|rigid|motionless)\b", re.I), "remains calmly still"),
+    (re.compile(r"\bfrozen\s+mid[- ]step\b", re.I), "pausing mid-step"),
+    (re.compile(r"\b(?:frozen|paralyzed)\s+(?:with|in)\s+(?:fear|terror|dread)\b", re.I), "pausing quietly in dim light"),
+    (re.compile(r"\btight\s+with\s+(?:fear|terror|dread)\b", re.I), "watchful in the dim light"),
+    (re.compile(r"\b(stands?|standing|sits?|sitting|looks?|looking)\s+(?:nervously|anxiously|worriedly|fearfully|frantically)\b", re.I), r"\1 quietly"),
+    (re.compile(r"\b(?:looking|looks?|gazing|staring|appears?|seems?)\s+(?:worried|frightened|terrified|horrified|fearful|panicked|panicky|nervous|anxious|uneasy)\b", re.I), "looking attentive"),
+    (re.compile(r"\b(?:frightened|terrified|horrified|fearful|worried|anxious|nervous)\s+(?:expression|look|gaze|face|eyes)\b", re.I), "watchful expression"),
+    (re.compile(r"\b(?:nervously|anxiously|worriedly|fearfully|frantically)\b", re.I), "gently"),
+    (re.compile(r"\b(?:frightened|terrified|horrified|fearful|worried|anxious|nervous|frozen)\b", re.I), "watchful"),
+    (
+        re.compile(
+            r"\b(?:sits?|sitting)\s+(?:(?:motionless|quietly|still|awake)\s+)?on\s+(?:the\s+|her\s+|his\s+|a\s+|an\s+|that\s+)?(?:empty\s+|wooden\s+|small\s+)?(?:bed|cot|charpai|mattress)\b",
+            re.I,
+        ),
+        "rests calmly in the quiet room",
+    ),
+    (
+        re.compile(
+            r"\b(?:lies?|lying|sleeps?|sleeping)\s+(?:(?:motionless|quietly|still|deeply)\s+)?on\s+(?:the\s+|her\s+|his\s+|a\s+|an\s+|that\s+)?(?:empty\s+|wooden\s+|small\s+)?(?:bed|cot|charpai|mattress)\b",
+            re.I,
+        ),
+        "rests calmly in soft shadow",
+    ),
+    (
+        re.compile(
+            r"\b(?:beside|near|by|toward|towards|above|around|from)\s+(?:the\s+|her\s+|his\s+|an?\s+)?(?:empty\s+|wooden\s+|small\s+)?(?:bed|cot|charpai|mattress)\b",
+            re.I,
+        ),
+        "in the quiet room",
+    ),
+    (re.compile(r"\b(?:empty\s+|wooden\s+|small\s+)?(?:bed|cot|charpai|mattress)\b", re.I), "quiet room"),
+    (
+        re.compile(
+            r"\b(?:slowly\s+|quietly\s+|silently\s+)?emerges?\s+(?:from|out\s+of)\s+(?:the\s+|deep\s+)?(?:darkness|shadows?|gloom|dark\s+corner)\b",
+            re.I,
+        ),
+        "drifts gently through soft mist",
+    ),
     (
         re.compile(
             r"\b(?:neck|head)\s+(?:turns?|twists?|rotates?|spins?)\s+(?:180|360)\s*(?:degrees?|°)?(?:\s+unnaturally|\s+completely\s+backward)?",
@@ -90,9 +129,40 @@ _MOTION_SANITIZE_RES: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     (re.compile(r"\b(?:little|young)\s+(?:girl|boy)\s+(?:spirit|ghost)\b", re.I), "pale floating figure"),
     (re.compile(r"\b(?:ghost|phantom)\b", re.I), "misty silhouette"),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9_-])\b(?:chudail|witch|demon|devil|monster|skeleton|bhoot|pret|wraith)\b(?![A-Za-z0-9_-])",
+            re.I,
+        ),
+        "mysterious dark figure",
+    ),
     (re.compile(r"\b(?:folk[- ]horror|horror)\b", re.I), "moody mystery"),
+    (re.compile(r"\b(?:stumbles?|stagger(?:s|ing)?|recoils?)\s+(?:back|backward|away)\b", re.I), "steps calmly back"),
+    (re.compile(r"\b(?:rushes?|dashes?|charges?|bolts?)\s+(?:forward|toward|towards|at|away|into)\b", re.I), "moves steadily toward"),
+    (re.compile(r"\b(?:shivers?|shivering|quivers?|quivering|shudder(?:s|ing)?)\b", re.I), "pauses quietly"),
+    (re.compile(r"\b(?:gasps?|gasping|sobs?|sobbing|weeps?|weeping|wails?|wailing)\b", re.I), "pauses silently"),
+    (
+        re.compile(r"\beyes?\s+(?:widen(?:s|ed|ing)?|bulg(?:e|es|ing))(?:\s+(?:with|in)\s+(?:fear|terror|horror|shock))?\b", re.I),
+        "gaze shifts steadily",
+    ),
+    (
+        re.compile(
+            r"\b(?:terrifying|horrifying|nightmarish|monstrous|grotesque|demonic|haunted|cursed|bloody|bleeding)\b",
+            re.I,
+        ),
+        "shadowy",
+    ),
+    (re.compile(r"\b(?:whip\s+pan|shaky\s+handheld|rapid\s+zoom|sudden\s+zoom)\b", re.I), "smooth gentle camera movement"),
+    (
+        re.compile(
+            r",?\s*\b(?:never|do\s+not|don't)\s+(?:speak|talk|move|open\s+(?:her|his|their)?\s*mouths?|blink|turn)\b[^,.;]*",
+            re.I,
+        ),
+        "",
+    ),
     (re.compile(r"\bhanging\s+(?:chain|rope|cord|noose)\b", re.I), "suspended brass fixture"),
 )
+_MOTION_SANITIZE_RES = _SHARED_POLICY_REWRITES
 _SILENT_AUDIO_PHRASE_RE = re.compile(
     r",?\s*(?:\bas\b|\bwhile\b|\bwith\b)?\s*(?:the\s+)?(?:faint|loud|distant|sudden|eerie|heavy|soft|wooden)?\s*"
     r"(?:knock(?:ing|s)?\s+(?:comes|echoes)(?:\s+(?:loudly|faintly|softly|repeatedly|outside|inside|again))*"
@@ -160,6 +230,12 @@ def _sanitize_vibes_motion_text(text: str, *, audio_mode: str = "narration") -> 
     if audio_mode != "native":
         for pat, repl in _NON_NATIVE_SPEECH_MOTION_RES:
             cleaned = pat.sub(repl, cleaned)
+        cleaned = re.sub(
+            r",?\s*(?:with\s+)?no\s+(?:lip\s+movements?|dialogue)\b[.,;]*",
+            "",
+            cleaned,
+            flags=re.I,
+        )
     cleaned = re.sub(r"--ar\s+16:9", "", cleaned, flags=re.I)
     cleaned = re.sub(r"\bno\s+(?:speech|mouths?|cuts?|text)\b[.,;]*", "", cleaned, flags=re.I)
     cleaned = re.sub(r"\s+,", ",", cleaned)
@@ -281,29 +357,172 @@ def _validate_opening_cast_references(scene: dict, characters: dict[str, dict]) 
             )
 
 
+def _trim_chatgpt_vibes_prompt(out_lines: list[str], *, max_chars: int = 460) -> str:
+    """Trim an over-long ChatGPT SCENE ACTION clause cleanly into the ~320-460 char Vibes sweet spot."""
+    joined = "\n".join(out_lines).strip()
+    if len(joined) <= max_chars:
+        return joined
+    action_idx = next(
+        (i for i, ln in enumerate(out_lines) if re.match(r"^(?:\*\*)?SCENE\s+ACTION\s*:", ln, re.I)),
+        None,
+    )
+    if action_idx is None:
+        return joined
+    prefix, _, body = out_lines[action_idx].partition(":")
+    target_idx = action_idx
+    is_inline = bool(body.strip())
+    if not is_inline:
+        if action_idx + 1 >= len(out_lines) or not out_lines[action_idx + 1].strip():
+            return joined
+        target_idx = action_idx + 1
+        body = out_lines[target_idx]
+    other_len = len(joined) - len(body)
+    allowed = max(90, max_chars - other_len - (2 if is_inline else 0))
+    body_clean = body.strip()
+    if len(body_clean) <= allowed:
+        return joined
+    slice_txt = body_clean[:allowed].rstrip()
+    for sep in (". ", "; ", ", ", " "):
+        cut = slice_txt.rfind(sep)
+        if cut >= max(45, allowed // 2):
+            slice_txt = slice_txt[:cut].strip()
+            break
+    slice_txt = slice_txt.rstrip(" ,.;:")
+    if slice_txt and not slice_txt.endswith((".", "!", "?")):
+        slice_txt += "."
+    trimmed = list(out_lines)
+    trimmed[target_idx] = f"{prefix}: {slice_txt}" if is_inline else slice_txt
+    return "\n".join(trimmed).strip()
+
+
 def sanitize_chatgpt_vibes_motion(prompt_text: str, audio_mode: str) -> str:
-    """Clean risky physical contortions and non-visual sound verbs in ChatGPT motion prompts while preserving scene format."""
+    """Clean risky physical contortions, fear/bed phrasing, and non-visual sound verbs in ChatGPT motion prompts."""
     text = (prompt_text or "").strip()
     if not text:
         return text
     out_lines: list[str] = []
+    pending_section = ""
     for raw_ln in text.splitlines():
         ln = raw_ln.strip()
         if not ln:
+            pending_section = ""
             out_lines.append("")
             continue
         if re.match(r"^(?:\*\*)?SCENE\s+ACTION\s*:?", ln, re.I):
             prefix, _, body = ln.partition(":")
             cleaned = _sanitize_vibes_motion_text(body, audio_mode=audio_mode)
             ln = f"{prefix}: {cleaned}." if cleaned else ln
+            pending_section = "" if cleaned else "action"
         elif audio_mode != "native" and re.match(r"^(?:\*\*)?MOUTH\s*/\s*DIALOGUE\s+RULE\s*:?", ln, re.I):
+            _, _, m_body = ln.partition(":")
             ln = "MOUTH / DIALOGUE RULE: All characters keep relaxed closed mouths in quiet silence."
+            pending_section = "" if m_body.strip() else "mouth"
+        elif pending_section == "action":
+            cleaned = _sanitize_vibes_motion_text(ln, audio_mode=audio_mode)
+            ln = f"{cleaned}." if cleaned and not cleaned.endswith((".", "!", "?")) else (cleaned or ln)
+            pending_section = ""
+        elif pending_section == "mouth" and not re.match(r"^(?:\*\*)?(?:CAMERA\s+MOVEMENT|CLIP\s+LENGTH)\s*:", ln, re.I):
+            # Header was already replaced with canonical quiet-mouth rule; drop redundant next-line rule body.
+            continue
         else:
-            for pat, repl in _MOTION_SANITIZE_RES:
-                if not re.match(r"^CLIP\s+LENGTH\s*:?", ln, re.I):
+            pending_section = ""
+            if not re.match(r"^CLIP\s+LENGTH\s*:?", ln, re.I):
+                for pat, repl in _MOTION_SANITIZE_RES:
                     ln = pat.sub(repl, ln)
+                if audio_mode != "native":
+                    ln = re.sub(
+                        r",?\s*(?:with\s+)?no\s+(?:lip\s+movements?|dialogue)\b[.,;]*",
+                        "",
+                        ln,
+                        flags=re.I,
+                    ).strip()
         out_lines.append(ln)
-    return "\n".join(out_lines).strip()
+    return _trim_chatgpt_vibes_prompt(out_lines)
+
+
+_STILL_POLICY_REWRITES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\btight\s+with\s+(?:fear|terror|dread)\b", re.I), "watchful in the dim light"),
+    (re.compile(r"\b(?:frozen|paralyzed)\s+(?:with|in)\s+(?:fear|terror|dread)\b", re.I), "pausing quietly in dim light"),
+    (re.compile(r"\b(?:terrified|horrified|frightened|panicked)\b", re.I), "watchful"),
+    (re.compile(r"\bscream(?:s|ing)?\b", re.I), "startled expression"),
+    (re.compile(r"\b(?:dead\s+body|corpse)\b", re.I), "still figure"),
+    (re.compile(r"\b(?:blood|bloody|bleeding)\b", re.I), "dark crimson stain"),
+    (re.compile(r"\bmurder(?:ed|s|ing)?\b|\bkill(?:ed|s|ing)?\b|\bsuicide\b", re.I), "dark shadow"),
+    (
+        re.compile(
+            r"(?<![A-Za-z0-9_-])\b(?:chudail|witch|demon|devil|monster|skeleton|bhoot|pret)\b(?![A-Za-z0-9_-])",
+            re.I,
+        ),
+        "mysterious dark figure",
+    ),
+    (re.compile(r"\bhanging\s+(?:chain|rope|cord|noose)\b", re.I), "suspended brass fixture"),
+)
+
+
+def sanitize_opening_still_prompt(prompt_text: str) -> str:
+    """Soften high-risk image moderation terms in opening stills while keeping @CHAR tags and 2D style intact."""
+    cleaned = prompt_text or ""
+    for pat, repl in _STILL_POLICY_REWRITES:
+        cleaned = pat.sub(repl, cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", re.sub(r"\s+,", ",", cleaned)).strip()
+    return cleaned
+
+
+_NEGATIVE_RULE_DIAG_RE = re.compile(
+    r"\bno\s+(?:lip\s+movements?|dialogue|speech|mouths?|cuts?|text)\b|"
+    r"\b(?:never|do\s+not|don't)\s+(?:speak|talk|move|open\s+(?:her|his|their)?\s*mouths?)\b",
+    re.I,
+)
+_LEGACY_HEADER_DIAG_RE = re.compile(
+    r"^(?:#{1,4}\s*)?(?:\*\*)?(?:SYSTEM\s*&\s*ENVIRONMENT|STYLE\s+ANCHOR|NEGATIVE\s+RESTRICTIONS|LINGUISTIC\s+CONSTRAINT|SOUND\s+DESIGN)\b",
+    re.I | re.M,
+)
+
+
+def diagnose_vibes_prompt(prompt_text: str, *, audio_mode: str = "narration", apply_fix: bool = True) -> dict:
+    """Audit a Vibes prompt against proven winning structure (<=460 chars, calm micro-motion, positive mouth rule) and optionally fix it."""
+    raw = (prompt_text or "").strip()
+    issues: list[str] = []
+    is_chatgpt_shape = bool(re.search(r"SCENE\s+ACTION|CLIP\s+LENGTH", raw, re.I))
+    max_len = 460 if is_chatgpt_shape else 680
+
+    if not raw:
+        issues.append("empty_prompt")
+    if len(raw) > max_len:
+        issues.append(f"too_long:{len(raw)}>{max_len}")
+    if any(pat.search(raw) for pat, _ in _SHARED_POLICY_REWRITES):
+        issues.append("policy_trigger_term")
+    if audio_mode != "native" and _SILENT_AUDIO_PHRASE_RE.search(raw):
+        issues.append("sound_cue_in_motion")
+    if audio_mode != "native" and _NEGATIVE_RULE_DIAG_RE.search(raw):
+        issues.append("negative_rule_phrase")
+    if _LEGACY_HEADER_DIAG_RE.search(raw):
+        issues.append("legacy_verbose_headers")
+    if is_chatgpt_shape and not re.search(r"CAMERA\s+MOVEMENT", raw, re.I):
+        issues.append("missing_camera_line")
+    if is_chatgpt_shape and not re.search(r"MOUTH\s*/\s*DIALOGUE\s+RULE", raw, re.I):
+        issues.append("missing_mouth_rule")
+
+    fixed = raw
+    if apply_fix and raw:
+        if is_chatgpt_shape:
+            fixed = sanitize_chatgpt_vibes_motion(raw, audio_mode)
+            fixed = re.sub(r"(?is)\n+\s*(?:\*\*)?SOUND\s+DESIGN(?:\*\*)?\s*:.*\Z", "", fixed).strip()
+        else:
+            fixed_lines = [
+                _sanitize_vibes_motion_text(ln, audio_mode=audio_mode) if ln.strip() else ""
+                for ln in raw.splitlines()
+            ]
+            fixed = "\n".join(ln for ln in fixed_lines if ln).strip() or raw
+
+    return {
+        "ok": len(issues) == 0,
+        "issues": issues,
+        "char_count": len(raw),
+        "fixed_prompt": fixed,
+        "fixed_char_count": len(fixed),
+        "changed": fixed != raw,
+    }
 
 
 def compile_plan(project):
@@ -321,13 +540,15 @@ def compile_plan(project):
         for scene in plan['scenes']:
             number=scene['scene'];opening=f'opening-{number:03}'
             refs=[k for k in scene.get('opening_characters',[]) if k in characters]
+            raw_still=scene.get('still_image_prompt') or scene['image_prompt']
             images[opening]={'kind':'opening','scene':number,'references':refs,'tags':[tag(k) for k in refs],
-                             'prompt':scene.get('still_image_prompt') or scene['image_prompt'],
+                             'prompt':sanitize_opening_still_prompt(raw_still),
                              'excluded_from_still':['motion_prompt']}
             raw_mp=scene.get('animation_audio_prompt') or scene['motion_prompt']
+            diag=diagnose_vibes_prompt(raw_mp, audio_mode=scene.get('audio_mode', 'narration'), apply_fix=True)
             motions[str(number)]={'opening_asset':opening,'speaker':plan['script'][number-1]['speaker'],
                 'exact_speech':plan['script'][number-1]['text'],
-                'prompt':sanitize_chatgpt_vibes_motion(raw_mp, scene.get('audio_mode', 'narration'))}
+                'prompt':diag['fixed_prompt']}
         result={'format':'hermes.original-style-prompts.v1','compiler_version':COMPILER_VERSION,'plan_sha256':c.plan_hash(plan),'style_lock':lock,
                 'images':images,'motions':motions,'source_manifest':'prompts/chatgpt/6-animation-prompts.txt'}
         c.save(path.parent/'visual-prompts.json',result)

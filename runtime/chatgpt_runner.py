@@ -564,9 +564,18 @@ def _extract_rewritten_prompt(reply_text: str) -> str:
 
 
 def _build_rewrite_thread_message(prompt_text: str) -> str:
-    """Format failing prompt with the owner's direct rewrite instruction in the same thread."""
+    """Format failing prompt with moderation-safe guidance and the owner's direct thread rewrite cue."""
     cleaned = (prompt_text or "").strip()
-    return f"{cleaned}\n\nRewrite this prompt." if cleaned else "Rewrite this prompt."
+    guidance = (
+        "The AI video generator rejected that prompt under content moderation. Shorten and rewrite it under 500 characters "
+        "using calm, observable physical micro-motion (subtle gaze shift, gentle lamp raise, curtain sway) and 1 atmospheric detail "
+        "(warm lamp flicker, drifting mist, breeze) plus smooth CAMERA MOVEMENT. Remove fear/distress words "
+        "(frozen, stiff, nervous, worried, frightened), bed/sleeping/sitting-motionless poses, emerging-from-darkness verbs, "
+        "and 'No dialogue / No lip movement' lines; use 'All characters keep relaxed closed mouths in quiet silence.' "
+        "unless native Hindi dialogue is required. Preserve all @CHAR tags and return ONLY the rewritten prompt.\n\n"
+        "Rewrite this prompt."
+    )
+    return f"{cleaned}\n\n{guidance}" if cleaned else "Rewrite this prompt."
 
 
 _SIMPLIFY_FIRST_LINE = (
@@ -591,7 +600,8 @@ def _build_simplify_prompt_message(row: dict, *, is_first: bool) -> str:
     if is_first:
         return (
             f"{block}\n\n{_SIMPLIFY_FIRST_LINE} "
-            "Return only the simplified prompt (keep SCENE title, CLIP LENGTH, SCENE ACTION with @CHAR tags and mouth/dialogue rule, and CAMERA MOVEMENT)."
+            "Return only the simplified prompt under 500 characters (keep SCENE title, CLIP LENGTH, calm SCENE ACTION "
+            "with @CHAR tags and no fear/frozen/bed/emergence words, quiet closed-mouth rule unless native Hindi dialogue, and smooth CAMERA MOVEMENT)."
         )
     return f"{_SIMPLIFY_NEXT_LINE}\n\n{block}"
 

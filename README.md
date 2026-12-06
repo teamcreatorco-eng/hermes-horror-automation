@@ -4,13 +4,13 @@ A Windows-native toolkit and Hermes orchestrator for producing Hindi folk-horror
 
 ## Quick start
 
-1. Copy `.env.example` to `.env` and fill `NVIDIA_API_KEY` and `TELEGRAM_BOT_TOKEN` (plus optional `GEMINI_API_KEY`). Never commit `.env`. (Or clone in Codex and give it those keys to write `.env` and run onboarding for you.)
-2. Run `./onboard.ps1` in PowerShell from the repository root to install dependencies (`git`, `ffmpeg`, Python 3.11–3.13, Hermes, Python Playwright) and configure `.local/hermes-home`, `.local/config.json`, and `.local/chrome-profile`.
+1. Clone the repository, open it in Codex / Antigravity / Claude Code, and say **`onboard`** (the agent asks once for your API keys + optional 5–6s intro + optional channel logo or `skip` + `1` or `2` Chrome browsers, installs everything, pairs Telegram, and opens Chrome for sign-in). *(Or manually copy `.env.example` to `.env`, fill `NVIDIA_API_KEY` + `TELEGRAM_BOT_TOKEN`, and run `./onboard.ps1`.)*
+2. `./onboard.ps1` installs/verifies dependencies (`git`, `ffmpeg`, Python 3.11–3.13, pinned Hermes runtime, Python Playwright) and configures `.local/hermes-home`, `.local/config.json`, `.local/chrome-profile`, and the Desktop **`Start Hermes Agent`** shortcut.
 3. Pair your private Telegram owner account once:
    `.\.local\runtime\hermes-agent\venv\Scripts\python.exe setup\onboard.py pair`
-4. Sign in once to Google Flow, Vibes, and Google AI Studio / ElevenLabs inside `.local/chrome-profile`:
-   `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py login`
-5. Verify setup (`.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py doctor`), then start the Telegram gateway: `./start.ps1`. Message your bot **start automation**.
+4. Sign in once across the opened Chrome browser(s) (**ChatGPT**, **Google Flow**, **Vibes**, and **Google AI Studio / ElevenLabs** — plus 2nd Vibes account in Browser 2 if using `2`):
+   `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py login --count 2 --detach`
+5. Reply **`done`** (or run `studio.py login --finish`, `runtime/manage.py configure`, and `studio.py doctor`), then launch **`Start Hermes Agent`** (or `./start.ps1`) and message your bot **start automation**.
 
 ## Architecture
 

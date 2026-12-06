@@ -1,9 +1,10 @@
 """Deterministic pipelined Vibes animation runner with non-blocking review/download and 5-minute partial-batch tolerance."""
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as wait_futures
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait as wait_futures
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 import re
+import shutil
 import threading
 import time
 from urllib.parse import parse_qs, unquote, urlparse
@@ -29,16 +30,19 @@ from runtime.settings import credentials
 from runtime.ui_actions import click_control, fill_control, find_first
 from runtime.visual_prompts import (
     COMPILER_VERSION,
+    _SHARED_POLICY_REWRITES,
     _sanitize_vibes_motion_text,
-    _static_opening_camera,
     build_motion_prompt,
     compile_plan,
+    diagnose_vibes_prompt,
+    sanitize_chatgpt_vibes_motion,
 )
 
 _ORIG_OPEN_SESSION = open_session
 _STATE_LOCK = threading.RLock()
 _CONTEXT_LOCK = threading.RLock()
 _PROGRESS_LOCK = threading.RLock()
+_LAST_SUBMIT_MONO_BY_BATCH: dict[int, float] = {}
 
 
 def _save_state(path: Path, state: dict) -> None:
@@ -228,7 +232,8 @@ def _ensure_vibes_project(
         ctx_file = path.parent / "browser-context.json"
         latest = c.read(ctx_file) if ctx_file.exists() else {}
         merged = dict(latest)
-        merged.update(context_data)
+        for k, v in context_data.items():
+            merged.setdefault(k, v)
         merged[id_key] = pid
         merged[url_key] = project_url
         context_data.clear()
@@ -662,41 +667,80 @@ def _select_uploaded_frame_thumbnail(
             selected_out["alt"] = alt
         return True
 
+    # Fast single-IPC DOM scan (avoids 4 Playwright calls per element on every poll iteration).
+    rows: list[dict] | None = None
+    try:
+        raw_rows = picker_dialog.evaluate(
+            """(dlg) => Array.from(dlg.querySelectorAll("img:not([src*='no-media-asset'])")).map((img, idx) => {
+                const rect = img.getBoundingClientRect();
+                const visible = !!(img.offsetParent || rect.width > 0 || rect.height > 0);
+                let isVideo = !!img.closest('[data-analytics-media-id*="-content-"], a[href*="/content/"]');
+                if (!isVideo) {
+                    const card = img.closest('[role="button"], [role="option"], [data-testid], div');
+                    isVideo = !!(card && card.querySelector && card.querySelector('video'));
+                }
+                return {
+                    idx,
+                    visible,
+                    is_video: isVideo,
+                    alt: (img.getAttribute('alt') || '').trim(),
+                    src: (img.getAttribute('src') || img.src || '').trim(),
+                };
+            })"""
+        )
+        if isinstance(raw_rows, list):
+            rows = raw_rows
+    except Exception:
+        rows = None
+
+    if rows is None:
+        rows = []
+        for idx in range(count):
+            thumb = imgs.nth(idx)
+            try:
+                rows.append(
+                    {
+                        "idx": idx,
+                        "visible": bool(thumb.is_visible()),
+                        "is_video": bool(_is_video_card_thumb(thumb)),
+                        "alt": (thumb.get_attribute("alt") or "").strip(),
+                        "src": (thumb.get_attribute("src") or "").strip(),
+                    }
+                )
+            except Exception:
+                continue
+
     new_alt_loc: tuple | None = None
     any_alt_loc: tuple | None = None
     fallback_loc: tuple | None = None
-    for idx in range(count):
-        thumb = imgs.nth(idx)
-        try:
-            if not thumb.is_visible():
-                continue
-            if _is_video_card_thumb(thumb):
-                continue
-            alt = (thumb.get_attribute("alt") or "").strip()
-            src = (thumb.get_attribute("src") or "").strip()
-            key = _media_url_key(src)
-            if key and key in excluded_keys:
-                continue
-            if expected_keys and key and key in expected_keys and _is_safe_fallback_thumb_alt(alt, filename):
-                return _click_match(thumb, src, alt)
-            if alt == filename:
-                is_new = src not in seen_before and (not key or key not in before_keys)
-                if is_new and new_alt_loc is None:
-                    new_alt_loc = (thumb, src, alt)
-                if any_alt_loc is None:
-                    any_alt_loc = (thumb, src, alt)
-                if not expected_keys and not prefer_new_for_alt:
-                    return _click_match(thumb, src, alt)
-            if (
-                allow_fallback
-                and _is_safe_fallback_thumb_alt(alt, filename)
-                and src not in seen_before
-                and (not key or key not in before_keys)
-                and fallback_loc is None
-            ):
-                fallback_loc = (thumb, src, alt)
-        except Exception:
+    for row in rows:
+        if not row.get("visible") or row.get("is_video"):
             continue
+        idx = int(row.get("idx", 0))
+        alt = str(row.get("alt") or "")
+        src = str(row.get("src") or "")
+        key = _media_url_key(src)
+        if key and key in excluded_keys:
+            continue
+        thumb = imgs.nth(idx)
+        if expected_keys and key and key in expected_keys and _is_safe_fallback_thumb_alt(alt, filename):
+            return _click_match(thumb, src, alt)
+        if alt == filename:
+            is_new = src not in seen_before and (not key or key not in before_keys)
+            if is_new and new_alt_loc is None:
+                new_alt_loc = (thumb, src, alt)
+            if any_alt_loc is None:
+                any_alt_loc = (thumb, src, alt)
+            if not expected_keys and not prefer_new_for_alt:
+                return _click_match(thumb, src, alt)
+        if (
+            allow_fallback
+            and _is_safe_fallback_thumb_alt(alt, filename)
+            and src not in seen_before
+            and (not key or key not in before_keys)
+            and fallback_loc is None
+        ):
+            fallback_loc = (thumb, src, alt)
 
     if new_alt_loc is not None:
         return _click_match(*new_alt_loc)
@@ -773,10 +817,10 @@ def _attach_vibes_frame(
             while time.monotonic() < settle_deadline:
                 before_srcs = _picker_img_srcs(picker_dialog)
                 if before_srcs:
-                    page.wait_for_timeout(200)
+                    page.wait_for_timeout(80)
                     before_srcs |= _picker_img_srcs(picker_dialog)
                     break
-                page.wait_for_timeout(150)
+                page.wait_for_timeout(100)
         else:
             before_srcs = _picker_img_srcs(picker_dialog)
 
@@ -833,7 +877,25 @@ def _attach_vibes_frame(
         try:
             if add_btn.is_visible() and add_btn.is_enabled():
                 add_btn.click(timeout=5000)
-                page.wait_for_timeout(200)
+                close_start = time.monotonic()
+                close_deadline = close_start + 3.5
+                nudged_close = False
+                while time.monotonic() < close_deadline:
+                    try:
+                        p_cnt = picker_dialog.count()
+                        if not isinstance(p_cnt, int) or p_cnt <= 0 or picker_dialog.is_visible() is not True:
+                            break
+                    except Exception:
+                        break
+                    if not nudged_close and (time.monotonic() - close_start) >= 1.5:
+                        nudged_close = True
+                        try:
+                            page.keyboard.press("Escape")
+                        except Exception:
+                            pass
+                        _dismiss_vibes_backdrop(page)
+                    page.wait_for_timeout(120)
+                _dismiss_vibes_backdrop(page)
                 valid_keys = set(new_img_keys) | set(all_matching_keys)
                 if (not valid_keys or selected_meta.get("alt") == image_path.name) and selected_meta.get("src"):
                     k = _media_url_key(selected_meta["src"])
@@ -859,7 +921,7 @@ def _attach_vibes_frame(
                 if upload_finished_at is None:
                     upload_finished_at = time.monotonic()
                 elapsed_post_upload = time.monotonic() - upload_finished_at
-                if project_id and not new_img_keys and (time.monotonic() - last_api_poll) >= 1.0:
+                if project_id and not new_img_keys and (time.monotonic() - last_api_poll) >= 0.4:
                     last_api_poll = time.monotonic()
                     latest_api = _fetch_project_batches(page, project_id)
                     all_matching_keys, new_img_keys, _, _ = _uploaded_image_catalog(
@@ -886,11 +948,11 @@ def _attach_vibes_frame(
                         selected_out=selected_meta,
                     ):
                         clicked_thumb = True
-                        page.wait_for_timeout(250)
+                        page.wait_for_timeout(120)
                         continue
         except Exception:
             pass
-        page.wait_for_timeout(300)
+        page.wait_for_timeout(120)
     raise RuntimeError(f"Timed out waiting to attach {image_path.name} via Add to video in Vibes.")
 
 
@@ -951,15 +1013,19 @@ def _raise_if_composer_limited(page, context_msg: str) -> None:
         )
 
 
-def _wait_for_generate_enabled(page, *, timeout_ms: int = 15000):
+def _wait_for_generate_enabled(page, *, timeout_ms: int = 25000):
     """Return Generate button after waiting up to timeout_ms for it to become enabled."""
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     while time.monotonic() < deadline:
-        btn = find_first(page, selectors.VIBES["generate"], timeout_ms=3000)
-        if btn.is_enabled():
-            return btn
+        try:
+            btn = find_first(page, selectors.VIBES["generate"], timeout_ms=3000)
+            if btn.is_enabled():
+                return btn
+        except Exception:
+            _dismiss_vibes_backdrop(page)
         _raise_if_composer_limited(page, "while waiting for Generate")
-        page.wait_for_timeout(200)
+        page.wait_for_timeout(250)
+    _dismiss_vibes_backdrop(page)
     return find_first(page, selectors.VIBES["generate"], timeout_ms=3000)
 
 
@@ -1004,23 +1070,16 @@ def _validate_api_batch_sources(api_batch: dict, api_batches: list[dict], filena
     return ""
 
 
-def _submit_vibes_batch(
+def _prepare_vibes_composer_inputs(
     page,
-    path: Path,
-    scene_num: int,
     opening_file: Path,
     motion_prompt: str,
-    state: dict,
     *,
     ending_file: Path | None = None,
     vibes_project_url: str = "",
     project_id: str | None = None,
-) -> dict:
-    """Configure 720p + Start frame upload + motion prompt and click Generate once for scene_num."""
-    _, batch = _ensure_batch_record(path, scene_num, state)
-    if batch.get("phase") != "new":
-        return batch
-
+) -> tuple[str, str | None, str]:
+    """Configure 720p + Start/End frame upload + motion prompt on the Vibes composer without clicking Generate."""
     project_base = _vibes_project_base(vibes_project_url or page.url)
     if project_base and not _on_vibes_project_root(page.url, project_base):
         page.goto(project_base, wait_until="domcontentloaded")
@@ -1034,7 +1093,15 @@ def _submit_vibes_batch(
         _raise_if_composer_limited(page, "before upload")
         _dismiss_vibes_backdrop(page)
         try:
-            click_control(page, "Advanced", selectors.VIBES["advanced"], timeout_ms=15000)
+            adv_already_open = False
+            try:
+                res_loc = page.locator(", ".join(selectors.VIBES["resolution_720p"])).first
+                res_cnt = res_loc.count()
+                adv_already_open = isinstance(res_cnt, int) and res_cnt > 0 and (res_loc.is_visible() is True)
+            except Exception:
+                adv_already_open = False
+            if not adv_already_open:
+                click_control(page, "Advanced", selectors.VIBES["advanced"], timeout_ms=15000)
             click_control(page, "720p", selectors.VIBES["resolution_720p"], timeout_ms=10000)
             break
         except Exception:
@@ -1059,10 +1126,7 @@ def _submit_vibes_batch(
         if not _WRONG_START_FRAME_RE.search(err_text):
             raise
         _clear_attached_frame(page, selectors.VIBES["remove_start_frame"])
-        with _STATE_LOCK:
-            batch.update(provider_error=err_text, take_urls=[], phase="generated")
-            _save_state(path, state)
-        return batch
+        return project_base, pid, err_text
     if ending_file is not None:
         _attach_vibes_frame(
             page,
@@ -1074,9 +1138,75 @@ def _submit_vibes_batch(
         )
     else:
         _clear_attached_frame(page, selectors.VIBES["remove_end_frame"])
+    _dismiss_vibes_backdrop(page)
 
-    # 3. Describe a video... + readback verification
-    fill_control(page, "Describe a video...", selectors.VIBES["prompt_input"], motion_prompt, timeout_ms=15000)
+    # 3. Describe a video... + readback verification (retry once after dismissing lingering dialog overlay).
+    try:
+        fill_control(page, "Describe a video...", selectors.VIBES["prompt_input"], motion_prompt, timeout_ms=15000)
+    except Exception:
+        try:
+            page.keyboard.press("Escape")
+        except Exception:
+            pass
+        _dismiss_vibes_backdrop(page)
+        page.wait_for_timeout(200)
+        fill_control(page, "Describe a video...", selectors.VIBES["prompt_input"], motion_prompt, timeout_ms=15000)
+    return project_base, pid, ""
+
+
+def _submit_vibes_batch(
+    page,
+    path: Path,
+    scene_num: int,
+    opening_file: Path,
+    motion_prompt: str,
+    state: dict,
+    *,
+    ending_file: Path | None = None,
+    vibes_project_url: str = "",
+    project_id: str | None = None,
+    prepared_inputs: bool = False,
+) -> dict:
+    """Configure 720p + Start frame upload + motion prompt (unless pre-staged) and click Generate once for scene_num."""
+    _, batch = _ensure_batch_record(path, scene_num, state)
+    if batch.get("phase") != "new":
+        return batch
+
+    project_base = _vibes_project_base(vibes_project_url or page.url)
+    pid = project_id or _extract_vibes_project_id(page.url or project_base)
+
+    pre_checked_btn = None
+    if prepared_inputs:
+        need_reprepare = bool(project_base and not _on_vibes_project_root(page.url, project_base))
+        if not need_reprepare:
+            try:
+                _raise_if_composer_limited(page, "before pre-staged Generate")
+                btn = _wait_for_generate_enabled(page, timeout_ms=3500)
+                if not btn.is_enabled():
+                    need_reprepare = True
+                else:
+                    pre_checked_btn = btn
+            except _VibesRateLimited:
+                raise
+            except Exception:
+                need_reprepare = True
+        if need_reprepare:
+            prepared_inputs = False
+
+    if not prepared_inputs:
+        project_base, pid, wrong_frame_err = _prepare_vibes_composer_inputs(
+            page,
+            opening_file,
+            motion_prompt,
+            ending_file=ending_file,
+            vibes_project_url=vibes_project_url,
+            project_id=project_id,
+        )
+        if wrong_frame_err:
+            with _STATE_LOCK:
+                batch.update(provider_error=wrong_frame_err, take_urls=[], phase="generated")
+                _save_state(path, state)
+            return batch
 
     dom_items = _collect_project_grid_items(page, project_base)
     baseline_urls = [item["url"] for item in dom_items]
@@ -1088,13 +1218,17 @@ def _submit_vibes_batch(
 
     # 4. Verify Generate is actually enabled (not rate-limited) BEFORE recording prepared -> click once -> submitted.
     require_active(path)
-    _raise_if_composer_limited(page, "before Generate")
-    gen_btn = _wait_for_generate_enabled(page, timeout_ms=15000)
-    _raise_if_composer_limited(page, "while waiting for Generate")
+    if pre_checked_btn is not None:
+        gen_btn = pre_checked_btn
+    else:
+        _raise_if_composer_limited(page, "before Generate")
+        gen_btn = _wait_for_generate_enabled(page, timeout_ms=25000)
+        _raise_if_composer_limited(page, "while waiting for Generate")
     if not gen_btn.is_enabled():
         raise RuntimeError(
             f"Scene {scene_num}: Vibes Generate button stayed disabled after attaching start frame and prompt."
         )
+    submit_click_mono = time.monotonic()
     with _STATE_LOCK:
         batch.update(
             phase="prepared",
@@ -1106,6 +1240,7 @@ def _submit_vibes_batch(
         _save_state(path, state)
     gen_btn.click(timeout=15000)
     with _STATE_LOCK:
+        _LAST_SUBMIT_MONO_BY_BATCH[id(batch)] = submit_click_mono
         batch.update(phase="submitted", url=project_base or page.url)
         _save_state(path, state)
 
@@ -1134,6 +1269,9 @@ def _submit_vibes_batch(
                     _save_state(path, state)
                 return batch
     return batch
+
+
+_ORIG_SUBMIT_VIBES_BATCH = _submit_vibes_batch
 
 
 def _claimed_vibes_ids(state: dict, exclude_batch_id: str) -> tuple[set[str], set[str]]:
@@ -1201,6 +1339,32 @@ def _extract_api_ready_urls(api_batch: dict, project_base: str) -> tuple[list[st
     return ready_urls, errored, is_complete
 
 
+def _extract_api_video_url_map(api_batch: dict, project_base: str) -> dict[str, str]:
+    """Return {take_url: direct_video_url} for completed non-errored items in an API batch."""
+    urls: dict[str, str] = {}
+    for item in api_batch.get("content") or []:
+        if item.get("error") or item.get("isLoading"):
+            continue
+        cid = (item.get("contentItemId") or "").strip()
+        vurl = (item.get("videoUrl") or "").strip()
+        if cid and vurl.startswith("http"):
+            take_url = f"{project_base}/content/{cid}" if project_base else f"/content/{cid}"
+            urls[take_url] = vurl
+    return urls
+
+
+def _adaptive_partial_timeout_seconds(ready_count: int, timeout_seconds: int | float) -> float:
+    """Cap live long waits when 1-2 takes are already ready so one stuck render never stalls a slot for 420s."""
+    base = float(timeout_seconds)
+    if base < 120.0:
+        return base
+    if ready_count >= 2:
+        return min(base, 240.0)
+    if ready_count >= 1:
+        return min(base, 300.0)
+    return base
+
+
 def _merge_ordered_take_urls(prev_urls: list[str], ready_urls: list[str]) -> list[str]:
     """Preserve discovered take ordering while appending newly completed take URLs (up to 4)."""
     merged = list(dict.fromkeys(u for u in prev_urls if u))
@@ -1220,9 +1384,10 @@ def _can_wait_for_more_takes(batch: dict, wait_started: float, timeout_seconds: 
     """True when a partially-reviewed Vibes batch can still finish more takes without a replacement."""
     if batch.get("api_complete") or batch.get("partial_timeout") or (batch.get("provider_error") or "").strip():
         return False
-    if len(batch.get("take_urls") or []) >= 4:
+    ready = batch.get("take_urls") or []
+    if len(ready) >= 4:
         return False
-    return (time.monotonic() - wait_started) < timeout_seconds
+    return (time.monotonic() - wait_started) < _adaptive_partial_timeout_seconds(len(ready), timeout_seconds)
 
 
 def _sync_batch_takes(
@@ -1309,10 +1474,14 @@ def _sync_batch_takes(
                     finished.append(entry)
                     continue
                 ready_urls, errored_count, api_complete = _extract_api_ready_urls(matched_api, project_base)
+                video_url_map = _extract_api_video_url_map(matched_api, project_base)
                 provider_error = _extract_api_batch_error(matched_api)
-                if provider_error:
+                if provider_error or video_url_map:
                     with _STATE_LOCK:
-                        batch["provider_error"] = provider_error
+                        if provider_error:
+                            batch["provider_error"] = provider_error
+                        if video_url_map:
+                            batch.setdefault("take_video_urls", {}).update(video_url_map)
 
         # 2. Secondary / offline fallback: DOM cards or legacy <a> links
         if not ready_urls:
@@ -1355,11 +1524,12 @@ def _sync_batch_takes(
         rejected_map = batch.get("rejected_reviews") or {}
         unreviewed_urls = [u for u in ordered_ready if u not in rejected_map]
 
+        effective_timeout = _adaptive_partial_timeout_seconds(len(ordered_ready), timeout_seconds)
         live_elapsed = time.monotonic() - entry["wait_started"]
         wall_elapsed = _elapsed_since_iso(batch.get("started_at"))
         grace_elapsed = time.monotonic() - entry["session_started"]
-        timed_out_window = (live_elapsed >= timeout_seconds) or (
-            wall_elapsed >= timeout_seconds and grace_elapsed >= min(3.0, float(timeout_seconds))
+        timed_out_window = (live_elapsed >= effective_timeout) or (
+            wall_elapsed >= effective_timeout and grace_elapsed >= min(3.0, effective_timeout)
         )
 
         done_all = len(ordered_ready) >= 4
@@ -1564,8 +1734,80 @@ def _select_primary_video_locator(page):
     return videos.nth(best_idx)
 
 
+def _cached_take_mp4_path(review_dir: Path, take_url: str, file_idx: int) -> Path:
+    """Return a deterministic temporary cache path inside review_dir for a sampled take MP4."""
+    cid = take_url.split("/content/")[-1].split("?")[0].split("#")[0] if "/content/" in (take_url or "") else ""
+    token = re.sub(r"[^a-zA-Z0-9_-]+", "", cid) or f"take-{file_idx}"
+    return review_dir / f".cache-{token}.mp4"
+
+
+def _cleanup_cached_review_mp4s(review_dir: Path) -> None:
+    """Remove temporary take MP4 caches from review_dir after batch resolution or failure."""
+    try:
+        for mp4 in review_dir.glob(".cache-*.mp4*"):
+            try:
+                mp4.unlink(missing_ok=True)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _sample_mp4_via_ffmpeg(
+    page,
+    take_url: str,
+    review_dir: Path,
+    file_idx: int,
+    *,
+    direct_video_url: str = "",
+    keep_mp4_path: Path | None = None,
+) -> list[Path] | None:
+    """Download the take MP4 cleanly (caching optionally) and extract full-res start/middle/end frames via FFmpeg."""
+    ffmpeg = c.binary("ffmpeg")
+    if not ffmpeg:
+        return None
+    video_url = direct_video_url.strip() if direct_video_url else (_find_take_video_url(page, take_url) if page is not None else "")
+    tmp_mp4 = keep_mp4_path if keep_mp4_path is not None else (review_dir / f".sample-{file_idx}.mp4")
+    reused_cached = False
+    if keep_mp4_path is not None and tmp_mp4.is_file():
+        try:
+            _verify_valid_mp4(tmp_mp4)
+            reused_cached = True
+        except Exception:
+            reused_cached = False
+    if not reused_cached and not video_url:
+        return None
+    extracted_ok = False
+    try:
+        if not reused_cached:
+            _download_video_via_url(page, video_url, tmp_mp4)
+        _, _, mp4_dur = c.media(tmp_mp4, "video")
+        if mp4_dur <= 0:
+            return None
+        extracted: list[Path] = []
+        for label, frac in (("start", 0.08), ("middle", 0.50), ("end", 0.88)):
+            ts = max(0.0, min(mp4_dur - 0.05, mp4_dur * frac))
+            shot = review_dir / f"take-{file_idx}-{label}.png"
+            c.execute(
+                [ffmpeg, "-y", "-v", "error", "-ss", f"{ts:.3f}", "-i", str(tmp_mp4), "-frames:v", "1", str(shot)]
+            )
+            if not shot.is_file() or shot.stat().st_size < 100:
+                return None
+            extracted.append(shot)
+        extracted_ok = True
+        return extracted
+    except Exception:
+        return None
+    finally:
+        if keep_mp4_path is None or not extracted_ok:
+            try:
+                tmp_mp4.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
 def _sample_single_take_frames(page, url: str, review_dir: Path, file_idx: int) -> list[Path] | str:
-    """Load one take player, sample start/middle/end frames with one reload retry on DOM detach, or return error."""
+    """Load one take player, sample full-res start/middle/end frames via canvas or direct FFmpeg extract, or return error."""
     for attempt in range(2):
         page.goto(url, wait_until="domcontentloaded")
         page.wait_for_timeout(1000 if attempt == 0 else 1400)
@@ -1617,16 +1859,16 @@ def _sample_single_take_frames(page, url: str, review_dir: Path, file_idx: int) 
                 )
             )
             _set_player_overlays_hidden(page, video, True)
+            mp4_fallback_checked = False
             for label, frac in (("start", 0.08), ("middle", 0.50), ("end", 0.88)):
                 target_sec = max(0.0, min(duration - 0.05, duration * frac))
+                video = _select_primary_video_locator(page)
                 video.wait_for(state="visible", timeout=5000)
                 video.evaluate(
                     """(v, t) => new Promise(resolve => {
                         const done = () => {
-                            v.muted = true;
-                            Promise.resolve(v.play())
-                                .then(() => setTimeout(() => { v.pause(); resolve(true); }, 120))
-                                .catch(() => resolve(true));
+                            v.pause();
+                            resolve(true);
                         };
                         v.pause();
                         if (Math.abs((v.currentTime || 0) - t) < 0.05) { done(); return; }
@@ -1636,13 +1878,26 @@ def _sample_single_take_frames(page, url: str, review_dir: Path, file_idx: int) 
                     })""",
                     target_sec,
                 )
-                page.wait_for_timeout(200)
+                page.wait_for_timeout(150)
                 shot = review_dir / f"take-{file_idx}-{label}.png"
-                if not _capture_video_canvas_frame(video, shot):
-                    try:
-                        video.screenshot(path=str(shot), timeout=5000)
-                    except Exception:
-                        page.screenshot(path=str(shot), full_page=False)
+                if _capture_video_canvas_frame(video, shot):
+                    frame_paths.append(shot)
+                    continue
+                if not mp4_fallback_checked:
+                    mp4_fallback_checked = True
+                    extracted = _sample_mp4_via_ffmpeg(
+                        page,
+                        url,
+                        review_dir,
+                        file_idx,
+                        keep_mp4_path=_cached_take_mp4_path(review_dir, url, file_idx),
+                    )
+                    if extracted:
+                        return extracted
+                try:
+                    video.screenshot(path=str(shot), timeout=5000)
+                except Exception:
+                    page.screenshot(path=str(shot), full_page=False)
                 frame_paths.append(shot)
             return frame_paths
         except Exception:
@@ -1696,6 +1951,56 @@ def _capture_take_contact_sheets(
 
 
 _ORIG_CAPTURE_TAKE_CONTACT_SHEETS = _capture_take_contact_sheets
+
+
+def _capture_take_contact_sheets_direct(
+    project_dir: Path,
+    scene_num: int,
+    batch_id: str,
+    take_urls: list[str],
+    video_urls: dict[str, str],
+    *,
+    file_index_offset: int = 0,
+) -> tuple[dict[int, Path], list[tuple[int, str]]]:
+    """Download direct CDN MP4s concurrently without browser tabs and extract full-res contact sheets via FFmpeg."""
+    review_dir = project_dir / "review" / f"scene-{scene_num:03}-{batch_id}"
+    review_dir.mkdir(parents=True, exist_ok=True)
+    if not take_urls or not c.binary("ffmpeg"):
+        return {}, [(idx, url) for idx, url in enumerate(take_urls, 1)]
+
+    def _process_one(idx: int, url: str) -> tuple[int, str, Path | None]:
+        file_idx = file_index_offset + idx
+        direct = (video_urls.get(url) or "").strip()
+        if not direct.startswith("http"):
+            return idx, url, None
+        cache_mp4 = _cached_take_mp4_path(review_dir, url, file_idx)
+        frames = _sample_mp4_via_ffmpeg(
+            None,
+            url,
+            review_dir,
+            file_idx,
+            direct_video_url=direct,
+            keep_mp4_path=cache_mp4,
+        )
+        if not frames:
+            return idx, url, None
+        sheet_path = review_dir / f"take-{file_idx}-sheet.jpg"
+        return idx, url, vision_fallback.build_take_contact_sheet(file_idx, frames, sheet_path)
+
+    sheets: dict[int, Path] = {}
+    fallback: list[tuple[int, str]] = []
+    workers = min(3, len(take_urls))
+    if workers <= 1:
+        results = [_process_one(1, take_urls[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(lambda pair: _process_one(pair[0], pair[1]), enumerate(take_urls, 1)))
+    for idx, url, sheet in results:
+        if sheet is not None:
+            sheets[idx] = sheet
+        else:
+            fallback.append((idx, url))
+    return sheets, fallback
 
 
 def _verify_valid_mp4(destination: Path) -> Path:
@@ -1763,8 +2068,14 @@ def _download_video_via_url(page, video_url: str, destination: Path) -> Path:
 
     r = requests.get(video_url, timeout=120, verify=ca_bundle_path() or True)
     r.raise_for_status()
-    destination.write_bytes(r.content)
-    return _verify_valid_mp4(destination)
+    tmp_part = destination.with_suffix(destination.suffix + ".part")
+    tmp_part.write_bytes(r.content)
+    try:
+        _verify_valid_mp4(tmp_part)
+        tmp_part.replace(destination)
+    finally:
+        tmp_part.unlink(missing_ok=True)
+    return destination
 
 
 def _download_selected_take(page, take_url: str, destination: Path, download_dir: Path) -> Path:
@@ -1809,42 +2120,41 @@ def _download_selected_take(page, take_url: str, destination: Path, download_dir
     raise last_exc or RuntimeError(f"Could not download Vibes take at {take_url}.")
 
 
+_ORIG_DOWNLOAD_SELECTED_TAKE = _download_selected_take
+
+
 _MODERATION_ERR_RE = re.compile(
     r"try a different prompt|content could not be generated|content policy|safety|inappropriate|blocked",
     re.I,
 )
 _MODERATION_REWRITES: list[tuple[re.Pattern[str], str]] = [
-    (
-        re.compile(
-            r"\b(?:pale\s+)?(?:greenish[- ]grey\s+)?(?:ghost|spirit|phantom)\s+(?:child|girl|boy|kid)\b",
-            re.I,
-        ),
-        "pale floating figure",
-    ),
-    (re.compile(r"\b(?:little|young)\s+(?:girl|boy)\s+(?:spirit|ghost)\b", re.I), "pale floating figure"),
-    (re.compile(r"\b(?:ghost|phantom)\b", re.I), "misty silhouette"),
-    (re.compile(r"\b(?:folk[- ]horror|horror)\b", re.I), "moody mystery"),
-    (re.compile(r"\bhanging\s+(?:chain|rope|cord|noose)\b", re.I), "suspended brass fixture"),
-    (re.compile(r"\bmouth\s+hidden\b", re.I), "face angled away quietly"),
-    (re.compile(r"\bbody\s+tense\b", re.I), "standing completely still"),
+    *_SHARED_POLICY_REWRITES,
+    (re.compile(r"\b(?:dead|buried)\b", re.I), "fades into shadow"),
     (re.compile(r"\bcurse\b", re.I), "solemn warning"),
     (re.compile(r"\bcrime\b|\bpast\s+wrong\b", re.I), "hidden secret"),
-    (re.compile(r"\bdies\b|\bdied\b|\bdead\b|\bkill(?:ed|s|ing)?\b|\bmurder(?:ed|s)?\b|\bburied\b", re.I), "fades into shadow"),
     (re.compile(r"\bfate\s+sealed\b", re.I), "quiet stillness"),
-    (re.compile(r"\bscream(?:s|ing)?\b", re.I), "startled look"),
-    (re.compile(r"\bblood\b", re.I), "dim amber glow"),
     (re.compile(r"\blunges?\b", re.I), "steps quickly"),
     (re.compile(r"\bclosed\s+mouths?\b", re.I), "calm expression"),
-    (re.compile(r"\bslowly\s+bends?\s+down\s+and\s+(?:picks?|grabs?|lifts?)\s+up\b", re.I), "leans gently forward gazing toward"),
-    (re.compile(r"\bbends?\s+down\s+and\s+(?:picks?|grabs?|lifts?)\s+up\b", re.I), "leans forward looking closely at"),
-    (re.compile(r"\b(?:his|her|their)\s+hands?\s+(?:shake|shaking|trembl(?:e|es|ing))\b", re.I), "hands holding still"),
-    (re.compile(r"\bfingers?\s+(?:begin\s+)?trembling\b", re.I), "fingers poised gently"),
     (re.compile(r",?\s*(?:\bas\b|\bwhile\b|\bwith\b)?\s*(?:the\s+)?(?:wooden\s+)?doors?\s+creaks?(?:\s+(?:gently|softly|loudly|open))?", re.I), ""),
     (re.compile(r"\bno\s+(?:moody\s+mystery\s+elements|ambiguous\s+object\s+wrapping)\b[.,;]*", re.I), ""),
 ]
 
 
 _AT_HANDLE_RE = re.compile(r"@[A-Za-z0-9_-]+")
+_CAMERA_ACTION_TAIL_RE = re.compile(
+    r"(?:,|;)?\s*\b(?:following|tracking|chasing|watching|showing|centering\s+on|framing)\b.*$",
+    re.I,
+)
+_CAMERA_ENTITY_TARGET_RE = re.compile(
+    r"\s+\b(?:toward|towards|past|beside|onto|around|on|at|to|over|behind)\s+"
+    r"(?:@[A-Za-z0-9_-]+|(?:the\s+|a\s+|an\s+|his\s+|her\s+|their\s+)?\w*\s*"
+    r"(?:ghost|spirit|phantom|chudail|pret|child|girl|boy|woman|man|character|figure|bed|cot|charpai)\b).*$",
+    re.I,
+)
+_CAMERA_PROPER_TARGET_RE = re.compile(
+    r"\s+\b(?i:toward|towards|past|beside|onto|around|on|at|to|over|behind)\s+"
+    r"(?:@[A-Za-z0-9_-]+|(?:the\s+|his\s+|her\s+)?[A-Z][a-z]{2,}\b).*$"
+)
 
 
 def _humanize_at_handles(text: str) -> str:
@@ -1879,9 +2189,23 @@ def _sanitize_fallback_text(text: str, *, strip_handles: bool = False) -> str:
     raw = _humanize_at_handles(text) if strip_handles else (text or "")
     cleaned = _apply_moderation_rewrites(" ".join(raw.split()).strip())
     cleaned = re.sub(r"--ar\s+16:9", "", cleaned, flags=re.I)
-    cleaned = re.sub(r"\bno\s+(?:speech|mouths?|cuts?|text)\b[.,;]*", "", cleaned, flags=re.I)
+    cleaned = re.sub(r",?\s*(?:with\s+)?no\s+(?:speech|mouths?|lip\s+movements?|dialogue|cuts?|text)\b[.,;]*", "", cleaned, flags=re.I)
     cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,.:;")
     return cleaned
+
+
+def _ambient_camera_phrase(camera_text: str, *, fallback: str = "shot") -> str:
+    """Extract clean camera framing + directional movement while stripping character/pose targets."""
+    raw = " ".join((camera_text or "").split()).strip()
+    if not raw:
+        return fallback
+    cleaned = _CAMERA_ACTION_TAIL_RE.sub("", raw)
+    cleaned = _CAMERA_ENTITY_TARGET_RE.sub("", cleaned)
+    cleaned = _CAMERA_PROPER_TARGET_RE.sub("", cleaned)
+    cleaned = _sanitize_fallback_text(cleaned, strip_handles=False)
+    cleaned = _AT_HANDLE_RE.sub("", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,.:;")
+    return cleaned or fallback
 
 
 def _is_prompt_moderation_error(provider_error: str) -> bool:
@@ -1916,9 +2240,8 @@ def _safe_retry_motion_prompt(scene: dict, current_prompt: str) -> str:
 
 
 def _minimal_ambient_motion_prompt(scene: dict) -> str:
-    """Second-stage ultra-benign ambient-motion fallback omitting character/pose references."""
-    static_cam = _static_opening_camera(scene.get("camera") or "shot")
-    camera = _sanitize_fallback_text(static_cam) or "shot"
+    """Second-stage ultra-benign ambient-motion fallback preserving directional camera motion without character/pose triggers."""
+    camera = _ambient_camera_phrase(scene.get("camera") or "", fallback="shot")
     return (
         f"2D flat cel-shaded cartoon illustration. Gentle atmospheric lighting flicker "
         f"and subtle environmental breeze in a quiet continuous {camera}. Keep the still scene intact, smooth subtle motion."
@@ -1974,8 +2297,12 @@ def _soft_approved_style_fallback(scene: dict) -> str:
             audio_mode=scene.get("audio_mode", "narration"),
         )
         softer_action = _sanitize_fallback_text(raw_action, strip_handles=True)
-    static_cam = _static_opening_camera(scene.get("camera") or "Locked medium shot at eye level")
-    camera = _sanitize_fallback_text(static_cam) or "Locked medium shot at eye level"
+    camera = _ambient_camera_phrase(scene.get("camera") or "", fallback="Locked medium shot at eye level")
+    camera_line = (
+        f"CAMERA: {camera.rstrip('.')}."
+        if re.search(r"\b(?:pan|tilt|zoom|dolly|push|pull|track|orbit|drift|move)\b", camera, re.I)
+        else f"CAMERA: {camera.rstrip('.')}, gentle slow dolly motion."
+    )
     if not softer_action:
         softer_action = "Subtle calm posture hold as warm lamp light glows gently across the room"
     effects = _sanitize_fallback_text(scene.get("effects") or "") or (
@@ -1993,7 +2320,7 @@ def _soft_approved_style_fallback(scene: dict) -> str:
             "Animate the attached still frame smoothly in one continuous 5-second shot, keeping exact characters, wardrobe, and room geometry."
         ),
         f"ACTION: {softer_action.rstrip('.')}.",
-        f"CAMERA: {camera.rstrip('.')}, gentle slow dolly motion.",
+        camera_line,
     ]
     if ending and ending.casefold() != softer_action.casefold():
         lines.append(f"ENDING: {ending.rstrip('.')}.")
@@ -2085,6 +2412,24 @@ def _camera_only_motion_prompt() -> str:
     return "Slow smooth gentle camera push-in, calm natural lighting, smooth subtle motion."
 
 
+def _normalize_chatgpt_moderation_rewrite(rewritten: str, *, scene: dict) -> str:
+    """Clean ChatGPT rewrite prose using section + policy sanitizers without mangling plain safe prompts."""
+    text = (rewritten or "").strip()
+    if not text:
+        return text
+    mode = scene.get("audio_mode", "narration")
+    if re.search(
+        r"^(?:\*\*)?(?:SCENE\s+ACTION|MOUTH\s*/\s*DIALOGUE\s+RULE|CAMERA\s+MOVEMENT|CLIP\s+LENGTH)\s*:",
+        text,
+        re.I | re.M,
+    ):
+        text = sanitize_chatgpt_vibes_motion(text, mode)
+    text = _apply_moderation_rewrites(text)
+    if mode != "native":
+        text = re.sub(r",?\s*(?:with\s+)?no\s+(?:lip\s+movements?|dialogue)\b[.,;]*", "", text, flags=re.I)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
 def _next_retry_motion_prompt(scene: dict, current_prompt: str, batch: dict) -> str:
     """Escalate through softened, ambient, and camera-only prompts on moderation errors without oscillating."""
     if not _is_prompt_moderation_error(batch.get("provider_error", "")):
@@ -2092,11 +2437,12 @@ def _next_retry_motion_prompt(scene: dict, current_prompt: str, batch: dict) -> 
     camera_only = _camera_only_motion_prompt()
     ambient = _minimal_ambient_motion_prompt(scene)
     safe_prompt = _safe_retry_motion_prompt(scene, current_prompt)
-    if current_prompt == camera_only:
+    cur_norm = _norm_text(current_prompt)
+    if cur_norm == _norm_text(camera_only):
         return camera_only
-    if current_prompt == ambient:
+    if cur_norm == _norm_text(ambient):
         return camera_only
-    if current_prompt == safe_prompt:
+    if cur_norm == _norm_text(safe_prompt):
         return ambient
     return safe_prompt
 
@@ -2470,7 +2816,12 @@ def _prepare_retry_or_raise(
                 rewritten = _try_chatgpt_rewrite(current_prompt, chatgpt_rewrite_fn, worker_label=worker_label)
                 used_chatgpt_thread = bool(rewritten)
                 if rewritten and is_moderation:
-                    rewritten = _apply_moderation_rewrites(rewritten)
+                    cleaned_cg = _normalize_chatgpt_moderation_rewrite(rewritten, scene=scene)
+                    if cleaned_cg and _norm_text(cleaned_cg) != _norm_text(current_prompt):
+                        rewritten = cleaned_cg
+                    else:
+                        rewritten = ""
+                        used_chatgpt_thread = False
             if not rewritten:
                 rewritten = _rewrite_motion_prompt_from_approved(
                     scene, plan, compiled, state, current_prompt, provider_err, llm_fn=llm_rewrite_fn, allow_live_llm=allow_live_llm
@@ -2712,6 +3063,38 @@ def _record_vibes_batch_review(
     return review.get("selected_take")
 
 
+def _resolve_take_mp4_to_dest(
+    page,
+    take_url: str,
+    take_video_urls: dict,
+    review_dir: Path,
+    cand_idx: int,
+    attempt_dest: Path,
+    active_dl_dir: Path,
+    *,
+    page_getter=None,
+) -> Path:
+    """Reuse sampled cache MP4 or direct CDN URL when _download_selected_take is unmocked, else use browser download."""
+    if _download_selected_take is _ORIG_DOWNLOAD_SELECTED_TAKE:
+        cached = _cached_take_mp4_path(review_dir, take_url, cand_idx)
+        if cached.is_file():
+            try:
+                _verify_valid_mp4(cached)
+                attempt_dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(cached, attempt_dest)
+                return _verify_valid_mp4(attempt_dest)
+            except Exception:
+                pass
+        direct_url = (take_video_urls.get(take_url) or "").strip()
+        if direct_url.startswith("http"):
+            try:
+                return _download_video_via_url(page, direct_url, attempt_dest)
+            except Exception:
+                pass
+    target_page = page_getter() if page is None and callable(page_getter) else page
+    return _download_selected_take(target_page, take_url, attempt_dest, active_dl_dir)
+
+
 def _download_and_select_winner_resilient(
     page,
     path: Path,
@@ -2724,10 +3107,13 @@ def _download_and_select_winner_resilient(
     current_hash: str,
     *,
     pick_best: bool = False,
+    page_getter=None,
 ) -> None:
-    """Download the winning take (falling back across other available batch takes if pick_best=True) and record selection."""
+    """Download the winning take (reusing sampled cache MP4 / direct videoUrl when valid) and record selection."""
     n = scene["scene"]
     batch_id = batch["id"]
+    review_dir = path.parent / "review" / f"scene-{n:03}-{batch_id}"
+    take_video_urls = batch.get("take_video_urls") or {}
     candidates = [winner]
     if pick_best and len(take_urls) > 1:
         remaining = [idx for idx in range(1, len(take_urls) + 1) if idx != winner]
@@ -2749,37 +3135,49 @@ def _download_and_select_winner_resilient(
     last_exc: Exception | None = None
     chosen = winner
     dl_dest: Path | None = None
-    for cand_idx in candidates:
-        if cand_idx < 1 or cand_idx > len(take_urls):
-            continue
-        attempt_dest = path.parent / "download-intents" / f"scene-{n:03}-{batch_id}-take-{cand_idx}.mp4"
-        try:
-            _download_selected_take(page, take_urls[cand_idx - 1], attempt_dest, active_dl_dir)
-            chosen = cand_idx
-            dl_dest = attempt_dest
-            break
-        except Exception as exc:
-            last_exc = exc
-            if not pick_best:
-                raise
-    if dl_dest is None:
-        raise last_exc or RuntimeError(f"Scene {n}: Failed to download any generated take from batch {batch_id}.")
+    try:
+        for cand_idx in candidates:
+            if cand_idx < 1 or cand_idx > len(take_urls):
+                continue
+            attempt_dest = path.parent / "download-intents" / f"scene-{n:03}-{batch_id}-take-{cand_idx}.mp4"
+            try:
+                _resolve_take_mp4_to_dest(
+                    page,
+                    take_urls[cand_idx - 1],
+                    take_video_urls,
+                    review_dir,
+                    cand_idx,
+                    attempt_dest,
+                    active_dl_dir,
+                    page_getter=page_getter,
+                )
+                chosen = cand_idx
+                dl_dest = attempt_dest
+                break
+            except Exception as exc:
+                last_exc = exc
+                if not pick_best:
+                    raise
+        if dl_dest is None:
+            raise last_exc or RuntimeError(f"Scene {n}: Failed to download any generated take from batch {batch_id}.")
 
-    with _STATE_LOCK:
-        review_row = state.setdefault("reviews", {}).setdefault(str(n), {}).setdefault(batch_id, {}).setdefault(str(chosen), {})
-        if pick_best and review_row and review_row.get("verdict") != "pass":
-            review_row["verdict"] = "pass"
-        item = c.import_file(path, dl_dest, "videos", f"scene-{n:03}-take-{chosen}")
-        item.update(
-            batch=batch_id,
-            take=chosen,
-            provider="vibes",
-            source_url=take_urls[chosen - 1],
-            review_sha256=c.plan_hash(state["reviews"][str(n)][batch_id][str(chosen)]),
-            plan_sha256=current_hash,
-        )
-        state.setdefault("selections", {})[str(n)] = item
-        _save_state(path, state)
+        with _STATE_LOCK:
+            review_row = state.setdefault("reviews", {}).setdefault(str(n), {}).setdefault(batch_id, {}).setdefault(str(chosen), {})
+            if pick_best and review_row and review_row.get("verdict") != "pass":
+                review_row["verdict"] = "pass"
+            item = c.import_file(path, dl_dest, "videos", f"scene-{n:03}-take-{chosen}")
+            item.update(
+                batch=batch_id,
+                take=chosen,
+                provider="vibes",
+                source_url=take_urls[chosen - 1],
+                review_sha256=c.plan_hash(state["reviews"][str(n)][batch_id][str(chosen)]),
+                plan_sha256=current_hash,
+            )
+            state.setdefault("selections", {})[str(n)] = item
+            _save_state(path, state)
+    finally:
+        _cleanup_cached_review_mp4s(review_dir)
 
 
 def _download_and_select_winner(
@@ -2802,6 +3200,18 @@ def _download_and_select_winner(
 _ORIG_DOWNLOAD_AND_SELECT_WINNER = _download_and_select_winner
 
 
+def _effective_batch_pick_best(
+    pick_best: bool,
+    sheets: dict,
+    attempts_count: int,
+    max_replacements: int,
+) -> bool:
+    """Only force best-take selection when comparing >=2 takes or after replacement budget is exhausted."""
+    if not pick_best:
+        return False
+    return len(sheets) >= 2 or attempts_count >= max_replacements
+
+
 def _review_and_download_batch(
     page,
     path: Path,
@@ -2816,12 +3226,15 @@ def _review_and_download_batch(
     wait_started: float | None = None,
     timeout_seconds: int = 300,
     pick_best: bool = False,
+    max_replacements: int = 1,
 ) -> bool:
     """Capture sheets for unreviewed takes, run VLM review, record batch slots, and download winner."""
     n = scene["scene"]
     batch_id = batch["id"]
     take_urls = list(batch.get("take_urls") or [])
     winner, inputs_fp, current_hash = _cached_vibes_batch_winner(path, plan, scene, batch, state)
+    prior_attempts = len((state.get("replacement_batches") or {}).get(str(n), []))
+    use_pick_best = pick_best
 
     if winner is None:
         unreviewed_urls = _unreviewed_take_urls(batch)
@@ -2834,7 +3247,8 @@ def _review_and_download_batch(
             else:
                 sheets, unavailable = _capture_take_contact_sheets(page, path.parent, n, batch_id, unreviewed_urls)
             _build_missing_take_reasons(batch, unreviewed_urls, unavailable)
-            review_kwargs = {"vision_fn": vision_fn, **({"pick_best": True} if pick_best else {})}
+            use_pick_best = _effective_batch_pick_best(pick_best, sheets, prior_attempts, max_replacements)
+            review_kwargs = {"vision_fn": vision_fn, **({"pick_best": True} if use_pick_best else {})}
             raw_review = vision_fallback.review_vibes_takes(scene, sheets, unavailable, **review_kwargs)
         else:
             raw_review = None
@@ -2853,7 +3267,7 @@ def _review_and_download_batch(
         winner = _record_vibes_batch_review(path, state, scene, batch, merged_review, take_urls, inputs_fp, current_hash)
 
     if winner is not None and 1 <= winner <= len(take_urls):
-        if _download_and_select_winner is _ORIG_DOWNLOAD_AND_SELECT_WINNER and pick_best:
+        if _download_and_select_winner is _ORIG_DOWNLOAD_AND_SELECT_WINNER and use_pick_best:
             _download_and_select_winner_resilient(
                 page, path, scene, batch, state, active_dl_dir, winner, take_urls, current_hash, pick_best=True
             )
@@ -2884,6 +3298,38 @@ def _open_review_page(submit_page):
     return submit_page, False
 
 
+_ORIG_OPEN_REVIEW_PAGE = _open_review_page
+
+
+def _capture_and_review_background(
+    scene_copy: dict,
+    project_dir: Path,
+    batch_id: str,
+    unreviewed_urls: list[str],
+    video_urls: dict[str, str],
+    offset: int,
+    attempts_count: int,
+    max_replacements: int,
+    pick_best: bool,
+    vision_fn,
+) -> dict:
+    """Worker-thread helper: capture direct CDN MP4 sheets concurrently and run Vision review if all succeeded."""
+    sheets, fallback = _capture_take_contact_sheets_direct(
+        project_dir,
+        scene_copy["scene"],
+        batch_id,
+        unreviewed_urls,
+        video_urls,
+        file_index_offset=offset,
+    )
+    if fallback:
+        return {"sheets": sheets, "fallback": fallback, "use_pick_best": None, "raw_review": None}
+    use_pick_best = _effective_batch_pick_best(pick_best, sheets, attempts_count, max_replacements)
+    review_kwargs = {"vision_fn": vision_fn, **({"pick_best": True} if use_pick_best else {})}
+    raw_review = vision_fallback.review_vibes_takes(scene_copy, sheets, {}, **review_kwargs)
+    return {"sheets": sheets, "fallback": [], "use_pick_best": use_pick_best, "raw_review": raw_review}
+
+
 def _rate_limit_cooldown_seconds(
     submit_gap_seconds: float,
     consecutive_hits: int = 1,
@@ -2895,7 +3341,12 @@ def _rate_limit_cooldown_seconds(
     if gap < 5.0:
         return min(75.0, max(0.5, gap * 2.5))
     tier = max(0, int(consecutive_hits) - 1)
-    schedule = (600.0, 1200.0, 1800.0) if generation_limit else (300.0, 360.0, 600.0)
+    if generation_limit:
+        schedule = (600.0, 1200.0, 1800.0)
+    elif gap < 60.0:
+        schedule = (120.0, 360.0, 600.0)
+    else:
+        schedule = (300.0, 360.0, 600.0)
     return schedule[min(tier, len(schedule) - 1)]
 
 
@@ -2978,9 +3429,62 @@ def _build_scene_request(path: Path, scene: dict, compiled: dict, state: dict) -
     with _STATE_LOCK:
         opening_file = c.checked_file(path, state["assets"][f"opening-{n:03}"])
         batches = state.get("vibes_batches", {}).get(str(n), {})
+        active_id = batches.get("active_batch_id")
+        existing = (batches.get("batches") or {}).get(active_id) if active_id else None
         repl_ids = (state.get("replacement_batches") or {}).get(str(n), [])
         motion_prompt = _resume_scene_motion_prompt(scene, batches, compiled["motions"][str(n)]["prompt"], repl_ids)
+        if not (existing and existing.get("phase") in ("prepared", "submitted", "generated")):
+            if re.search(r"SCENE\s+ACTION|CLIP\s+LENGTH", motion_prompt, re.I):
+                diag = diagnose_vibes_prompt(
+                    motion_prompt,
+                    audio_mode=scene.get("audio_mode", "narration"),
+                    apply_fix=True,
+                )
+                if diag["changed"]:
+                    motion_prompt = diag["fixed_prompt"]
     return {"scene": scene, "opening_file": opening_file, "motion_prompt": motion_prompt}
+
+
+def _short_worker_tag(label: str) -> str:
+    """Format compact worker identifier for live Telegram progress lines."""
+    if "2" in (label or ""):
+        return "A2"
+    if "spill" in (label or "").casefold():
+        return "Spill"
+    return "A1"
+
+
+def _format_active_scenes(entries: list[dict], *, limit: int = 3) -> str:
+    """Summarize scene numbers currently executing in a pipelined worker."""
+    nums = sorted({int(e["scene"]["scene"]) for e in entries if e.get("scene")})
+    if not nums:
+        return ""
+    shown = ",".join(f"Sc{n}" for n in nums[:limit])
+    return f"{shown}+{len(nums) - limit}" if len(nums) > limit else shown
+
+
+def _retry_status_reason(batch: dict) -> str:
+    """Summarize why a batch was requeued for compact Telegram status display."""
+    err = batch.get("provider_error") or ""
+    if _is_prompt_moderation_error(err):
+        return "moderation"
+    if _is_vibes_rate_limit_error(batch):
+        return "rate limit"
+    return "retry"
+
+
+def _is_non_recoverable_worker_error(err: Exception) -> bool:
+    """Return True for fatal auth, config, or user-stop errors that must not auto-retry."""
+    msg = str(err).lower()
+    return (
+        isinstance(err, ValueError)
+        or "requires login" in msg
+        or "verify login" in msg
+        or "needs sign-in" in msg
+        or "stopped" in msg
+        or "paused" in msg
+        or "captcha" in msg
+    )
 
 
 def _run_pipelined_vibes(
@@ -3001,6 +3505,7 @@ def _run_pipelined_vibes(
     poll_seconds: float,
     min_takes_to_review: int = 1,
     on_scene_selected=None,
+    on_status_change=None,
     worker_label: str = "Account 1",
     initial_delay_seconds: float = 0.0,
     global_submit_gate: list | None = None,
@@ -3024,11 +3529,22 @@ def _run_pipelined_vibes(
     deferred_failures: list[tuple[int, str]] = []
     stats_key = spillover_origin or ("secondary" if "2" in worker_label else "primary")
 
+    def _emit_status(detail: str) -> None:
+        if on_status_change is not None:
+            on_status_change(detail)
+
     def _bump_stat(field: str) -> None:
         if account_stats is not None:
             with _PROGRESS_LOCK:
                 entry = account_stats.setdefault(stats_key, {"errors": 0, "success": 0})
                 entry[field] = int(entry.get(field, 0)) + 1
+
+    def _mark_scene_selected() -> None:
+        _bump_stat("success")
+        active_lbl = _format_active_scenes(in_flight)
+        _emit_status(f"{active_lbl} running" if active_lbl else "")
+        if on_scene_selected is not None:
+            on_scene_selected()
 
     def _enqueue_retry_or_defer(scene: dict, opening_file: Path, motion_prompt: str, batch: dict) -> bool:
         _bump_stat("errors")
@@ -3057,6 +3573,7 @@ def _run_pipelined_vibes(
                 f"[{worker_label}] Deferring Scene {scene['scene']} to healthy peer Chrome after remaining scenes finish ({sp.reason}).",
                 flush=True,
             )
+            _emit_status(f"Sc{scene['scene']} spillover")
             return False
         except RuntimeError as exc:
             n = scene["scene"]
@@ -3065,8 +3582,10 @@ def _run_pipelined_vibes(
                 f"[{worker_label}] Scene {n} could not recover ({exc}); continuing remaining scenes...",
                 flush=True,
             )
+            _emit_status(f"Sc{n} failed")
             return False
         to_submit.insert(0, {"scene": scene, "opening_file": opening_file, "motion_prompt": next_prompt})
+        _emit_status(f"Sc{scene['scene']} retry ({_retry_status_reason(batch)})")
         return True
 
     with _STATE_LOCK:
@@ -3105,20 +3624,35 @@ def _run_pipelined_vibes(
             to_submit.append(req)
 
     submit_page = page
-    review_page, owns_review_page = _open_review_page(submit_page)
+    if _open_review_page is not _ORIG_OPEN_REVIEW_PAGE:
+        review_page, owns_review_page = _open_review_page(submit_page)
+    else:
+        review_page, owns_review_page = None, False
+
+    def _ensure_review_page():
+        nonlocal review_page, owns_review_page
+        if review_page is None:
+            review_page, owns_review_page = _open_review_page(submit_page)
+        return review_page
+
     last_submit_mono = 0.0
     rate_limit_until = 0.0
     initial_ready_at = session_start + max(0.0, float(initial_delay_seconds))
     needs_cooldown_reload = False
+    staged_req_key: tuple | None = None
+    prestage_attempted_key: tuple | None = None
     consecutive_rl_hits = 0
     consecutive_srv_hits = 0
+    clean_successes_since_rl = 0
+    submit_ui_retries: dict[int, int] = {}
     current_gap = float(submit_gap_seconds)
-    executor = ThreadPoolExecutor(max_workers=2)
+    executor = ThreadPoolExecutor(max_workers=3)
     completed_ok = False
 
     def note_rate_limit(batch_obj: dict | None = None, *, generation_limit: bool = False) -> None:
-        nonlocal rate_limit_until, needs_cooldown_reload, consecutive_rl_hits, consecutive_srv_hits, current_gap
+        nonlocal rate_limit_until, needs_cooldown_reload, consecutive_rl_hits, consecutive_srv_hits, clean_successes_since_rl, current_gap
         is_gen_limit = generation_limit or (batch_obj is not None and _is_vibes_generation_limit_error(batch_obj))
+        clean_successes_since_rl = 0
         if batch_obj is None or _is_vibes_rate_limit_error(batch_obj) or (
             consecutive_rl_hits > 0 and _is_vibes_transient_cooldown_error(batch_obj)
         ):
@@ -3129,9 +3663,13 @@ def _run_pipelined_vibes(
                 generation_limit=is_gen_limit,
             )
             if float(submit_gap_seconds) >= 5.0:
-                current_gap = min(100.0, max(current_gap, float(submit_gap_seconds)))
+                if is_gen_limit:
+                    current_gap = min(100.0, max(current_gap, float(submit_gap_seconds)))
+                else:
+                    current_gap = min(95.0, max(current_gap, float(submit_gap_seconds)) + 20.0)
             rate_limit_until = max(rate_limit_until, time.monotonic() + cooldown)
             needs_cooldown_reload = True
+            _emit_status("cooldown" if not is_gen_limit else "limit cooldown")
             if float(submit_gap_seconds) >= 5.0:
                 kind = "generation limit" if is_gen_limit else "rate limit"
                 print(
@@ -3143,9 +3681,10 @@ def _run_pipelined_vibes(
             consecutive_srv_hits += 1
             cooldown = _transient_cooldown_seconds(submit_gap_seconds, consecutive_srv_hits)
             if float(submit_gap_seconds) >= 5.0:
-                current_gap = min(100.0, max(current_gap, float(submit_gap_seconds)))
+                current_gap = min(95.0, max(current_gap, float(submit_gap_seconds)) + 15.0)
             rate_limit_until = max(rate_limit_until, time.monotonic() + cooldown)
             needs_cooldown_reload = True
+            _emit_status("cooldown" if not is_gen_limit else "limit cooldown")
             if float(submit_gap_seconds) >= 5.0:
                 print(
                     f"[{worker_label}] Vibes server submission error (#{consecutive_srv_hits}: {batch_obj.get('provider_error')}); "
@@ -3162,6 +3701,7 @@ def _run_pipelined_vibes(
                 )
 
     def service_completed_reviews() -> bool:
+        nonlocal needs_cooldown_reload
         done_futs = [fut for fut in list(in_review) if fut.done()]
         if not done_futs:
             return False
@@ -3169,9 +3709,11 @@ def _run_pipelined_vibes(
             job = in_review.pop(fut)
             scene = job["scene"]
             batch = job["batch"]
+            unreviewed_urls = job["unreviewed_urls"]
             try:
-                raw_review = fut.result()
+                res = fut.result()
             except Exception as rev_exc:
+                _cleanup_cached_review_mp4s(path.parent / "review" / f"scene-{scene['scene']:03}-{batch['id']}")
                 with _STATE_LOCK:
                     batch["provider_error"] = str(rev_exc)
                     batch["phase"] = "generated"
@@ -3181,8 +3723,47 @@ def _run_pipelined_vibes(
                 else:
                     needs_cooldown_reload = True
                 continue
+            if job.get("background_capture"):
+                sheets = dict(res.get("sheets") or {})
+                unavailable: dict[int, str] = {}
+                fallback_items = res.get("fallback") or []
+                if fallback_items:
+                    offset = int(job.get("offset") or 0)
+                    rpg = _ensure_review_page()
+                    for idx, url in fallback_items:
+                        sub_sheets, sub_unavail = _capture_take_contact_sheets(
+                            rpg,
+                            path.parent,
+                            scene["scene"],
+                            batch["id"],
+                            [url],
+                            between_takes_cb=maybe_submit_and_harvest,
+                            file_index_offset=offset + idx - 1,
+                        )
+                        if 1 in sub_sheets:
+                            sheets[idx] = sub_sheets[1]
+                        elif 1 in sub_unavail:
+                            unavailable[idx] = sub_unavail[1]
+                    _build_missing_take_reasons(batch, unreviewed_urls, unavailable)
+                    use_pick_best = _effective_batch_pick_best(
+                        pick_best,
+                        sheets,
+                        attempts_used.get(scene["scene"], 0),
+                        max_replacements,
+                    )
+                    review_kwargs = {"vision_fn": vision_fn, **({"pick_best": True} if use_pick_best else {})}
+                    raw_review = vision_fallback.review_vibes_takes(
+                        deepcopy(scene),
+                        dict(sheets),
+                        dict(unavailable),
+                        **review_kwargs,
+                    )
+                else:
+                    _build_missing_take_reasons(batch, unreviewed_urls, {})
+                    raw_review = res.get("raw_review")
+            else:
+                raw_review = res
             take_urls = list(batch.get("take_urls") or [])
-            unreviewed_urls = job["unreviewed_urls"]
             merged_review, winner = _merge_vibes_batch_review(batch, unreviewed_urls, raw_review)
             if winner is not None and 1 <= winner <= len(take_urls):
                 with _STATE_LOCK:
@@ -3208,6 +3789,7 @@ def _run_pipelined_vibes(
                     _save_state(path, state)
                 in_flight.append(job["entry"])
             else:
+                _cleanup_cached_review_mp4s(path.parent / "review" / f"scene-{scene['scene']:03}-{batch['id']}")
                 with _STATE_LOCK:
                     _record_rejected_urls(batch, unreviewed_urls, raw_review)
                     batch["phase"] = "generated"
@@ -3220,8 +3802,68 @@ def _run_pipelined_vibes(
                     needs_cooldown_reload = True
         return True
 
+    def maybe_prestage_next() -> bool:
+        nonlocal staged_req_key, prestage_attempted_key, needs_cooldown_reload
+        if (
+            _submit_vibes_batch is not _ORIG_SUBMIT_VIBES_BATCH
+            or float(submit_gap_seconds) < 5.0
+            or not to_submit
+            or len(in_flight) >= max_in_flight
+            or needs_cooldown_reload
+        ):
+            return False
+        next_req = to_submit[0]
+        req_key = (next_req["scene"]["scene"], str(next_req["opening_file"]), next_req["motion_prompt"])
+        if staged_req_key == req_key or prestage_attempted_key == req_key:
+            return False
+        now_mono = time.monotonic()
+        rem_candidates: list[float] = []
+        if initial_ready_at and now_mono < initial_ready_at:
+            rem_candidates.append(initial_ready_at - now_mono)
+        if rate_limit_until and now_mono < rate_limit_until:
+            rem_candidates.append(rate_limit_until - now_mono)
+        if last_submit_mono and (now_mono - last_submit_mono) < current_gap:
+            rem_candidates.append(current_gap - (now_mono - last_submit_mono))
+        if global_submit_gate is not None and global_submit_gate[1]:
+            rem_g = global_submit_gate[2] - (now_mono - global_submit_gate[1])
+            if rem_g > 0:
+                rem_candidates.append(rem_g)
+        rem_wait = max(rem_candidates) if rem_candidates else 0.0
+        if rem_wait < 3.0 or rem_wait > 55.0:
+            return False
+        if _page_closed(submit_page):
+            raise RuntimeError(f"[{worker_label}] Automation browser closed while pre-staging Vibes composer.")
+        prestage_attempted_key = req_key
+        try:
+            _, _, wrong_frame_err = _prepare_vibes_composer_inputs(
+                submit_page,
+                next_req["opening_file"],
+                next_req["motion_prompt"],
+                vibes_project_url=vibes_project_url,
+                project_id=project_id,
+            )
+        except _VibesRateLimited as rl_err:
+            staged_req_key = None
+            note_rate_limit(generation_limit=bool(getattr(rl_err, "generation_limit", False)))
+            if project_base:
+                try:
+                    submit_page.goto(project_base, wait_until="domcontentloaded")
+                except Exception:
+                    pass
+            return False
+        except Exception:
+            staged_req_key = None
+            needs_cooldown_reload = True
+            return False
+        if wrong_frame_err:
+            staged_req_key = None
+            return False
+        staged_req_key = req_key
+        _emit_status(f"{_format_active_scenes(in_flight)} · Sc{next_req['scene']['scene']} staged")
+        return True
+
     def maybe_submit_one() -> bool:
-        nonlocal last_submit_mono, needs_cooldown_reload
+        nonlocal last_submit_mono, rate_limit_until, needs_cooldown_reload, staged_req_key, prestage_attempted_key
         if not to_submit or len(in_flight) >= max_in_flight:
             return False
         now_mono = time.monotonic()
@@ -3245,26 +3887,47 @@ def _run_pipelined_vibes(
                 raise RuntimeError(f"[{worker_label}] Automation browser closed while spacing Vibes submissions.")
             if needs_cooldown_reload:
                 needs_cooldown_reload = False
+                staged_req_key = None
+                prestage_attempted_key = None
                 if project_base:
                     submit_page.goto(project_base, wait_until="domcontentloaded")
                     _wait_for_vibes_composer(submit_page, project_base=project_base, timeout_ms=45000)
             elif project_base and not _on_vibes_project_root(submit_page.url, project_base):
+                staged_req_key = None
+                prestage_attempted_key = None
                 submit_page.goto(project_base, wait_until="domcontentloaded")
                 _wait_for_vibes_composer(submit_page, project_base=project_base, timeout_ms=45000)
 
             req = to_submit.pop(0)
             scene = req["scene"]
+            req_key = (scene["scene"], str(req["opening_file"]), req["motion_prompt"])
+            is_prestaged = staged_req_key == req_key
+            staged_req_key = None
+            prestage_attempted_key = None
             try:
-                batch = _submit_vibes_batch(
-                    submit_page,
-                    path,
-                    scene["scene"],
-                    req["opening_file"],
-                    req["motion_prompt"],
-                    state,
-                    vibes_project_url=vibes_project_url,
-                    project_id=project_id,
-                )
+                if _submit_vibes_batch is _ORIG_SUBMIT_VIBES_BATCH:
+                    batch = _submit_vibes_batch(
+                        submit_page,
+                        path,
+                        scene["scene"],
+                        req["opening_file"],
+                        req["motion_prompt"],
+                        state,
+                        vibes_project_url=vibes_project_url,
+                        project_id=project_id,
+                        prepared_inputs=is_prestaged,
+                    )
+                else:
+                    batch = _submit_vibes_batch(
+                        submit_page,
+                        path,
+                        scene["scene"],
+                        req["opening_file"],
+                        req["motion_prompt"],
+                        state,
+                        vibes_project_url=vibes_project_url,
+                        project_id=project_id,
+                    )
             except _VibesRateLimited as rl_err:
                 _clear_unsubmitted_new_batch(path, state, scene["scene"])
                 _bump_stat("errors")
@@ -3287,17 +3950,67 @@ def _run_pipelined_vibes(
                     except Exception:
                         pass
                 return False
-            last_submit_mono = time.monotonic()
+            except Exception as sub_exc:
+                with _STATE_LOCK:
+                    sc_node = (state.get("vibes_batches") or {}).get(str(scene["scene"])) or {}
+                    active_id = sc_node.get("active_batch_id")
+                    cur_batch = (sc_node.get("batches") or {}).get(active_id or "") or {}
+                    is_unsubmitted_new = cur_batch.get("phase", "new") == "new" and not cur_batch.get("provider_batch_id")
+                can_retry_composer = (
+                    _submit_vibes_batch is _ORIG_SUBMIT_VIBES_BATCH
+                    and is_unsubmitted_new
+                    and not _is_non_recoverable_worker_error(sub_exc)
+                    and not _page_closed(submit_page)
+                )
+                if not can_retry_composer:
+                    raise
+                _clear_unsubmitted_new_batch(path, state, scene["scene"])
+                _bump_stat("errors")
+                ui_tries = submit_ui_retries.get(scene["scene"], 0) + 1
+                submit_ui_retries[scene["scene"]] = ui_tries
+                if ui_tries <= 2:
+                    to_submit.insert(0, req)
+                    needs_cooldown_reload = True
+                    rate_limit_until = max(
+                        rate_limit_until,
+                        time.monotonic() + (8.0 if float(submit_gap_seconds) >= 5.0 else 0.15),
+                    )
+                    _emit_status(f"Sc{scene['scene']} retry")
+                    print(
+                        f"[{worker_label}] Scene {scene['scene']} composer retry #{ui_tries} after UI error: {sub_exc}",
+                        flush=True,
+                    )
+                    if project_base:
+                        try:
+                            submit_page.goto(project_base, wait_until="domcontentloaded")
+                        except Exception:
+                            pass
+                    return False
+                if spillover_origin is not None and spillover_items is not None:
+                    with _PROGRESS_LOCK:
+                        spillover_items.append(
+                            _SpilloverScene(scene, spillover_origin, req["motion_prompt"], str(sub_exc) or "composer error")
+                        )
+                    print(
+                        f"[{worker_label}] Moving Scene {scene['scene']} to healthy peer Chrome after repeated composer errors: {sub_exc}",
+                        flush=True,
+                    )
+                    return False
+                raise
+            with _STATE_LOCK:
+                recorded_click_mono = _LAST_SUBMIT_MONO_BY_BATCH.pop(id(batch), None)
+            last_submit_mono = float(recorded_click_mono if recorded_click_mono is not None else time.monotonic())
             in_flight.append(
                 {
                     "scene": scene,
                     "opening_file": req["opening_file"],
                     "motion_prompt": req["motion_prompt"],
                     "batch": batch,
-                    "wait_started": last_submit_mono,
+                    "wait_started": time.monotonic(),
                     "session_started": session_start,
                 }
             )
+            _emit_status(f"{_format_active_scenes(in_flight)} running")
             return True
         finally:
             if gate_claimed and global_submit_gate is not None:
@@ -3328,13 +4041,15 @@ def _run_pipelined_vibes(
             batch = entry["batch"]
             if _review_and_download_batch is not _ORIG_REVIEW_AND_DOWNLOAD_BATCH:
                 selected_ok = _review_and_download_batch(
-                    review_page, path, plan, scene, batch, state, active_dl_dir, vision_fn
+                    _ensure_review_page(), path, plan, scene, batch, state, active_dl_dir, vision_fn
                 )
                 if not selected_ok:
                     if _enqueue_retry_or_defer(scene, entry["opening_file"], entry["motion_prompt"], batch):
                         note_rate_limit(batch)
                     else:
                         needs_cooldown_reload = True
+                else:
+                    _mark_scene_selected()
             else:
                 take_urls = list(batch.get("take_urls") or [])
                 winner, inputs_fp, current_hash = _cached_vibes_batch_winner(path, plan, scene, batch, state)
@@ -3399,12 +4114,20 @@ def _run_pipelined_vibes(
                 progressed = True
             if maybe_submit_one():
                 progressed = True
+            if maybe_prestage_next():
+                progressed = True
+                if maybe_submit_one():
+                    progressed = True
 
             if sync_in_flight():
                 progressed = True
                 # Refill any freed generation slot immediately before starting review/download work.
                 if maybe_submit_one():
                     progressed = True
+                if maybe_prestage_next():
+                    progressed = True
+                    if maybe_submit_one():
+                        progressed = True
 
             if service_completed_reviews():
                 progressed = True
@@ -3412,7 +4135,7 @@ def _run_pipelined_vibes(
             if needs_download:
                 dl_job = needs_download.pop(0)
                 try:
-                    if _download_and_select_winner is _ORIG_DOWNLOAD_AND_SELECT_WINNER and pick_best:
+                    if _download_and_select_winner is _ORIG_DOWNLOAD_AND_SELECT_WINNER:
                         _download_and_select_winner_resilient(
                             review_page,
                             path,
@@ -3423,11 +4146,12 @@ def _run_pipelined_vibes(
                             dl_job["winner"],
                             dl_job["take_urls"],
                             dl_job["current_hash"],
-                            pick_best=True,
+                            pick_best=pick_best,
+                            page_getter=_ensure_review_page,
                         )
                     else:
                         _download_and_select_winner(
-                            review_page,
+                            _ensure_review_page(),
                             path,
                             dl_job["scene"],
                             dl_job["batch"],
@@ -3455,9 +4179,16 @@ def _run_pipelined_vibes(
                     continue
                 consecutive_rl_hits = 0
                 consecutive_srv_hits = 0
-                _bump_stat("success")
-                if on_scene_selected is not None:
-                    on_scene_selected()
+                clean_successes_since_rl += 1
+                if current_gap > float(submit_gap_seconds) and clean_successes_since_rl >= 3:
+                    current_gap = max(float(submit_gap_seconds), current_gap - 10.0)
+                    clean_successes_since_rl = 0
+                    if float(submit_gap_seconds) >= 5.0:
+                        print(
+                            f"[{worker_label}] 3 clean scenes completed; easing submit gap back to {current_gap:.0f}s.",
+                            flush=True,
+                        )
+                _mark_scene_selected()
                 progressed = True
                 continue
 
@@ -3466,11 +4197,50 @@ def _run_pipelined_vibes(
                 scene = cap_job["scene"]
                 batch = cap_job["batch"]
                 unreviewed_urls = cap_job["unreviewed_urls"]
+                offset = len(batch.get("rejected_reviews") or {})
+                video_urls = batch.get("take_video_urls") or {}
+                can_direct_bg = (
+                    bool(unreviewed_urls)
+                    and _capture_take_contact_sheets is _ORIG_CAPTURE_TAKE_CONTACT_SHEETS
+                    and bool(c.binary("ffmpeg"))
+                    and all((video_urls.get(u) or "").strip().startswith("http") for u in unreviewed_urls)
+                )
+                if can_direct_bg:
+                    fut = executor.submit(
+                        _capture_and_review_background,
+                        deepcopy(scene),
+                        path.parent,
+                        batch["id"],
+                        list(unreviewed_urls),
+                        dict(video_urls),
+                        offset,
+                        attempts_used.get(scene["scene"], 0),
+                        max_replacements,
+                        pick_best,
+                        vision_fn,
+                    )
+                    in_review[fut] = {
+                        "scene": scene,
+                        "opening_file": cap_job["opening_file"],
+                        "motion_prompt": cap_job["motion_prompt"],
+                        "batch": batch,
+                        "entry": {
+                            k: cap_job[k]
+                            for k in ("scene", "opening_file", "motion_prompt", "batch", "wait_started", "session_started")
+                        },
+                        "unreviewed_urls": unreviewed_urls,
+                        "inputs_fp": cap_job["inputs_fp"],
+                        "current_hash": cap_job["current_hash"],
+                        "background_capture": True,
+                        "offset": offset,
+                    }
+                    progressed = True
+                    continue
                 if unreviewed_urls:
-                    offset = len(batch.get("rejected_reviews") or {})
+                    rpg = _ensure_review_page()
                     if _capture_take_contact_sheets is _ORIG_CAPTURE_TAKE_CONTACT_SHEETS:
                         sheets, unavailable = _capture_take_contact_sheets(
-                            review_page,
+                            rpg,
                             path.parent,
                             scene["scene"],
                             batch["id"],
@@ -3480,12 +4250,18 @@ def _run_pipelined_vibes(
                         )
                     else:
                         sheets, unavailable = _capture_take_contact_sheets(
-                            review_page, path.parent, scene["scene"], batch["id"], unreviewed_urls
+                            rpg, path.parent, scene["scene"], batch["id"], unreviewed_urls
                         )
                 else:
                     sheets, unavailable = {}, {}
                 _build_missing_take_reasons(batch, unreviewed_urls, unavailable)
-                review_kwargs = {"vision_fn": vision_fn, **({"pick_best": True} if pick_best else {})}
+                use_pick_best = _effective_batch_pick_best(
+                    pick_best,
+                    sheets,
+                    attempts_used.get(scene["scene"], 0),
+                    max_replacements,
+                )
+                review_kwargs = {"vision_fn": vision_fn, **({"pick_best": True} if use_pick_best else {})}
                 fut = executor.submit(
                     vision_fallback.review_vibes_takes,
                     deepcopy(scene),
@@ -3545,7 +4321,7 @@ def _run_pipelined_vibes(
         completed_ok = True
     finally:
         executor.shutdown(wait=completed_ok, cancel_futures=not completed_ok)
-        if owns_review_page and completed_ok:
+        if owns_review_page and completed_ok and review_page is not None:
             try:
                 if not review_page.is_closed():
                     review_page.close()
@@ -3695,6 +4471,7 @@ def run_vibes(
 
         live_progress_enabled = not str(context_data.get("vibes_project_url") or "").startswith(("http://127.0.0.1", "http://localhost"))
         vid_progress = notifications.LiveProgress(path, "videos", enabled=live_progress_enabled)
+        worker_status: dict[str, str] = {}
 
         def _update_vibes_progress():
             with _PROGRESS_LOCK:
@@ -3704,12 +4481,24 @@ def run_vibes(
                         for s in plan["scenes"]
                         if state.get("selections", {}).get(str(s["scene"]), {}).get("plan_sha256") == current_hash
                     )
-                vid_progress.update(f"Animating scenes: {done} / {len(plan['scenes'])} ready")
+                total = len(plan["scenes"])
+                active = [f"{tag}: {detail}" for tag, detail in sorted(worker_status.items()) if detail]
+                suffix = f" ({' | '.join(active)})" if active and done < total else ""
+                vid_progress.update(f"Animating scenes: {done} / {total} ready{suffix}")
+
+        def _set_worker_status(worker_label: str, detail: str = "") -> None:
+            tag = _short_worker_tag(worker_label)
+            with _PROGRESS_LOCK:
+                if detail:
+                    worker_status[tag] = detail
+                else:
+                    worker_status.pop(tag, None)
+            _update_vibes_progress()
 
         _update_vibes_progress()
 
         is_live_vibes = open_session is _ORIG_OPEN_SESSION and float(submit_gap_seconds) >= 5.0
-        effective_min_takes = 4 if (int(min_takes_to_review) == 1 and is_live_vibes) else int(min_takes_to_review)
+        effective_min_takes = 3 if (int(min_takes_to_review) == 1 and is_live_vibes) else int(min_takes_to_review)
         effective_pick_best = bool(pick_best) if pick_best is not None else is_live_vibes
 
         allow_live_chatgpt_rewrite = chatgpt_rewrite_fn is not None or (
@@ -3810,6 +4599,7 @@ def run_vibes(
                         else {}
                     )
                     try:
+                        _set_worker_status(worker_label, f"Sc{n} running")
                         last_batch = _configure_and_submit_batch(
                             page, path, n, opening_file, motion_prompt, state, timeout_seconds=timeout_seconds, **submit_kwargs
                         )
@@ -3827,12 +4617,14 @@ def run_vibes(
                                 f"[{worker_label}] Moving Scene {n} to healthy peer Chrome after rate/generation limit.",
                                 flush=True,
                             )
+                            _set_worker_status(worker_label, f"Sc{n} spillover")
                             break
                         cooldown = _rate_limit_cooldown_seconds(
                             submit_gap_seconds,
                             seq_rl_hits,
                             generation_limit=is_gen_limit,
                         )
+                        _set_worker_status(worker_label, f"Sc{n} {'limit cooldown' if is_gen_limit else 'cooldown'}")
                         _sleep_with_page_check(
                             page,
                             cooldown,
@@ -3849,6 +4641,7 @@ def run_vibes(
                             "allow_partial_wait": True,
                             "wait_started": batch_wait_started[last_batch["id"]],
                             "timeout_seconds": timeout_seconds,
+                            "max_replacements": max_replacements,
                             **({"pick_best": True} if effective_pick_best else {}),
                         }
                         if _review_and_download_batch is _ORIG_REVIEW_AND_DOWNLOAD_BATCH
@@ -3859,7 +4652,7 @@ def run_vibes(
                     ):
                         seq_rl_hits = 0
                         _bump_account_stat(stats_key, "success")
-                        _update_vibes_progress()
+                        _set_worker_status(worker_label, "")
                         break
                     if _can_wait_for_more_takes(last_batch, batch_wait_started[last_batch["id"]], timeout_seconds):
                         continue
@@ -3888,13 +4681,16 @@ def run_vibes(
                             f"[{worker_label}] Deferring Scene {n} to healthy peer Chrome after remaining scenes finish ({sp.reason}).",
                             flush=True,
                         )
+                        _set_worker_status(worker_label, f"Sc{n} spillover")
                         break
                     except RuntimeError as exc:
                         if not (_is_prompt_moderation_error(last_batch.get("provider_error", "")) or max_replacements > 0):
                             raise
                         seq_deferred.append((n, str(exc)))
                         print(f"[{worker_label}] Scene {n} could not recover ({exc}); continuing remaining scenes...", flush=True)
+                        _set_worker_status(worker_label, f"Sc{n} failed")
                         break
+                    _set_worker_status(worker_label, f"Sc{n} retry ({_retry_status_reason(last_batch)})")
                     if _is_vibes_rate_limit_error(last_batch):
                         seq_rl_hits += 1
                         cooldown = _rate_limit_cooldown_seconds(
@@ -3944,8 +4740,6 @@ def run_vibes(
         ) -> None:
             if not assigned_scenes:
                 return
-            if worker_index > 0:
-                time.sleep(0.6)
             try:
                 with open_session(worker_profile, headless=False, download_dir=worker_dl_dir) as (context, active_dl_dir):
                     page = select_page(context, ("vibes.ai",))
@@ -3982,6 +4776,7 @@ def run_vibes(
                                 poll_seconds=poll_seconds,
                                 min_takes_to_review=effective_min_takes,
                                 on_scene_selected=_update_vibes_progress,
+                                on_status_change=lambda detail, lbl=worker_label: _set_worker_status(lbl, detail),
                                 worker_label=worker_label,
                                 initial_delay_seconds=initial_delay_seconds,
                                 global_submit_gate=global_submit_gate,
@@ -4009,6 +4804,7 @@ def run_vibes(
                             if chatgpt_broker is not None:
                                 chatgpt_broker.drain_and_detach_before_close()
             finally:
+                _set_worker_status(worker_label, "")
                 if worker_index == 0 and chatgpt_broker is not None:
                     chatgpt_broker.mark_primary_closed()
 
@@ -4022,6 +4818,8 @@ def run_vibes(
                     failed_prompt, effective_chatgpt_rewrite_fn, worker_label="Spillover"
                 )
                 if rewritten_cg:
+                    if _is_prompt_moderation_error(reason_msg):
+                        rewritten_cg = _normalize_chatgpt_moderation_rewrite(rewritten_cg, scene=scene_obj) or rewritten_cg
                     with _STATE_LOCK:
                         node = state.setdefault("vibes_batches", {}).setdefault(str(sn), {})
                         node["chatgpt_rewrite_count"] = chatgpt_tries + 1
@@ -4038,18 +4836,6 @@ def run_vibes(
                 reason_msg,
                 llm_fn=llm_rewrite_fn,
                 allow_live_llm=allow_live_llm,
-            )
-
-        def _is_non_recoverable_worker_error(err: Exception) -> bool:
-            msg = str(err).lower()
-            return (
-                isinstance(err, ValueError)
-                or "requires login" in msg
-                or "verify login" in msg
-                or "needs sign-in" in msg
-                or "stopped" in msg
-                or "paused" in msg
-                or "captcha" in msg
             )
 
         secondary_dl_dir = dl_dir / "account-2"
@@ -4113,15 +4899,15 @@ def run_vibes(
                 dual_worker_specs = list(worker_specs)
 
                 with ThreadPoolExecutor(max_workers=max(1, len(worker_specs))) as worker_pool:
-                    future_entries = [
-                        (
-                            worker_pool.submit(_execute_profile_session, **spec),
+                    fut_map = {
+                        worker_pool.submit(_execute_profile_session, **spec): (
                             ("secondary" if spec["worker_index"] == 1 else "primary"),
                             spec["worker_label"],
                         )
                         for spec in worker_specs
-                    ]
-                    for fut, role_key, w_label in future_entries:
+                    }
+                    for fut in as_completed(fut_map):
+                        role_key, w_label = fut_map[fut]
                         try:
                             fut.result()
                         except Exception as exc:
