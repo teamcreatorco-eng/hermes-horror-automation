@@ -130,7 +130,7 @@ def _free_local_port() -> int:
 
 
 def _configure_download_preference(profile: Path, downloads: Path) -> None:
-    """Point stock Chrome default downloads directory to downloads when profile is idle."""
+    """Point stock Chrome default downloads directory to downloads and repair off-screen placement."""
     pref_file = profile / "Default" / "Preferences"
     try:
         pref_file.parent.mkdir(parents=True, exist_ok=True)
@@ -144,6 +144,22 @@ def _configure_download_preference(profile: Path, downloads: Path) -> None:
         save_section = data.setdefault("savefile", {})
         if isinstance(save_section, dict):
             save_section["default_directory"] = str(downloads)
+        browser_sec = data.get("browser")
+        if isinstance(browser_sec, dict) and isinstance(browser_sec.get("window_placement"), dict):
+            wp = browser_sec["window_placement"]
+            try:
+                left = int(wp.get("left", 40))
+                top = int(wp.get("top", 40))
+                right = int(wp.get("right", 1320))
+                bottom = int(wp.get("bottom", 820))
+            except (TypeError, ValueError):
+                left, top, right, bottom = -1000, -1000, 0, 0
+            if left < -100 or top < -100 or right <= left + 200 or bottom <= top + 200:
+                wp["left"] = 40
+                wp["top"] = 40
+                wp["right"] = 1320
+                wp["bottom"] = 820
+                wp["maximized"] = False
         pref_file.write_text(json.dumps(data), encoding="utf-8")
     except Exception:
         pass
@@ -315,6 +331,28 @@ def select_page(context, host_hints: tuple[str, ...] = ()):
     return pages[0] if pages else context.new_page()
 
 
+def current_desktop_name() -> str | None:
+    """Return active Windows thread desktop name (e.g. 'Default' or 'exebox-...'), or None on non-Windows."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        hdesk = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+        if not hdesk:
+            return None
+        buf = ctypes.create_unicode_buffer(256)
+        needed = wt.DWORD()
+        if user32.GetUserObjectInformationW(hdesk, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed)):
+            return buf.value
+    except Exception:
+        return None
+    return None
+
+
 def _windows_visible_popen_kwargs(*, new_group: bool = False) -> dict:
     """Return Popen kwargs ensuring stock Chrome starts visible even from CREATE_NO_WINDOW parents."""
     if os.name != "nt":
@@ -322,6 +360,9 @@ def _windows_visible_popen_kwargs(*, new_group: bool = False) -> dict:
     si = subprocess.STARTUPINFO()
     si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
     si.wShowWindow = 1  # SW_SHOWNORMAL
+    desktop = current_desktop_name()
+    if desktop and desktop.casefold() == "default":
+        si.lpDesktop = "WinSta0\\Default"
     kwargs: dict = {"startupinfo": si}
     if new_group:
         kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -329,7 +370,7 @@ def _windows_visible_popen_kwargs(*, new_group: bool = False) -> dict:
 
 
 def _enum_profile_chrome_windows(profile: Path) -> list[int]:
-    """Return top-level visible or minimized Chrome window handles owned by profile."""
+    """Return top-level visible or minimized Chrome window handles on the interactive Default desktop."""
     if os.name != "nt":
         return []
     pids = set(_profile_chrome_pids(profile))
@@ -358,7 +399,15 @@ def _enum_profile_chrome_windows(profile: Path) -> list[int]:
             hwnds.append(int(hwnd))
             return True
 
-        user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
+        cb = WNDENUMPROC(_enum_cb)
+        hdesk = user32.OpenDesktopW("Default", 0, False, 0x0041)  # DESKTOP_READOBJECTS | DESKTOP_ENUMERATE
+        if hdesk:
+            try:
+                user32.EnumDesktopWindows(hdesk, cb, 0)
+            finally:
+                user32.CloseDesktop(hdesk)
+        else:
+            user32.EnumWindows(cb, 0)
         return hwnds
     except Exception:
         return []
@@ -397,7 +446,7 @@ def _close_profile_windows(profile: Path, timeout: float = 8.0) -> bool:
     return not _profile_chrome_pids(profile)
 
 
-def _surface_profile_window(profile: Path, context=None) -> int:
+def _surface_profile_window(profile: Path, context=None, *, wait_seconds: float = 0.0) -> int:
     """Restore and surface any automation Chrome window belonging to profile on desktop."""
     if context is not None:
         try:
@@ -407,15 +456,38 @@ def _surface_profile_window(profile: Path, context=None) -> int:
         except Exception:
             pass
     hwnds = _enum_profile_chrome_windows(profile)
+    if not hwnds and wait_seconds > 0 and os.name == "nt" and _profile_chrome_pids(profile):
+        deadline = time.monotonic() + float(wait_seconds)
+        while time.monotonic() < deadline and not hwnds:
+            time.sleep(0.15)
+            hwnds = _enum_profile_chrome_windows(profile)
     if not hwnds or os.name != "nt":
         return 0
     try:
         import ctypes
+        import ctypes.wintypes as wt
 
         user32 = ctypes.windll.user32
+        try:
+            user32.AllowSetForegroundWindow(-1)
+        except Exception:
+            pass
         for hwnd in hwnds:
             user32.ShowWindow(hwnd, 9 if user32.IsIconic(hwnd) else 5)
+            rect = wt.RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                if rect.right <= 40 or rect.bottom <= 40 or rect.left < -500:
+                    user32.SetWindowPos(hwnd, 0, 40, 40, 1280, 760, 0x0044)
+            try:
+                user32.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0043)  # HWND_TOPMOST | NOMOVE | NOSIZE | SHOWWINDOW
+                user32.SetWindowPos(hwnd, -2, 0, 0, 0, 0, 0x0043)  # HWND_NOTOPMOST
+            except Exception:
+                pass
             user32.BringWindowToTop(hwnd)
+            try:
+                user32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
             try:
                 user32.SwitchToThisWindow(hwnd, True)
             except Exception:
@@ -487,6 +559,16 @@ def open_session(
                                 "Your ordinary Chrome profile does not need to be closed."
                             )
 
+            if port and not headless and os.name == "nt":
+                desk = current_desktop_name()
+                if desk and desk.casefold() == "default" and _profile_chrome_pids(profile):
+                    if not _enum_profile_chrome_windows(profile):
+                        _close_cdp_port(port)
+                        _close_profile_windows(profile, timeout=4.0)
+                        cdp_file.unlink(missing_ok=True)
+                        port = 0
+                        pid = None
+
             if not port:
                 _configure_download_preference(profile, downloads)
                 port = _free_local_port()
@@ -535,7 +617,7 @@ def open_session(
                 browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
                 context = browser.contexts[0] if browser.contexts else browser.new_context(accept_downloads=True)
                 if not headless:
-                    _surface_profile_window(profile, context)
+                    _surface_profile_window(profile, context, wait_seconds=2.5)
                 succeeded = False
                 try:
                     yield context, downloads

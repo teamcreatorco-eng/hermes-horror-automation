@@ -7,7 +7,7 @@ import time
 from urllib.parse import parse_qs, urlparse
 
 from runtime import ui_selectors as selectors
-from runtime.browser_session import default_profile_dir, detect_secondary_profile, open_session
+from runtime.browser_session import _surface_profile_window, default_profile_dir, detect_secondary_profile, open_session
 from runtime.chatgpt_runner import rewrite_prompt_in_thread
 from runtime.notifications import LiveProgress
 from runtime.run_lifecycle import require_active
@@ -539,6 +539,11 @@ def _run_pavo_worker(
         submit_page = pages[0] if pages else context.new_page()
         download_page = context.new_page()
         _ensure_pavo_authenticated(submit_page, worker_label)
+        try:
+            submit_page.bring_to_front()
+        except Exception:
+            pass
+        _surface_profile_window(Path(profile_dir), context)
 
         # Seed any already-generating chats recorded earlier for this worker, else queue fresh submission.
         submit_queue: list[dict] = []

@@ -494,6 +494,108 @@ class BrowserSessionTests(unittest.TestCase):
             browser_session._cleanup_orphan_chrome_helpers(p1, wait_seconds=2.5)
         self.assertEqual([302], terminated)
 
+    def test_configure_download_preference_repairs_offscreen_window_placement(self):
+        import json
+
+        prof = self.root / ".local/offscreen-prof"
+        dl = self.root / ".local/dl"
+        pref = prof / "Default/Preferences"
+        pref.parent.mkdir(parents=True, exist_ok=True)
+        pref.write_text(
+            json.dumps({
+                "browser": {
+                    "window_placement": {
+                        "left": -32000,
+                        "top": -32000,
+                        "right": -31000,
+                        "bottom": -31000,
+                        "maximized": True,
+                    }
+                }
+            }),
+            encoding="utf-8",
+        )
+        browser_session._configure_download_preference(prof, dl)
+        saved = json.loads(pref.read_text(encoding="utf-8"))
+        wp = saved["browser"]["window_placement"]
+        self.assertEqual(40, wp["left"])
+        self.assertEqual(40, wp["top"])
+        self.assertEqual(1320, wp["right"])
+        self.assertEqual(820, wp["bottom"])
+        self.assertFalse(wp["maximized"])
+
+    def test_open_session_replaces_windowless_cdp_browser_on_default_desktop(self):
+        import json
+        from contextlib import ExitStack
+
+        prof = self.root / ".local/windowless-prof"
+        dl = self.root / ".local/windowless-dl"
+        prof.mkdir(parents=True, exist_ok=True)
+        browser_session._cdp_state_path(prof.resolve()).write_text(json.dumps({"port": 9555, "pid": 777}), encoding="utf-8")
+
+        fake_proc = MagicMock(pid=888)
+        fake_proc.poll.return_value = None
+        fake_ctx = MagicMock(pages=[MagicMock(url="about:blank")])
+        fake_pw = MagicMock()
+        fake_pw.__enter__.return_value = fake_pw
+        fake_pw.chromium.connect_over_cdp.return_value = MagicMock(contexts=[fake_ctx])
+
+        with ExitStack() as stack:
+            stack.enter_context(patch("runtime.browser_session.os.name", "nt"))
+            stack.enter_context(patch("runtime.browser_session._find_installed_chrome", return_value="C:/Chrome/chrome.exe"))
+            stack.enter_context(patch("runtime.browser_session._cdp_is_alive", return_value=True))
+            stack.enter_context(patch("runtime.browser_session.current_desktop_name", return_value="Default"))
+            stack.enter_context(patch("runtime.browser_session._profile_chrome_pids", return_value=[777]))
+            stack.enter_context(patch("runtime.browser_session._enum_profile_chrome_windows", return_value=[]))
+            close_port = stack.enter_context(patch("runtime.browser_session._close_cdp_port", return_value=True))
+            close_win = stack.enter_context(patch("runtime.browser_session._close_profile_windows", return_value=True))
+            popen = stack.enter_context(patch("runtime.browser_session.subprocess.Popen", return_value=fake_proc))
+            stack.enter_context(patch("playwright.sync_api.sync_playwright", return_value=fake_pw))
+            stack.enter_context(patch("runtime.browser_session._surface_profile_window"))
+            stack.enter_context(patch("runtime.browser_session._close_cdp_browser"))
+            with browser_session.open_session(prof, headless=False, download_dir=dl):
+                pass
+
+        close_port.assert_called_once_with(9555)
+        close_win.assert_called_once()
+        cmd = popen.call_args[0][0]
+        self.assertIn("--new-window", cmd)
+
+    def test_manage_health_and_start_reject_isolated_desktop(self):
+        import json
+        from types import SimpleNamespace
+
+        source = self.root / ".local/runtime/hermes-agent"
+        venv = source / "venv"
+        home = self.root / ".local/hermes-home"
+        home.mkdir(parents=True, exist_ok=True)
+        (home / ".env").write_text("TELEGRAM_ALLOWED_USERS=123456\n", encoding="utf-8")
+        (home / "config.yaml").write_text("model: {}\n", encoding="utf-8")
+        (home / "gateway_state.json").write_text(
+            json.dumps({"pid": 4321, "platforms": {"telegram": {"state": "connected"}}}), encoding="utf-8"
+        )
+        (home / "runtime-health.json").write_text(
+            json.dumps({"pid": 4321, "playwright_ready": True, "desktop": "exebox-ABC", "desktop_visible": False}),
+            encoding="utf-8",
+        )
+
+        with patch.object(manage, "locations", return_value=(source, venv, home)), \
+             patch.object(manage, "live_process", return_value=SimpleNamespace(pid=4321)):
+            h = manage.health()
+        self.assertEqual("exebox-ABC", h["gateway_desktop"])
+        self.assertFalse(h["desktop_visible"])
+
+        with patch.object(manage, "os") as mock_os, \
+             patch.object(manage, "profile_env", return_value=(source, venv, home)), \
+             patch.object(manage, "locations", return_value=(source, venv, home)), \
+             patch.object(manage, "live_process", return_value=None), \
+             patch.object(manage, "_desktop_status", return_value=("exebox-ABC", False)), \
+             patch("importlib.util.find_spec", return_value=object()):
+            mock_os.name = "nt"
+            mock_os.environ = {}
+            with self.assertRaisesRegex(RuntimeError, "isolated shell desktop"):
+                manage.start()
+
 
 if __name__ == "__main__":
     unittest.main()

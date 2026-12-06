@@ -241,6 +241,14 @@ def live_process(home):
         return None
 
 
+def _desktop_status():
+    from runtime.browser_session import current_desktop_name
+
+    name = current_desktop_name()
+    visible = name is None or name.casefold() == "default"
+    return name, visible
+
+
 def health():
     import psutil
 
@@ -251,10 +259,14 @@ def health():
         runtime_health = json.loads((home / "runtime-health.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         runtime_health = {}
+    gateway_desktop = runtime_health.get("desktop") if p else None
+    desktop_visible = bool(runtime_health.get("desktop_visible", True)) if p else None
     return {
         "gateway_alive": bool(p),
         "telegram": data.get("platforms", {}).get("telegram", {}).get("state", "not-running"),
         "playwright_ready": bool(p and runtime_health.get("pid") == p.pid and runtime_health.get("playwright_ready")),
+        "gateway_desktop": gateway_desktop,
+        "desktop_visible": desktop_visible,
         "chrome_profile_ready": (LOCAL / "chrome-profile").is_dir(),
         "profile_configured": (home / "config.yaml").exists(),
         "ram_used_percent": psutil.virtual_memory().percent,
@@ -271,9 +283,16 @@ def start():
     if importlib.util.find_spec("playwright") is None:
         raise RuntimeError("Python Playwright is missing in the runtime venv. Rerun ./onboard.ps1.")
 
+    desktop_name, desktop_visible = _desktop_status()
     p = live_process(home)
     if p:
         status = health()
+        if status.get("desktop_visible") is False:
+            raise RuntimeError(
+                f"Existing Hermes gateway (PID {p.pid}) is running on an isolated shell desktop "
+                f"({status.get('gateway_desktop')!r}), where Chrome windows open invisibly. "
+                "Stop it (`manage.py stop`) and start again from your Windows terminal (`.\\start.ps1`) or Desktop shortcut."
+            )
         if status["telegram"] != "connected" or not status["playwright_ready"]:
             raise RuntimeError(
                 "The gateway exists but is unhealthy. Inspect health/logs and repair it before restarting; no second poller started."
@@ -281,15 +300,24 @@ def start():
         print(json.dumps({"already_running": True, "pid": p.pid, **status}))
         return
 
+    if not desktop_visible and os.environ.get("HERMES_ALLOW_NON_DEFAULT_DESKTOP") != "1":
+        raise RuntimeError(
+            f"Cannot start Hermes gateway from isolated shell desktop {desktop_name!r} because Chrome windows would open invisibly. "
+            "Run `.\\start.ps1` from your own Windows PowerShell terminal or double-click 'Start Hermes Agent' on the Desktop."
+        )
+
     pythonw = venv / "Scripts/pythonw.exe"
     if not pythonw.is_file():
         raise RuntimeError("pythonw is missing. Rerun onboarding to repair the runtime.")
     logfile = home / "logs/gateway-stdio.log"
     logfile.parent.mkdir(parents=True, exist_ok=True)
     flags = 0x00000008 | 0x00000200 | 0x08000000 | 0x01000000
+    si = subprocess.STARTUPINFO()
+    if desktop_name and desktop_name.casefold() == "default":
+        si.lpDesktop = "WinSta0\\Default"
     (home / "runtime-health.json").unlink(missing_ok=True)
     with open(logfile, "ab", buffering=0) as stream:
-        kwargs = dict(cwd=ROOT, env=dict(os.environ), stdin=subprocess.DEVNULL, stdout=stream, stderr=stream, close_fds=True)
+        kwargs = dict(cwd=ROOT, env=dict(os.environ), stdin=subprocess.DEVNULL, stdout=stream, stderr=stream, startupinfo=si, close_fds=True)
         try:
             child = subprocess.Popen([str(pythonw), str(ROOT / "runtime/gateway_runtime.py")], creationflags=flags, **kwargs)
         except OSError:

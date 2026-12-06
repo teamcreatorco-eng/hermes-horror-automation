@@ -39,12 +39,16 @@ except ImportError as exc:
     raise RuntimeError("Python Playwright is missing in the runtime venv. Rerun onboard.ps1.") from exc
 
 from runtime.asset_evidence import instruction_status
+from runtime.browser_session import current_desktop_name
 
+desktop_name = current_desktop_name()
 instructions = instruction_status(root / "skills/horror-studio/SKILL.md", home / "skills/horror-studio/SKILL.md")
 (home / "runtime-health.json").write_text(
     json.dumps(
         {
             "pid": os.getpid(),
+            "desktop": desktop_name,
+            "desktop_visible": (desktop_name is None or desktop_name.casefold() == "default"),
             "playwright_ready": playwright_ready,
             "tls_verification": True,
             "instructions": instructions,
