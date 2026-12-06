@@ -1,52 +1,51 @@
 ---
 name: horror-studio
-description: Use for onboarding, starting or resuming a Hindi horror video, supplied scripts, scene-image Continue or Regenerate replies, and the deterministic Flow to Vibes to TTS/edit pipeline in Hermes Horror Automation.
+description: Use for onboarding, ChatGPT-driven prompt authoring, Google Flow Agent Mode ZIP generation, scene-image Continue or Regenerate replies, and the Vibes + Google AI Studio TTS/edit pipeline in Hermes Horror Automation.
 ---
 
 # Hermes Horror Automation
 
 You orchestrate the story plan, deterministic Playwright CLI stages, and Telegram checkpoints. Browser clicking and media downloading are owned by Python Playwright (`studio.py`) using the persistent `.local/chrome-profile` — never micromanage browser refs or invent browser steps.
 
-All commands use the runtime Python `.local/runtime/hermes-agent/venv/Scripts/python.exe` from the repository root (`references/workspace.json`). Never print `.env` or API keys, never run inline `python -c` with unbundled packages (like `numpy`), and never pass short `60s` shell timeouts to stage CLIs (allow `>= 600s` for `studio.py flow`/`vibes` and `>= 300s` for `studio.py tts`/`edit`).
+All commands use the runtime Python `.local/runtime/hermes-agent/venv/Scripts/python.exe` from the repository root (`references/workspace.json`). Never print `.env` or API keys, never run inline `python -c` with unbundled packages (like `numpy`), and never pass short `60s` shell timeouts to stage CLIs (allow `>= 600s` for `studio.py chatgpt-build`/`flow`/`flow-agent`/`video`/`vibes`/`pavo`/`upscale` and `>= 300s` for `studio.py tts`/`edit`).
 
-## 1. Script intake, planning & validation
+## 1. ChatGPT intake, prompt authoring & approval
 
-1. If the startup intake buttons handled duration/own-script, follow that instruction directly without repeating extra questions. Otherwise ask ONLY for **supplied script** vs **new story + duration**:
-   - **Supplied script:** Run `python studio.py new --title "TITLE" --source supplied`, save the exact text in `script_options` (`id`/`title`/`text`), immediately run `python runtime/notifications.py stage --project PROJECT/plan.json --name storyboard`, and build cleanly via `python studio.py build-storyboard --project PROJECT/plan.json --source supplied` (preserves wording verbatim without word/duration gates).
-   - **New story:** Run `python studio.py new --title "TITLE" --source scratch --duration SECONDS`, run `python studio.py draft-options --project PROJECT/plan.json`, and send them with **clickable Option 1 / Option 2 buttons** directly from `plan.json` via:
-     `python runtime/notifications.py options --project PROJECT/plan.json`
-     Wait silently for the owner's tap (or reply) — do NOT send a second duplicate text message or ask extra questions.
-   - Fresh run (`"start a new video"`, `/new`): if the intake prompt includes `[Fresh generation request ID]`, pass `--request-id ID` to `studio.py new`; otherwise omit `--request-id`. Never reuse old scripts/URLs. `/stop` pauses without deleting saved files/receipts.
-   - Resume (`continue` / `resume`): NEVER call `studio.py new` when continuing an existing run — always inspect `python studio.py status --project PROJECT/plan.json` and resume the incomplete stage CLI directly (including `studio.py flow` after `Regenerate N`).
-2. When the owner picks Option 1 / Option 2 (or provides a supplied script), immediately call `python runtime/notifications.py stage --project PROJECT/plan.json --name storyboard` so the owner sees `"Generating a storyboard..."`, then run:
-   `python studio.py build-storyboard --project PROJECT/plan.json --source supplied|option-a|option-b`
-   - `build-storyboard` runs parallel fast non-thinking NVIDIA generation matching full duration (`1m` ~12 / min `11`, `2m` ~24 / min `22`, `5m` ~60 / min `55`, `10m` ~120 / min `109`), enforces all Masterclass visual/cast/continuity guards (`3- STORY` → `6- ANIMATION`), writes `plan.json` + `semantic-review.json`, verifies `runtime.plan_checks`, accepts the script, and compiles `visual-prompts.json` automatically in one deterministic step.
-   - *(Manual fallback only if specifically revising individual unapproved scenes: read `prompts/writer.md` + `prompts/shots.md`, edit/use `studio.py append-scenes`, then run `validate` → `plan_checks` → `accept-script` → `visual_prompts.py`.)*
+1. If the startup intake buttons handled duration + video generator choice (`vibes` or `pavo`), follow that instruction directly without repeating extra questions:
+   - **New Story (ChatGPT + Flow Agent Mode, default):**
+     1) Run `python studio.py new --title "Hindi Folk Horror" --source scratch --duration SECONDS --video-provider PROVIDER --workflow chatgpt --request-id ID` (where `PROVIDER` is `vibes` or `pavo`).
+     2) Run `python studio.py chatgpt-ideas --project PROJECT/plan.json` (auto-rotates a proven/fresh folk-horror category via Method A, opens `chatgpt.com` in `.local/chrome-profile`, sends `1-idea-generation.txt` for 3 ideas, and sends clickable `Pick Idea 1 / 2 / 3` Telegram buttons automatically).
+     3) Stop silently and wait for the owner's Idea pick!
+   - **Supplied script (legacy verbatim fallback):**
+     Run `python studio.py new --title "TITLE" --source supplied --video-provider PROVIDER`, save the exact text in `script_options`, run `python runtime/notifications.py stage --project PROJECT/plan.json --name storyboard`, then `python studio.py build-storyboard --project PROJECT/plan.json --source supplied`.
+   - **Resume (`continue` / `resume`):** NEVER call `studio.py new` when continuing an existing run — always inspect `python studio.py status --project PROJECT/plan.json` and resume the incomplete stage CLI directly.
+2. When the owner picks Idea 1 / 2 / 3 (`idea-1`, `idea-2`, `idea-3`):
+   - Call `python runtime/notifications.py stage --project PROJECT/plan.json --name storyboard`.
+   - Run `python studio.py chatgpt-build --project PROJECT/plan.json --idea idea-N` (uses `3-story.txt` in `Hinglish` with `Word Count = Duration × 150`, `4-character-image-prompts.txt`, skips Step 5 backgrounds, runs `6-animation-prompts.txt` verbatim in the SAME ChatGPT conversation thread, simplifies every scene prompt cleanly in a fresh ChatGPT chat, and compiles `visual-prompts.json`).
 
-## 2. Run deterministic stage CLIs
+## 2. Deterministic browser & edit stages
 
 Run each stage sequentially without asking per-shot permissions:
 
-1. **Flow Images + Telegram Scene Gallery:**
-   `python studio.py flow --project PROJECT/plan.json`
-   - Opens `.local/chrome-profile` once, runs Wave 1 Characters → Wave 2 Empty Backgrounds → Wave 3 Scene Openings with attached Ingredient chips (`~6s` spacing), names `@CHAR-*` / `#BGD-*` in Flow without downloading reference PNGs, downloads **2K** originals (`1K` fallback only if `2K` is unavailable) for Wave 3 scene openings, and sends compressed numbered previews (1:1 for `<=20` scenes, `2x2` labeled contact grids for large stories) + Continue/Regenerate controls to the bound Telegram owner.
-2. **Vibes Animation + First-Ready-Take Review:**
-   `python studio.py vibes --project PROJECT/plan.json`
-   - Uploads each scene opening as Start Frame (720p, End Frame empty), defaults to safe `60s` spacing per account (`--gap`) and `--in-flight 2`, splits scenes into strict non-overlapping halves (`1..60` on `.local/chrome-profile` and `61..120` on `.local/chrome-profile-2` when signed in) so neither browser ever duplicates a scene, inspects the first finished take out of 4 immediately (falling back to remaining takes before requesting any replacement), and cools down cleanly on Vibes rate/generation limits while downloading winning takes.
-   - Optionally notify via `python runtime/notifications.py milestone --project PROJECT/plan.json --stage videos`.
-3. **Speech Narration:**
+1. **Google Flow Agent Mode + Download Project ZIP (`studio.py flow-agent` or `studio.py flow`):**
+   `python studio.py flow-agent --project PROJECT/plan.json`
+   - Opens `.local/chrome-profile` on `flow.google.com`, opens or creates the Flow project, switches on **Flow agent** (`Use side panel`), sends Batch 1 (all `@CHAR` character reference prompts in one go), then sends Batch 2 (all Scene still prompts with explicit character consistency & `"rename every single scene as scene 1, scene 2, scene 3..."` instruction), clicks top-right three dots (`More options`) -> **Download project** ZIP, unpacks and imports every scene image, and sends the numbered scene images to Telegram with `Continue` / `Regenerate` buttons.
+2. **Video Animation (`studio.py video` -> routes automatically to Vibes.ai or Pavo AI + 2K Upscale):**
+   `python studio.py video --project PROJECT/plan.json`
+   - When `video_provider == "vibes"`: opens `.local/chrome-profile` and optional `.local/chrome-profile-2` together at `t=0`, submits their first prompts simultaneously, and waits `95s` (`90–100s` max) per browser between prompts (reviews all 4 takes, downloads best take).
+   - When `video_provider == "pavo"` (or `studio.py pavo --project PROJECT/plan.json`): splits scenes 50/50 across `.local/chrome-profile` and `.local/chrome-profile-2` on `app.pavo-ai.work/chat` (`Video Generation` -> `Agnes Video 2.5 Flash`, `16:9`, `8s`, `720P`), opens both browsers simultaneously (`t=0`) to create their first chats together, then waits `60s` per Chrome before creating each next chat (`New Work`) while a dedicated download worker downloads each completed video immediately, then upscales all clips to `2K (2560x1440)` with `Detail` across multiple tabs in both Chromes at `https://free.upscaler.video/` (`studio.py upscale` can also rerun Stage 2 standalone).
+   - Pastes ChatGPT's simplified `ANIMATION + AUDIO PROMPT` for each scene alongside that scene's opening image; keeps native dialogue / lip-sync when a character `@CHAR-*` speaks (`audio_mode="native"`).
+3. **Narrator Voiceover (`studio.py tts`):**
    `python studio.py tts --project PROJECT/plan.json`
-   - Uses the locked speaker voice (`Riko` in `.local/config.json` / `narrator-voice.json`, no voice cloning) on Google AI Studio and verifies `RIFF WAVE` / MP3 output.
-   - If AI Studio emits `"Hey, when I open Google AI Studio, just click on the Run button so I can proceed."` or rejects automated `Run` (`401`/`403` permission error), send the owner the Style instruction (`Tense, brisk, everyday conversational North Indian Hinglish horror storyteller, steady fluent pace, zero dead pauses`) and exact numbered script lines so they can generate/download them manually in Chrome with voice `Riko` into `PROJECT/narration/narration-0001.wav..` (starting at `0001` for each non-native scene), then rerun `python studio.py tts --project PROJECT/plan.json` once they confirm.
-   - If `studio.py ready` or `studio.py edit` reports truncated audio (`< 0.25s`) or narration requiring `> 1.2x` speedup, rerun `python studio.py tts --project PROJECT/plan.json` (or pass `--direction "Fast, crisp North Indian Hindi horror storyteller, rapid steady delivery, no pauses"`); `studio.py tts` archives stale WAVs safely in `narration/_backups/` and regenerates matching audio automatically—never delete files manually or run `write_file` on approved scenes.
-4. **Final Edit & Delivery:**
+   - Generates whole-script Hindi voiceover in Google AI Studio using the locked single voice `Riko` (never speeding up audio), skipping `"native"` clips that carry real speech and `"ambient"` SFX-only beats so native lip-sync speech is preserved intact.
+4. **Final Edit & Delivery (`studio.py edit`):**
    - `python studio.py ready --project PROJECT/plan.json`
-   - `python studio.py edit --project PROJECT/plan.json` (assembles intro + selected clips + speech; no captions, music, or speedups).
-   - Verify `delivery.json` `video_path` exists and deliver the MP4 to the bound Telegram owner with a short caption (optionally include the Step 4 YouTube titles/SEO/thumbnail prompts from `prompts/masterclass-workflow.md` afterwards if requested).
+   - `python studio.py edit --project PROJECT/plan.json`
+   - Never speeds up voiceover (`1.0x`) or video (`fps` untouched), leaves spoken audio continuous without internal slicing whenever it fits, trims only excess trailing silence/clip tail, and composites any onboarded intro (`studio.py intro`) and proportional bottom-right channel logo (`studio.py logo`: `h=76`, `right=72`, `bottom=75` at `1280x720`). Deliver final MP4 from `delivery.json` to Telegram.
 
-## 3. Telegram & blocker rules
+## 3. Onboarding, login & blockers
 
-- `runtime/run_lifecycle.py` + `runtime/intake_callbacks.py` handle the session-start notification and initial Duration / Own Script buttons; `studio.py flow`, `studio.py vibes`, `studio.py tts`, `studio.py edit`, and `studio/gallery.py` send their own live updating progress counters and image completion/approval buttons. Never duplicate those updates with chatty messages.
-- Send ONLY clickable story options (`runtime/notifications.py options`), storyboard stage start (`runtime/notifications.py stage --name storyboard`), final MP4 delivery, or a concise real blocker (`python runtime/notifications.py error ...`) when login/verification/credits require the owner.
-- If the owner needs a visible interactive Chrome window on Windows to log into Flow/Vibes/AI Studio, instruct them to run `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py login` (or `studio.py login --profile-dir .local/chrome-profile-2` to add a second Vibes Chrome account) in PowerShell (stopping any running automation browser first).
-- Never patch `state.json`, `submission-queue.json`, or runtime code, and never re-submit an item whose queue status is already `submitting` (`phase='prepared'`).
+- When setting up an intro during onboarding (`studio.py intro --file <path>`), always ask for the channel logo as well (`studio.py logo --file <path>`), or skip either explicitly via `studio.py setup --skip-intro --skip-logo`.
+
+- ChatGPT (`https://chatgpt.com/`) must be signed in inside `.local/chrome-profile`. To open visible stock Chrome to log into ChatGPT, Flow, Vibes, and Google AI Studio together (or `--chatgpt-only`), instruct the user to run `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py login` in PowerShell.
+- Never bypass login/CAPTCHAs or patch `state.json` manually; report real blockers concisely via `python runtime/notifications.py error ...`.

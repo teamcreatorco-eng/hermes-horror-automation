@@ -123,28 +123,97 @@ async def route(adapter,event):
         if file.exists():
             ctrl=c.read(file)
             if ctrl.get('status')=='awaiting_intake' and ctrl.get('intake_card_sent') and not ctrl.get('followup_dispatched'):
+                from runtime import intake_callbacks
+
+                raw_reply = str(event.text)
+                bot_token = creds.get('TELEGRAM_BOT_TOKEN', '').strip()
+                has_tg = bool(bot_token and ':' in bot_token)
+                awaiting_provider = ctrl.get('pending_intake_kind') in ('duration', 'script', 'text') and ctrl.get('intake_mode') != 'awaiting_script'
+
+                if awaiting_provider:
+                    low = raw_reply.casefold()
+                    chosen = 'pavo' if any(tok in low for tok in ('pavo', 'agnes', 'flash', '2k', 'upscal')) else 'vibes'
+                    with lock(c.LOCAL/'run-control-lock'):
+                        ctrl = c.read(file) if file.exists() else {}
+                        still_open = (ctrl.get('status')=='awaiting_intake' and ctrl.get('intake_card_sent') and not ctrl.get('followup_dispatched'))
+                        if still_open:
+                            ctrl['followup_dispatched'] = True
+                            ctrl['video_provider'] = chosen
+                            pkind = ctrl.get('pending_intake_kind')
+                            save(file, ctrl)
+                        else:
+                            pkind = None
+                    if pkind:
+                        intake_callbacks.clear_pending_markup(ctrl.get('intake_message_id'))
+                        intake_callbacks.clear_pending_markup(ctrl.get('provider_message_id'))
+                        if pkind == 'duration':
+                            _, wrapped = intake_callbacks._build_followup_prompt(ctrl['id'], 'd', str(ctrl.get('pending_duration') or '120'), video_provider=chosen)
+                        elif pkind == 'script':
+                            _, wrapped = intake_callbacks._build_followup_prompt(ctrl['id'], 's', str(ctrl.get('pending_supplied_script') or ''), video_provider=chosen)
+                        else:
+                            wrapped = (f'[Fresh generation request {ctrl["id"]}]\n'
+                                       f'Owner replied below with video generator = {chosen}. Keep using request id {ctrl["id"]} with studio.py new --video-provider {chosen} --request-id {ctrl["id"]}. '
+                                       'Original owner reply: ' + str(ctrl.get('pending_user_reply') or raw_reply))
+                        followup = replace(event, text=wrapped)
+                        _forwarded.add(id(followup))
+                        try: await adapter.handle_message(followup)
+                        finally: _forwarded.discard(id(followup))
+                        return True
+
+                is_script=(ctrl.get('intake_mode')=='awaiting_script' or '\n' in raw_reply or len(raw_reply)>120)
+                if has_tg:
+                    prompted = False
+                    with lock(c.LOCAL/'run-control-lock'):
+                        ctrl = c.read(file) if file.exists() else {}
+                        still_open = (ctrl.get('status')=='awaiting_intake' and ctrl.get('intake_card_sent') and not ctrl.get('followup_dispatched'))
+                        if still_open:
+                            if is_script:
+                                ctrl['pending_intake_kind'] = 'script'
+                                ctrl['pending_supplied_script'] = raw_reply
+                            else:
+                                ctrl['pending_intake_kind'] = 'text'
+                                ctrl['pending_user_reply'] = raw_reply
+                            save(file, ctrl)
+                            prompted = True
+                    if prompted:
+                        intake_callbacks.clear_pending_markup(ctrl.get('intake_message_id'))
+                        card_msg = 'Script received. Choose which video generator to use:' if is_script else 'Choose which video generator to use:'
+                        sent_card = None
+                        try:
+                            sent_card = intake_callbacks.send_provider_card(ctrl['id'], card_msg)
+                        except Exception:
+                            sent_card = None
+                        if sent_card:
+                            return True
+
+                pending=False
                 with lock(c.LOCAL/'run-control-lock'):
                     ctrl=c.read(file) if file.exists() else {}
-                    pending=(ctrl.get('status')=='awaiting_intake' and ctrl.get('intake_card_sent') and not ctrl.get('followup_dispatched'))
-                    if pending:
+                    still_open=(ctrl.get('status')=='awaiting_intake' and ctrl.get('intake_card_sent') and not ctrl.get('followup_dispatched'))
+                    if still_open:
                         ctrl['followup_dispatched']=True
+                        ctrl['video_provider']='vibes'
+                        if is_script:
+                            ctrl['intake_mode']='script:vibes'
+                            ctrl['pending_intake_kind']='script'
+                            ctrl['pending_supplied_script']=raw_reply
                         save(file,ctrl)
+                        pending=True
                 if pending:
-                    from runtime import intake_callbacks
                     intake_callbacks.clear_pending_markup(ctrl.get('intake_message_id'))
-                    is_script=ctrl.get('intake_mode')=='awaiting_script' or '\n' in str(event.text) or len(str(event.text))>120
-                    mode_hint='Owner pasted their OWN SCRIPT below. Preserve every line verbatim with studio.py new --source supplied' if is_script else 'Owner replied below'
+                    intake_callbacks.clear_pending_markup(ctrl.get('provider_message_id'))
                     if is_script:
-                        bot_token=creds.get('TELEGRAM_BOT_TOKEN','').strip()
-                        if bot_token and ':' in bot_token:
+                        if has_tg:
                             try:
                                 from runtime.telegram_api import Telegram
-                                Telegram(bot_token).call('sendMessage',{'chat_id':owner,'text':'Script received. Generating a storyboard...'})
+                                Telegram(bot_token).call('sendMessage',{'chat_id':owner,'text':'Script received. Generating a storyboard via Vibes.ai...'})
                             except Exception:pass
-                    wrapped=(f'[Fresh generation request {ctrl["id"]}]\n'
-                             f'{mode_hint}. Keep using request id {ctrl["id"]} with studio.py new --request-id {ctrl["id"]}. '
-                             'If new story options are needed, use runtime/notifications.py options so clickable Option 1 / Option 2 buttons appear; do not ask extra text questions.\n'
-                             'Original owner reply: '+event.text)
+                        _,wrapped=intake_callbacks._build_followup_prompt(ctrl['id'],'s',raw_reply,video_provider='vibes')
+                    else:
+                        wrapped=(f'[Fresh generation request {ctrl["id"]}]\n'
+                                 f'Owner replied below. Keep using request id {ctrl["id"]} with studio.py new --video-provider vibes --request-id {ctrl["id"]}. '
+                                 'If new story options are needed, use runtime/notifications.py options so clickable Option 1 / Option 2 buttons appear; do not ask extra text questions.\n'
+                                 'Original owner reply: '+event.text)
                     followup=replace(event,text=wrapped)
                     _forwarded.add(id(followup))
                     try:await adapter.handle_message(followup)
@@ -155,6 +224,18 @@ async def route(adapter,event):
         file=control_file();state=c.read(file) if file.exists() else {}
         if state.get('status')=='paused' and state.get('paused_project'):
             paused=Path(state['paused_project']);resume_project(paused if paused.is_absolute() else c.ROOT/paused)
+            state=c.read(file) if file.exists() else state
+        active_proj=state.get('active_project') if state.get('status')=='active' else ''
+        if active_proj:
+            try:
+                event.text=(
+                    f'{event.text}\n'
+                    f'[Resume context: active project is {active_proj}. '
+                    'Always re-check live state first with `studio.py status --project` rather than relying on prior failed chat turns, '
+                    'then execute the current next stage (`video` -> `tts` -> `edit`).]'
+                )
+            except Exception:
+                pass
         return False  # Continue remains ordinary user input; fresh intake never resumes history.
     incoming_id=event.message_id or getattr(source,'message_id',None) or uuid.uuid4().hex
     message_id=str(source.chat_id)+':'+str(incoming_id)
@@ -179,8 +260,9 @@ async def route(adapter,event):
                 pass
         text=(f'[Fresh generation request {record["id"]}]\n'
               'The owner requested a completely new generation. The previous project is preserved and inactive. '
-              'Start new-script intake using the original request below. If offering 2 story options, ALWAYS call runtime/notifications.py options so clickable Option 1 & Option 2 buttons appear. '
-              'Before drafting scenes, announce "Generating a storyboard..." via runtime/notifications.py stage --project PROJECT/plan.json --name storyboard. '
+              'Start new-script intake using the original request below. For scratch stories, use the ChatGPT + Flow Agent workflow: '
+              'studio.py new --workflow chatgpt, then studio.py chatgpt-ideas --project PROJECT/plan.json (which sends clickable Idea buttons). '
+              'Before building the story/prompts after an idea is chosen, announce "Generating a storyboard..." via runtime/notifications.py stage --project PROJECT/plan.json --name storyboard. '
               'Use a distinct studio project folder and fresh provider projects; do not resume any previous plan, script, queue or gallery. '
               f'When creating the project, pass --request-id {record["id"]} to studio.py new; a superseded request must not activate a project. '
               'Keep saved browser, voice and intro preferences.\nOriginal owner request: '+event.text)

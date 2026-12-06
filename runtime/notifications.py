@@ -156,16 +156,34 @@ def notify_options(project,*,option1_title=None,option1_text=None,option2_title=
     return intake_callbacks.send_story_options_card(path,t1,b1,t2,b2)
 
 
+def notify_ideas(project):
+    """Send 3–4 ChatGPT story ideas with clickable Pick Idea buttons."""
+    path,plan,_=c.project(project)
+    from runtime.run_lifecycle import require_active
+    require_active(path)
+    ideas=plan.get('script_options') or []
+    c.need(isinstance(ideas,list) and len(ideas)>=2,'Populate plan.script_options before sending ideas')
+    from runtime import intake_callbacks
+    return intake_callbacks.send_story_ideas_card(path,ideas,category=str(plan.get('category') or ''))
+
+
 def notify(kind, *, project=None, stage=None, name=None, text=None,
            option1_title=None, option1_text=None, option2_title=None, option2_text=None,
            message=None, fix=None):
     if kind=='stage':
         c.need(project,'Stage notice requires --project')
         return stage_notice(project,name,text=text)
+    if kind=='ideas':
+        c.need(project,'Ideas menu requires --project')
+        return notify_ideas(project)
     if kind=='options':
         c.need(project,'Options menu requires --project')
         return notify_options(project,option1_title=option1_title,option1_text=option1_text,
                               option2_title=option2_title,option2_text=option2_text)
+    if kind=='vibes-reset':
+        c.need(project,'Vibes reset menu requires --project')
+        from runtime import intake_callbacks
+        return intake_callbacks.send_vibes_reset_card(project,reason=text or '')
     if project:
         path,plan,state=c.project(project)
         from runtime.run_lifecycle import require_active
@@ -215,7 +233,7 @@ def notify(kind, *, project=None, stage=None, name=None, text=None,
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('kind',choices=['milestone','error','stage','options']);parser.add_argument('--project')
+    parser.add_argument('kind',choices=['milestone','error','stage','options','ideas','vibes-reset']);parser.add_argument('--project')
     parser.add_argument('--stage',choices=['videos','audio'])
     parser.add_argument('--name',choices=['storyboard','images','videos','audio','edit'])
     parser.add_argument('--text')

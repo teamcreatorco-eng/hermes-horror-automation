@@ -326,6 +326,77 @@ class TTSRunnerTests(unittest.TestCase):
             finally:
                 browser.close()
 
+    def test_aistudio_downloads_full_wav_via_download_button_when_audio_stays_tiny_stream_chunk(self):
+        target = self.root / "downloaded-via-button.wav"
+        short_wav_js = list(valid_wav_bytes(samples=720))   # 0.03s streaming placeholder header
+        full_wav_js = list(valid_wav_bytes(samples=12000))  # 0.50s complete downloadable WAV
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+            try:
+                context = browser.new_context(accept_downloads=True)
+                page = context.new_page()
+                page.set_content(
+                    f"""<!doctype html><html><body>
+                    <textarea aria-label="Style instructions"></textarea>
+                    <textarea aria-label="Text"></textarea>
+                    <button id="run" onclick="startGen()">Run</button>
+                    <audio src="null"></audio>
+                    <button id="dl" aria-label="Download" style="display:none" onclick="dlNow()">download</button>
+                    <script>
+                    function makeUrl(arr) {{
+                        return URL.createObjectURL(new Blob([new Uint8Array(arr)], {{type: 'audio/wav'}}));
+                    }}
+                    function startGen() {{
+                        const btn = document.getElementById('run');
+                        const aud = document.querySelector('audio');
+                        const dl = document.getElementById('dl');
+                        btn.innerText = 'Stop';
+                        setTimeout(() => {{ aud.src = makeUrl({json.dumps(short_wav_js)}); }}, 60);
+                        setTimeout(() => {{ btn.innerText = 'Run'; dl.style.display = 'inline-block'; }}, 150);
+                    }}
+                    function dlNow() {{
+                        const a = document.createElement('a');
+                        a.href = makeUrl({json.dumps(full_wav_js)});
+                        a.download = 'Generated Audio.wav';
+                        document.body.appendChild(a);
+                        a.click();
+                        a.remove();
+                    }}
+                    </script></body></html>"""
+                )
+                out = tts_runner.generate_narration(
+                    page, "मीरा ने दरवाज़ा खोला।", "Calm storyteller", target, attempt_timeout_ms=6000, poll_ms=80
+                )
+                self.assertEqual(target, out)
+                _, _, dur = c.media(target, "audio")
+                self.assertGreaterEqual(dur, 0.45)
+            finally:
+                browser.close()
+
+    def test_wav_duration_uses_sample_rate_and_block_align_over_inflated_byte_rate(self):
+        samples = 12000  # 0.50s at 24kHz mono 16-bit
+        data_size = samples * 2
+        header = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF",
+            36 + data_size,
+            b"WAVE",
+            b"fmt ",
+            16,
+            1,
+            1,
+            24000,
+            96000,  # Inflated byte_rate matching live Google AI Studio output
+            2,
+            16,
+            b"data",
+            data_size,
+        )
+        raw = header + (b"\x00\x01" * samples)
+        dur = tts_runner._wav_duration_seconds(raw)
+        self.assertIsNotNone(dur)
+        self.assertAlmostEqual(0.50, dur, places=3)
+
     def test_run_tts_ignores_truncated_cached_wav_and_regenerates(self):
         proj = self.root / "projects/trunc-story/plan.json"
         proj.parent.mkdir(parents=True)
@@ -505,6 +576,401 @@ class TTSRunnerTests(unittest.TestCase):
         wav.write_bytes(valid_wav_bytes(samples=12200))
         with self.assertRaisesRegex(RuntimeError, "Narration audio changed since generation"):
             tts_runner.run_tts(proj, voice_name="Riko")
+
+    def test_full_script_tts_generates_single_block_splits_at_pauses_and_respects_target_seconds(self):
+        proj = self.root / "projects/full-block/plan.json"
+        (proj.parent / "narration").mkdir(parents=True)
+        p = plan(shots=3)
+        state = {}
+        c.accept_plan(p, state, "option-a")
+        c.save(proj, p)
+        c.save(proj.with_name("state.json"), state)
+        c.save(proj.with_name("narrator-voice.json"), {"voice_name": "Riko"})
+
+        seen_calls = []
+
+        def fake_generate(_page, text, direction, target):
+            seen_calls.append((text, direction, Path(target)))
+            # Build 3 distinct speech segments separated by clean 0.35s silence pauses.
+            editor.ff([
+                "-v", "error",
+                "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=24000:duration=0.80",
+                "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=0.35",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=24000:duration=0.90",
+                "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=0.35",
+                "-f", "lavfi", "-i", "sine=frequency=520:sample_rate=24000:duration=0.80",
+                "-filter_complex", "[0:a][1:a][2:a][3:a][4:a]concat=n=5:v=0:a=1[out]",
+                "-map", "[out]", "-c:a", "pcm_s16le", str(target),
+            ])
+            return Path(target)
+
+        fake_page = unittest.mock.MagicMock()
+        fake_page.url = "https://aistudio.google.com/generate-speech"
+        cm = unittest.mock.MagicMock()
+        cm.__enter__.return_value = (unittest.mock.MagicMock(), self.root / "dl")
+        cm.__exit__.return_value = False
+
+        with patch("runtime.tts_runner.open_session", return_value=cm), \
+             patch("runtime.tts_runner.select_page", return_value=fake_page), \
+             patch("runtime.tts_runner._open_aistudio_composer"), \
+             patch("runtime.tts_runner._wait_for_ready_input"), \
+             patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
+             patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
+             patch("runtime.tts_runner.generate_narration", side_effect=fake_generate):
+            res = tts_runner.run_tts(proj, voice_name="Riko", target_seconds=15.0)
+
+        self.assertEqual(3, res["narrated_scenes"])
+        self.assertEqual(1, len(seen_calls))  # Whole 3-line script generated in ONE AI Studio call.
+        sent_text, sent_dir, _ = seen_calls[0]
+        self.assertIn("\n\n", sent_text)
+        for row in p["script"]:
+            self.assertIn(row["text"], sent_text)
+        self.assertIn("15 seconds", sent_dir)
+        self.assertNotIn("brisk", sent_dir.lower())
+        for n in (1, 2, 3):
+            out_wav = proj.parent / f"narration/narration-{n:04}.wav"
+            self.assertTrue(out_wav.is_file())
+            _, _, dur = c.media(out_wav, "audio")
+            self.assertGreaterEqual(dur, 0.70)
+            self.assertLessEqual(dur, 1.45)
+
+        # --force archives existing WAVs and regenerates cleanly.
+        with patch("runtime.tts_runner.open_session", return_value=cm), \
+             patch("runtime.tts_runner.select_page", return_value=fake_page), \
+             patch("runtime.tts_runner._open_aistudio_composer"), \
+             patch("runtime.tts_runner._wait_for_ready_input"), \
+             patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
+             patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
+             patch("runtime.tts_runner.generate_narration", side_effect=fake_generate):
+            tts_runner.run_tts(proj, voice_name="Riko", target_seconds=15.0, force=True)
+        self.assertEqual(2, len(seen_calls))
+        self.assertGreaterEqual(len(list((proj.parent / "narration/_backups").glob("*.wav"))), 3)
+
+    def test_from_audio_splits_past_26s_at_wide_paragraph_pauses_over_short_dips(self):
+        proj = self.root / "projects/from-audio-30s/plan.json"
+        proj.parent.mkdir(parents=True)
+        p = plan(shots=2)
+        p["script"][0]["text"] = "दादाजी ने बहुत देर तक अंधेरे रास्ते और पुराने बरगद की हिलती हुई डरावनी छायाओं की पूरी कहानी धीरे-धीरे सुनाई।" * 3
+        p["script"][1]["text"] = "सब शांत था।"
+        if p.get("script_options"):
+            p["script_options"][0]["text"] = f"{p['script'][0]['text']} {p['script'][1]['text']}"
+        state = {}
+        c.accept_plan(p, state, "option-a")
+        c.save(proj, p)
+        c.save(proj.with_name("state.json"), state)
+        c.save(proj.with_name("narrator-voice.json"), {"voice_name": "Riko"})
+
+        full_wav = self.root / "supplied-30s.wav"
+        # Scene 1: 12.0s speech + short 0.25s comma dip + 14.0s speech (~26.25s), THEN 0.85s real pause, THEN Scene 2 (3.5s) past 27s.
+        editor.ff([
+            "-v", "error",
+            "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=24000:duration=12.00",
+            "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=0.25",
+            "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=24000:duration=14.00",
+            "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=0.85",
+            "-f", "lavfi", "-i", "sine=frequency=520:sample_rate=24000:duration=3.50",
+            "-filter_complex", "[0:a][1:a][2:a][3:a][4:a]concat=n=5:v=0:a=1[out]",
+            "-map", "[out]", "-c:a", "pcm_s16le", str(full_wav),
+        ])
+
+        with patch("runtime.tts_runner.open_session") as mock_open:
+            res = tts_runner.run_tts(proj, voice_name="Riko", from_audio=full_wav)
+        mock_open.assert_not_called()
+        self.assertEqual(2, res["narrated_scenes"])
+        _, _, d1 = c.media(proj.parent / "narration/narration-0001.wav", "audio")
+        _, _, d2 = c.media(proj.parent / "narration/narration-0002.wav", "audio")
+        # Scene 2 cleanly captures the segment starting after 26.67s (~3.5s) instead of writing an empty 78-byte WAV.
+        self.assertGreater(d1, 20.0)
+        self.assertGreater(d2, 3.0)
+
+    def test_compact_excess_pauses_rescues_paused_take_without_regeneration(self):
+        proj = self.root / "projects/pause-compact/plan.json"
+        (proj.parent / "videos").mkdir(parents=True)
+        (proj.parent / "narration").mkdir(parents=True)
+        p = plan(shots=1)
+        state = {}
+        c.accept_plan(p, state, "option-a")
+        vid = proj.parent / "videos/scene-001.mp4"
+        editor.ff(["-v", "error", "-f", "lavfi", "-i", "color=c=black:s=640x360:r=24:d=2.60", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vid)])
+        vid_sha = c.digest(vid)
+        state["selections"] = {"1": {"file": "videos/scene-001.mp4", "sha256": vid_sha, "batch": "b1", "take": 1}}
+        c.save(proj, p)
+        c.save(proj.with_name("state.json"), state)
+        c.save(proj.with_name("narrator-voice.json"), {"voice_name": "Riko"})
+
+        fake_page = unittest.mock.MagicMock()
+        fake_page.url = "https://aistudio.google.com/generate-speech"
+        cm = unittest.mock.MagicMock()
+        cm.__enter__.return_value = (unittest.mock.MagicMock(), self.root / "dl")
+        cm.__exit__.return_value = False
+        gen_calls = []
+
+        def fake_generate(_page, _text, _dir, target):
+            gen_calls.append(Path(target))
+            # 9 x 0.25s speech tones (2.25s total speech -> 1.05x on 2.2s video) separated by 8 x 0.13s gaps (1.04s < 0.15s clean_speech min_silence, raw 3.29s -> 1.54x fail).
+            inputs = []
+            parts = []
+            idx = 0
+            for k in range(9):
+                inputs.extend(["-f", "lavfi", "-i", f"sine=frequency={330 + 20 * k}:sample_rate=24000:duration=0.25"])
+                parts.append(f"[{idx}:a]")
+                idx += 1
+                if k < 8:
+                    inputs.extend(["-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=0.13"])
+                    parts.append(f"[{idx}:a]")
+                    idx += 1
+            editor.ff([
+                "-v", "error", *inputs,
+                "-filter_complex", "".join(parts) + f"concat=n={idx}:v=0:a=1[out]",
+                "-map", "[out]", "-c:a", "pcm_s16le", str(target),
+            ])
+            return Path(target)
+
+        with patch("runtime.tts_runner.open_session", return_value=cm), \
+             patch("runtime.tts_runner.select_page", return_value=fake_page), \
+             patch("runtime.tts_runner._open_aistudio_composer"), \
+             patch("runtime.tts_runner._wait_for_ready_input"), \
+             patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
+             patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
+             patch("runtime.tts_runner.generate_narration", side_effect=fake_generate):
+            tts_runner.run_tts(proj, voice_name="Riko")
+
+        # Rescued in a single generation call by lossless pause compaction.
+        self.assertEqual(1, len(gen_calls))
+        _, _, dur = c.media(proj.parent / "narration/narration-0001.wav", "audio")
+        self.assertLess(dur, 2.75)
+
+    def test_silent_native_vibes_clip_gets_tts_fallback_in_ready_and_editor(self):
+        proj = self.root / "projects/silent-native/plan.json"
+        (proj.parent / "assets").mkdir(parents=True)
+        (proj.parent / "videos").mkdir(parents=True)
+        p = plan(shots=1)
+        p["script"][0]["speaker"] = "CHAR-01-MEERA"
+        p["scenes"][0]["audio_mode"] = "native"
+        state = {}
+        c.accept_plan(p, state, "option-a")
+        p_hash = c.plan_hash(p)
+
+        png_bytes = b"\x89PNG\r\n\x1a\n"
+        # Create valid minimal assets via ffmpeg
+        char_img = proj.parent / "assets/char.png"
+        bg_img = proj.parent / "assets/bg.png"
+        open_img = proj.parent / "assets/open.png"
+        for im in (char_img, bg_img, open_img):
+            editor.ff(["-v", "error", "-f", "lavfi", "-i", "color=c=black:s=1280x720:d=0.1", "-frames:v", "1", str(im)])
+        for aid, src_im in (("CHAR-01-MEERA", char_img), ("BG-01-ROOM", bg_img), ("opening-001", open_img)):
+            it = c.import_file(proj, src_im, "assets", aid)
+            it["plan_sha256"] = p_hash
+            state.setdefault("assets", {})[aid] = it
+        c.save(proj, p)
+        state["gallery"] = {"id": "gal-1", "status": "continued", "at": c.now()}
+
+        vid = proj.parent / "videos/scene-001-silent.mp4"
+        editor.ff(["-v", "error", "-f", "lavfi", "-i", "color=c=black:s=1280x720:r=24:d=2.4", "-c:v", "libx264", "-profile:v", "high", "-level:v", "3.1", "-pix_fmt", "yuv420p", str(vid)])
+        inp = c.input_fingerprint(proj, p, state, 1)
+        rev = {str(i): {"url": f"https://vibes.ai/u/{i}", "verdict": "pass" if i == 1 else "reject", "reviewed_by": "agent", "full_playback": True, "observations": {"start": "ok", "middle": "ok", "end": "ok", "motion": "ok", "speech": "ok", "continuity": "ok"}, "native_sync_verified": True, "speech_only_verified": True, "input_sha256": inp, "plan_sha256": p_hash, "at": c.now()} for i in range(1, 5)}
+        state["reviews"] = {"1": {"b1": rev}}
+        v_item = c.import_file(proj, vid, "videos", "scene-001-take-1")
+        v_item.update(batch="b1", take=1, provider="vibes", source_url="https://vibes.ai/u/1", review_sha256=c.plan_hash(rev["1"]), plan_sha256=p_hash)
+        state["selections"] = {"1": v_item}
+        c.save(proj.with_name("state.json"), state)
+        c.save(proj.with_name("narrator-voice.json"), {"voice_name": "Riko"})
+
+        fake_page = unittest.mock.MagicMock()
+        fake_page.url = "https://aistudio.google.com/generate-speech"
+        cm = unittest.mock.MagicMock()
+        cm.__enter__.return_value = (unittest.mock.MagicMock(), self.root / "dl")
+        cm.__exit__.return_value = False
+
+        def fake_generate(_page, _text, _dir, target):
+            Path(target).parent.mkdir(parents=True, exist_ok=True)
+            editor.ff(["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=24000:duration=1.2", "-c:a", "pcm_s16le", str(target)])
+            return Path(target)
+
+        with patch("runtime.tts_runner.open_session", return_value=cm), \
+             patch("runtime.tts_runner.select_page", return_value=fake_page), \
+             patch("runtime.tts_runner._open_aistudio_composer"), \
+             patch("runtime.tts_runner._wait_for_ready_input"), \
+             patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
+             patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
+             patch("runtime.tts_runner.generate_narration", side_effect=fake_generate):
+            res = tts_runner.run_tts(proj, voice_name="Riko")
+
+        self.assertEqual(1, res["narrated_scenes"])
+        _, p_loaded, s_loaded = c.project(proj)
+        c.save(c.LOCAL / "config.json", {"preferences": {"skip_intro": True}, "browser": {"flow": {"observed_at": c.now()}, "vibes": {"observed_at": c.now()}}})
+        with patch("studio.core.onboarding_errors", return_value=[]), \
+             patch("studio.gallery.require_continue", return_value=None):
+            self.assertTrue(c.ready(proj, p_loaded, s_loaded))
+            delivery = editor.render(proj, p_loaded, s_loaded)
+        report = c.read(delivery["edit_report"])
+        self.assertEqual("native-tts-fallback", report["scenes"][0]["mode"])
+        self.assertEqual(1, report["scenes"][0]["tempo_multiplier"])
+        self.assertTrue(Path(delivery["video_path"]).is_file())
+
+    def test_clean_speech_never_speeds_up_voice_velocity(self):
+        # Strictly forbid >1.0x audio tempo speedup even when audio is only ~1.08x longer than the clip.
+        src = self.root / "slightly-long.wav"
+        out = self.root / "out.wav"
+        editor.ff(["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=24000:duration=2.35", "-c:a", "pcm_s16le", str(src)])
+        with self.assertRaisesRegex(ValueError, "1\\.0x natural velocity"):
+            editor.clean_speech(src, out, 2.20, trim_to_speech=True)
+        with self.assertRaisesRegex(ValueError, "1\\.0x natural velocity"):
+            editor.clean_speech(src, out, 2.20, trim_to_speech=False)
+
+        fit_wav = self.root / "fits-1x.wav"
+        editor.ff(["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=24000:duration=1.90", "-c:a", "pcm_s16le", str(fit_wav)])
+        res = editor.clean_speech(fit_wav, out, 2.20, trim_to_speech=True)
+        self.assertEqual(1.0, res["tempo_multiplier"])
+
+        # Tight natural speech (~0.04s below clip length) must fit cleanly at 1.0x instead of falsely rejecting,
+        # while truly oversized speech on >=4s clips must reject rather than silently truncating words via atrim.
+        tight_wav = self.root / "tight-fits-1x.wav"
+        editor.ff(["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=24000:duration=5.16", "-c:a", "pcm_s16le", str(tight_wav)])
+        res_tight_trim = editor.clean_speech(tight_wav, out, 5.208, trim_to_speech=True)
+        res_tight_full = editor.clean_speech(tight_wav, out, 5.208, trim_to_speech=False)
+        self.assertEqual(1.0, res_tight_trim["tempo_multiplier"])
+        self.assertEqual(1.0, res_tight_full["tempo_multiplier"])
+
+        over_5s_wav = self.root / "over-5s-clip.wav"
+        editor.ff(["-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=24000:duration=5.55", "-c:a", "pcm_s16le", str(over_5s_wav)])
+        with self.assertRaisesRegex(ValueError, "1\\.0x natural velocity"):
+            editor.clean_speech(over_5s_wav, out, 5.208, trim_to_speech=True)
+
+    def test_whole_script_single_go_joins_narrator_and_silent_native_scenes(self):
+        proj = self.root / "projects/single-go-native/plan.json"
+        (proj.parent / "narration").mkdir(parents=True)
+        (proj.parent / "videos").mkdir(parents=True)
+        p = plan(shots=3)
+        # Scene 1: vo (NARRATOR), Scene 2: silent native (CHAR-01-MEERA), Scene 3: vo (NARRATOR).
+        p["scenes"][1]["audio_mode"] = "native"
+        p["script"][1]["speaker"] = "CHAR-01-MEERA"
+        if p.get("script_options"):
+            p["script_options"][0]["lines"] = list(p["script"])
+        state = {}
+        c.accept_plan(p, state, "option-a")
+        p_hash = c.plan_hash(p)
+        silent_vid = proj.parent / "videos/scene-002-silent.mp4"
+        editor.ff(["-v", "error", "-f", "lavfi", "-i", "color=c=black:s=1280x720:r=24:d=3.0", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(silent_vid)])
+        v_item = c.import_file(proj, silent_vid, "videos", "scene-002-take-1")
+        v_item.update(batch="b1", take=1, provider="vibes", source_url="https://vibes.ai/u/2", plan_sha256=p_hash)
+        state["selections"] = {"2": v_item}
+        c.save(proj, p)
+        c.save(proj.with_name("state.json"), state)
+        c.save(proj.with_name("narrator-voice.json"), {"voice_name": "Riko"})
+
+        seen_calls = []
+
+        def fake_generate(_page, text, direction, target):
+            seen_calls.append((text, direction, Path(target)))
+            editor.ff([
+                "-v", "error",
+                "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=24000:duration=0.80",
+                "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=0.35",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=24000:duration=0.80",
+                "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=0.35",
+                "-f", "lavfi", "-i", "sine=frequency=520:sample_rate=24000:duration=0.80",
+                "-filter_complex", "[0:a][1:a][2:a][3:a][4:a]concat=n=5:v=0:a=1[out]",
+                "-map", "[out]", "-c:a", "pcm_s16le", str(target),
+            ])
+            return Path(target)
+
+        fake_page = unittest.mock.MagicMock()
+        fake_page.url = "https://aistudio.google.com/generate-speech"
+        cm = unittest.mock.MagicMock()
+        cm.__enter__.return_value = (unittest.mock.MagicMock(), self.root / "dl")
+        cm.__exit__.return_value = False
+
+        with patch("runtime.tts_runner.open_session", return_value=cm), \
+             patch("runtime.tts_runner.select_page", return_value=fake_page), \
+             patch("runtime.tts_runner._open_aistudio_composer"), \
+             patch("runtime.tts_runner._wait_for_ready_input"), \
+             patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
+             patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
+             patch("runtime.tts_runner.generate_narration", side_effect=fake_generate):
+            res = tts_runner.run_tts(proj, voice_name="Riko")
+
+        self.assertEqual(3, res["narrated_scenes"])
+        self.assertEqual(1, len(seen_calls))
+        for row in p["script"]:
+            self.assertIn(row["text"], seen_calls[0][0])
+
+    def test_whole_script_retries_full_block_before_individual_fallback(self):
+        proj = self.root / "projects/full-retry/plan.json"
+        (proj.parent / "narration").mkdir(parents=True)
+        (proj.parent / "videos").mkdir(parents=True)
+        p = plan(shots=2)
+        state = {}
+        c.accept_plan(p, state, "option-a")
+        p_hash = c.plan_hash(p)
+        state["selections"] = {}
+        for idx in (1, 2):
+            vid = proj.parent / f"videos/scene-{idx:03}.mp4"
+            editor.ff(["-v", "error", "-f", "lavfi", "-i", "color=c=black:s=1280x720:r=24:d=3.0", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vid)])
+            item = c.import_file(proj, vid, "videos", f"scene-{idx:03}-take-1")
+            item.update(batch="b1", take=1, provider="vibes", source_url=f"https://vibes.ai/u/{idx}", plan_sha256=p_hash)
+            state["selections"][str(idx)] = item
+        c.save(proj, p)
+        c.save(proj.with_name("state.json"), state)
+        c.save(proj.with_name("narrator-voice.json"), {"voice_name": "Riko"})
+
+        seen_calls = []
+
+        def fake_generate(_page, text, direction, target):
+            seen_calls.append((text, direction))
+            seg_dur = "3.40" if len(seen_calls) == 1 else "1.80"
+            editor.ff([
+                "-v", "error",
+                "-f", "lavfi", "-i", f"sine=frequency=330:sample_rate=24000:duration={seg_dur}",
+                "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=0.40",
+                "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=24000:duration={seg_dur}",
+                "-filter_complex", "[0:a][1:a][2:a]concat=n=3:v=0:a=1[out]",
+                "-map", "[out]", "-c:a", "pcm_s16le", str(target),
+            ])
+            return Path(target)
+
+        fake_page = unittest.mock.MagicMock()
+        fake_page.url = "https://aistudio.google.com/generate-speech"
+        cm = unittest.mock.MagicMock()
+        cm.__enter__.return_value = (unittest.mock.MagicMock(), self.root / "dl")
+        cm.__exit__.return_value = False
+
+        with patch("runtime.tts_runner.open_session", return_value=cm), \
+             patch("runtime.tts_runner.select_page", return_value=fake_page), \
+             patch("runtime.tts_runner._open_aistudio_composer"), \
+             patch("runtime.tts_runner._wait_for_ready_input"), \
+             patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
+             patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
+             patch("runtime.tts_runner.generate_narration", side_effect=fake_generate):
+            res = tts_runner.run_tts(proj, voice_name="Riko")
+
+        self.assertEqual(2, res["narrated_scenes"])
+        self.assertEqual(2, len(seen_calls))  # Whole block retried ONCE together; no solo fallbacks.
+        for call_text, _ in seen_calls:
+            for row in p["script"]:
+                self.assertIn(row["text"], call_text)
+
+    def test_compact_excess_pauses_preserves_short_breaths_when_trimming_long_gaps_suffices(self):
+        wav = self.root / "breath-plus-tail.wav"
+        editor.ff([
+            "-v", "error",
+            "-f", "lavfi", "-i", "sine=frequency=360:sample_rate=24000:duration=0.80",
+            "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=0.18",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=24000:duration=0.80",
+            "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono:d=0.60",
+            "-filter_complex", "[0:a][1:a][2:a][3:a]concat=n=4:v=0:a=1[out]",
+            "-map", "[out]", "-c:a", "pcm_s16le", str(wav),
+        ])
+        changed = tts_runner._compact_excess_pauses(wav, 2.00)
+        self.assertTrue(changed)
+        _, _, dur = c.media(wav, "audio")
+        self.assertLessEqual(dur, 2.00)
+        self.assertGreaterEqual(dur, 1.74)  # 0.18s natural breath preserved intact!
+
+    def test_single_narrator_voice_riko_normalization_and_default(self):
+        self.assertEqual("Riko", tts_runner._normalize_requested_voice(None, "google-ai-studio"))
+        self.assertEqual("Riko", tts_runner._normalize_requested_voice("Rico", "google-ai-studio"))
+        self.assertEqual("Riko", tts_runner._normalize_requested_voice("riko", "google-ai-studio"))
 
 
 if __name__ == "__main__":

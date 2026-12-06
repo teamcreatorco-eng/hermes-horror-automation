@@ -1388,6 +1388,53 @@ class FlowRunnerTests(unittest.TestCase):
             self.assertEqual("verified-original", saved_state["assets"][key]["provenance"]["status"])
             self.assertTrue((self.proj.parent / saved_state["assets"][key]["file"]).is_file())
 
+    def test_verify_openings_regenerates_mismatched_location_tile_once(self):
+        from contextlib import contextmanager
+        from playwright.sync_api import sync_playwright
+
+        harness = FlowHarness(self.dl_dir)
+        base_url = harness.start()
+        self.addCleanup(harness.stop)
+        vision_calls = []
+
+        def fake_vision(prompt, images):
+            vision_calls.append((prompt, len(images)))
+            if len(vision_calls) == 1:
+                return {"pass": False, "reason": "Wrong home doorway instead of room."}
+            return {"pass": True, "reason": "Matches room setting and cast cleanly."}
+
+        @contextmanager
+        def fake_open_session(profile_dir=None, *, headless=False, download_dir=None):
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(channel="chrome", headless=True)
+                context = browser.new_context(accept_downloads=True)
+                try:
+                    yield context, Path(download_dir or self.dl_dir)
+                finally:
+                    context.close()
+                    browser.close()
+
+        with patch.object(selectors, "FLOW_URL", base_url), \
+             patch("runtime.flow_runner.open_session", fake_open_session), \
+             patch("runtime.notifications.LiveProgress.update"), \
+             patch("runtime.run_lifecycle.require_active"):
+            result = flow_runner.run_flow(
+                self.proj,
+                download_dir=self.dl_dir,
+                send_gallery=False,
+                timeout_seconds=15,
+                download_event_timeout_ms=2000,
+                submit_gap_seconds=0.02,
+                poll_seconds=0.05,
+                verify_openings=True,
+                vision_fn=fake_vision,
+            )
+
+        self.assertEqual(4, result["assets_ready"])
+        self.assertEqual(5, harness.submits)  # 2 refs + 2 openings + 1 auto-regenerated opening
+        compiled = c.read(self.proj.with_name("visual-prompts.json"))
+        self.assertIn("STRICT SETTING FIX:", compiled["images"]["opening-001"]["prompt"])
+
 
 if __name__ == "__main__":
     unittest.main()

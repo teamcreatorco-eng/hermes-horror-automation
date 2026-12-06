@@ -219,3 +219,75 @@ class VisualPromptsTests(unittest.TestCase):
         self.assertNotIn("sound of", m2)
         self.assertIn("lantern flame flickers", m1)
         self.assertIn("subtle ambient shadow movement", m2)
+
+    def test_structured_vibes_motion_sections_effects_and_neutral_grey_cleanup(self):
+        p = plan(shots=1)
+        p["characters"][0].update(
+            look_summary="Early-20s Indian woman in dark green cotton saree with silver nose stud",
+            reference_prompt=(
+                "Early-20s lean Indian woman, oval jawline, deep brown almond eyes, dark green cotton saree, "
+                "2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, plain white background."
+            ),
+        )
+        p["backgrounds"][0].update(
+            look_summary="Clay mud walls, sagging wooden beam, warm amber oil lamp in cool teal shadows",
+            empty_prompt=(
+                "Empty rustic village room at night, clay walls foreground, wooden bed midground, teal window rain, "
+                "2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, empty background, no people."
+            ),
+        )
+        p["scenes"][0].update(
+            opening="Meera stands at center doorway holding unlit brass lantern, relaxed closed mouth, warm amber light across her right shoulder.",
+            action="Meera slowly raises the brass lantern toward the dark hall beam.",
+            effects="Slanted rain streaks outside window, oil flame flicker on wall, loose cotton saree hem shifting gently.",
+            camera="Medium close-up from doorway; slow dolly push-in toward the lantern.",
+            ending="Lantern beam settles steadily on scratched wooden beam.",
+            motion_prompt="Slow steady arm raise with natural fabric weight and creeping camera approach.",
+        )
+        compiled = self._compile(p)
+
+        char_p = compiled["images"]["CHAR-01-MEERA"]["prompt"]
+        self.assertEqual(1, char_p.lower().count("2d semi-realistic cartoon illustration"))
+        self.assertNotIn("plain white background", char_p.lower())
+        self.assertIn("neutral grey studio background", char_p.lower())
+
+        bg_p = compiled["images"]["BG-01-ROOM"]["prompt"]
+        self.assertEqual(1, bg_p.lower().count("2d semi-realistic cartoon illustration"))
+        self.assertIn("Layered foreground, midground, and background depth", bg_p)
+
+        open_p = compiled["images"]["opening-001"]["prompt"]
+        self.assertIn("Clay mud walls", open_p)
+        self.assertIn("Early-20s Indian woman in dark green cotton saree", open_p)
+        self.assertIn("STATIC OPENING CAMERA: Medium close-up from doorway.", open_p)
+        self.assertNotIn("slow dolly push-in", open_p)
+
+        motion_p = compiled["motions"]["1"]["prompt"]
+        self.assertEqual("2", compiled.get("compiler_version"))
+        self.assertNotIn("### SYSTEM & ENVIRONMENT", motion_p)
+        self.assertNotIn("Indian folk-horror", motion_p)
+        self.assertNotIn("NEGATIVE RESTRICTIONS:", motion_p)
+        self.assertIn("2D semi-realistic cel-shaded cartoon illustration", motion_p)
+        self.assertIn("PHYSICS & EFFECTS: Slanted rain streaks outside window", motion_p)
+        self.assertIn("CAMERA: Medium close-up from doorway; slow dolly push-in toward the lantern.", motion_p)
+        self.assertIn("PERFORMANCE RULE:", motion_p)
+        self.assertIn("mouths calmly closed", motion_p.lower())
+        self.assertLess(len(motion_p), 720)
+        self.assertNotIn("CONTINUITY:", motion_p)
+        self.assertNotIn("SOUND CUES:", motion_p)
+        self.assertNotIn("--ar 16:9", motion_p)
+
+    def test_vibes_motion_sanitizes_camera_and_avoids_double_pale(self):
+        p = plan(shots=1)
+        p["scenes"][0].update(
+            action="Pale ghost child stands silently beside the hanging chain.",
+            camera="Locked medium wide shot, slow push-in toward the ghost child in the left corner.",
+            ending="Pale ghost child points slowly toward the floor.",
+            motion_prompt="Pale ghost child points gently toward floor, slow push-in.",
+        )
+        compiled = self._compile(p)
+        motion_p = compiled["motions"]["1"]["prompt"]
+        self.assertNotIn("ghost child", motion_p.lower())
+        self.assertNotIn("pale pale", motion_p.lower())
+        self.assertNotIn("hanging chain", motion_p.lower())
+        self.assertIn("pale floating figure", motion_p.lower())
+        self.assertIn("suspended brass fixture", motion_p.lower())

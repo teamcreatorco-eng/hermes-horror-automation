@@ -3,6 +3,7 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import struct
 import tempfile
@@ -19,7 +20,11 @@ from runtime.ui_actions import click_control, fill_control, find_first
 from runtime.vision_fallback import SelectorNotFoundError
 
 _MIN_SPEECH_DURATION_SECONDS = 0.25
-DEFAULT_VOICE_DIRECTION = "Tense, brisk, everyday conversational North Indian Hinglish horror storyteller, steady fluent pace, zero dead pauses"
+DEFAULT_VOICE_DIRECTION = (
+    "Calm, suspenseful, deep conversational North Indian Hinglish horror storyteller, "
+    "deliberate unhurried natural pacing, clear pauses between lines, never rushed"
+)
+_FULL_BLOCK_MAX_SCENES = 60
 
 
 def narration_identity(text: str, direction: str, voice_name: str | None) -> str:
@@ -50,6 +55,17 @@ def verify_narration_identity(audio_file: Path, identity: str) -> bool:
     if saved.get("audio_sha256") != c.digest(audio_file):
         raise RuntimeError(f"Narration audio changed since generation: {audio_file}.")
     return True
+
+
+_ONLY_AISTUDIO_VOICE = "Riko"
+
+
+def _normalize_requested_voice(voice_name: str | None, provider: str) -> str | None:
+    cleaned = " ".join(str(voice_name or "").split()).strip()
+    if provider == "google-ai-studio":
+        if not cleaned or cleaned.casefold() in ("rico", "riko"):
+            return _ONLY_AISTUDIO_VOICE
+    return cleaned or None
 
 
 def check_voice_lock(voice_lock_file: Path, requested_voice: str | None) -> str | None:
@@ -249,6 +265,8 @@ def _wav_duration_seconds(raw: bytes) -> float | None:
     if len(raw) < 44 or raw[:4] != b"RIFF" or raw[8:12] != b"WAVE":
         raise RuntimeError("AI Studio did not return a valid RIFF WAVE file. Refusing to save invalid narration.")
     byte_rate = 0
+    sample_rate = 0
+    block_align = 0
     data_size: int | None = None
     pos = 12
     while pos + 8 <= len(raw):
@@ -256,7 +274,11 @@ def _wav_duration_seconds(raw: bytes) -> float | None:
         chunk_size = struct.unpack("<I", raw[pos + 4 : pos + 8])[0]
         payload_start = pos + 8
         payload_end = min(len(raw), payload_start + chunk_size)
-        if chunk_id == b"fmt " and payload_end - payload_start >= 12:
+        if chunk_id == b"fmt " and payload_end - payload_start >= 14:
+            _ch, sample_rate, byte_rate, block_align = struct.unpack(
+                "<HIIH", raw[payload_start + 2 : payload_start + 14]
+            )
+        elif chunk_id == b"fmt " and payload_end - payload_start >= 12:
             byte_rate = struct.unpack("<I", raw[payload_start + 8 : payload_start + 12])[0]
         elif chunk_id == b"data":
             data_size = payload_end - payload_start
@@ -264,8 +286,9 @@ def _wav_duration_seconds(raw: bytes) -> float | None:
         if next_pos <= pos:
             break
         pos = next_pos
-    if byte_rate > 0 and data_size is not None:
-        return data_size / float(byte_rate)
+    effective_rate = (sample_rate * block_align) if (sample_rate > 0 and block_align > 0) else byte_rate
+    if effective_rate > 0 and data_size is not None:
+        return data_size / float(effective_rate)
     return None
 
 
@@ -278,6 +301,30 @@ def _aistudio_is_generating(page) -> bool:
         except Exception:
             continue
     return False
+
+
+def _download_aistudio_wav(page) -> bytes | None:
+    """Download the full WAV via AI Studio's Download button when <audio src> stays a tiny stream chunk."""
+    for selector in selectors.AI_STUDIO["download_button"]:
+        loc = page.locator(selector).first
+        try:
+            if loc.count() <= 0 or not loc.is_visible() or not loc.is_enabled():
+                continue
+            if str(loc.get_attribute("aria-disabled") or "").lower() == "true":
+                continue
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                with page.expect_download(timeout=15000) as dl_info:
+                    loc.click(timeout=5000)
+                dl_path = Path(tmp_dir) / (dl_info.value.suggested_filename or "aistudio.wav")
+                dl_info.value.save_as(str(dl_path))
+                raw = dl_path.read_bytes()
+        except Exception:
+            return None
+        wav_dur = _wav_duration_seconds(raw)
+        if wav_dur is None or wav_dur >= _MIN_SPEECH_DURATION_SECONDS:
+            return raw
+        return None
+    return None
 
 
 def _fetch_audio_bytes(page, audio_src: str) -> bytes:
@@ -311,8 +358,12 @@ def _wait_for_settled_aistudio_audio(
     """Wait until AI Studio finishes generating and settles beyond any tiny streaming preview chunk."""
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     short_seen_at: float | None = None
+    dl_checked_at = 0.0
+    saw_generating = False
+    saw_audio_reset = False
     stable_src: str | None = None
     stable_raw: bytes | None = None
+    settle_for_download_s = min(1.2, max(0.25, (timeout_ms / 1000.0) * 0.25))
     while time.monotonic() < deadline:
         fatal = _aistudio_fatal_error(page)
         if fatal:
@@ -322,11 +373,15 @@ def _wait_for_settled_aistudio_audio(
                 "paste each line manually, save the WAVs as narration/narration-0001.wav.., then rerun studio.py tts."
             )
         if _aistudio_is_generating(page):
+            saw_generating = True
             stable_src = None
             stable_raw = None
+            short_seen_at = None
             page.wait_for_timeout(poll_ms)
             continue
         sources = _audio_sources(page)
+        if baseline and not any(src in sources for src in baseline):
+            saw_audio_reset = True
         fresh = list(dict.fromkeys(s for s in sources if s not in baseline))
         if len(fresh) > 1:
             raise RuntimeError("AI Studio exposed multiple new audio results; identify matching narration before saving.")
@@ -339,9 +394,15 @@ def _wait_for_settled_aistudio_audio(
             if wav_dur < _MIN_SPEECH_DURATION_SECONDS:
                 stable_src = None
                 stable_raw = None
+                now = time.monotonic()
                 if short_seen_at is None:
-                    short_seen_at = time.monotonic()
-                if time.monotonic() - short_seen_at >= min(18.0, max(2.0, timeout_ms / 1000.0)):
+                    short_seen_at = now
+                if now - short_seen_at >= settle_for_download_s and now - dl_checked_at >= 2.0:
+                    dl_checked_at = now
+                    dl_raw = _download_aistudio_wav(page)
+                    if dl_raw is not None:
+                        return dl_raw
+                if now - short_seen_at >= min(18.0, max(2.0, timeout_ms / 1000.0)):
                     return None
                 page.wait_for_timeout(poll_ms)
                 continue
@@ -349,8 +410,48 @@ def _wait_for_settled_aistudio_audio(
                 return raw
             stable_src = src
             stable_raw = raw
+        elif saw_generating or saw_audio_reset:
+            now = time.monotonic()
+            if short_seen_at is None:
+                short_seen_at = now
+            if now - short_seen_at >= settle_for_download_s and now - dl_checked_at >= 2.0:
+                dl_checked_at = now
+                dl_raw = _download_aistudio_wav(page)
+                if dl_raw is not None:
+                    return dl_raw
         page.wait_for_timeout(poll_ms)
     return stable_raw
+
+
+def _wait_for_run_ready(run_btn, page, *, timeout_ms: int = 8000) -> None:
+    """Wait until AI Studio's Angular Run button clears both disabled and aria-disabled=true."""
+    deadline = time.monotonic() + max(0.5, timeout_ms / 1000.0)
+    while time.monotonic() < deadline:
+        try:
+            aria_dis = str(run_btn.get_attribute("aria-disabled") or "").strip().lower()
+            if run_btn.is_enabled() and aria_dis != "true":
+                return
+        except Exception:
+            return
+        page.wait_for_timeout(120)
+
+
+def _trigger_aistudio_run(page, text_box, run_btn, baseline: list[str], *, confirm_start: bool) -> None:
+    """Click Run reliably and fall back once to AI Studio's Ctrl+Enter shortcut if Angular ignored the click."""
+    _wait_for_run_ready(run_btn, page)
+    run_btn.click(timeout=10000)
+    if not confirm_start:
+        return
+    start_deadline = time.monotonic() + 3.5
+    while time.monotonic() < start_deadline:
+        if _aistudio_is_generating(page) or _audio_sources(page) != baseline:
+            return
+        page.wait_for_timeout(200)
+    try:
+        text_box.click(timeout=3000)
+        page.keyboard.press("Control+Enter")
+    except Exception:
+        pass
 
 
 def generate_narration(
@@ -363,7 +464,7 @@ def generate_narration(
     handoff_timeout_ms: int = 600000,
     poll_ms: int = 500,
 ) -> Path:
-    """Port of youtube-automation generateNarration: Style + Text, 2-try Run, user handoff, RIFF WAVE check."""
+    """Port of youtube-automation generateNarration: Style + Text, reliable Run trigger, 2-try fallback, RIFF WAVE check."""
     target_path = Path(target)
     _open_aistudio_composer(page, timeout_ms=600000)
     text_box = _wait_for_ready_input(page, selectors.AI_STUDIO["text_input"], "Google AI Studio", timeout_ms=600000)
@@ -373,11 +474,11 @@ def generate_narration(
     text_box.fill(text)
 
     run_btn = find_first(page, selectors.AI_STUDIO["run_button"], timeout_ms=15000)
-    baseline = _audio_sources(page)
-
     raw: bytes | None = None
+    confirm_start = attempt_timeout_ms >= 15000
     for _ in range(2):
-        run_btn.click(timeout=10000)
+        baseline = _audio_sources(page)
+        _trigger_aistudio_run(page, text_box, run_btn, baseline, confirm_start=confirm_start)
         raw = _wait_for_settled_aistudio_audio(page, baseline, timeout_ms=attempt_timeout_ms, poll_ms=poll_ms)
         if raw is not None:
             break
@@ -386,6 +487,7 @@ def generate_narration(
         handoff_msg = "Hey, when I open Google AI Studio, just click on the Run button so I can proceed."
         print(handoff_msg, flush=True)
         notify_owner_login(handoff_msg)
+        baseline = _audio_sources(page)
         raw = _wait_for_settled_aistudio_audio(page, baseline, timeout_ms=handoff_timeout_ms, poll_ms=poll_ms)
         if raw is None:
             raise RuntimeError(
@@ -458,7 +560,7 @@ def _archive_stale_narration(audio_file: Path) -> Path | None:
 def _speech_exceeds_video_budget(
     audio_file: Path, project_path: Path, state: dict, scene_num: int
 ) -> tuple[str | None, float]:
-    """Return (error_message, video_duration) if a real selected clip exists and speech exceeds its <=1.2x budget."""
+    """Return (error_message, video_duration) if a real selected clip exists and speech exceeds its 1.0x natural velocity budget."""
     sel = (state.get("selections") or {}).get(str(scene_num))
     if not isinstance(sel, dict) or not (sel.get("file") or sel.get("path")):
         return None, 0.0
@@ -476,13 +578,80 @@ def _speech_exceeds_video_budget(
         return None, 0.0
     with tempfile.TemporaryDirectory() as tmp:
         try:
-            editor.clean_speech(audio_file, Path(tmp) / "fit.wav", vdur)
+            editor.clean_speech(audio_file, Path(tmp) / "fit.wav", vdur, trim_to_speech=True)
             return None, vdur
         except ValueError as exc:
             msg = str(exc)
             if ("requires" in msg and "speed" in msg) or "no usable speech" in msg or "effectively silent" in msg:
                 return msg, vdur
             return None, vdur
+
+
+def _compact_excess_pauses(audio_file: Path, clip_budget: float) -> bool:
+    """Losslessly trim leading/trailing dead air and excess pauses gently without altering voice speed."""
+    if clip_budget <= 0 or not audio_file.is_file():
+        return False
+
+    def _run_pass(min_sil: float, pad: float) -> bool:
+        try:
+            dur, gaps = _detect_silence_gaps(audio_file, noise_db=-36, min_silence=min_sil)
+        except Exception:
+            return False
+        if not gaps or dur <= _MIN_SPEECH_DURATION_SECONDS:
+            return False
+        cuts: list[tuple[float, float]] = []
+        for st, en in gaps:
+            if st <= 0.02:
+                cuts.append((0.0, max(0.0, en - 0.02)))
+            elif en >= dur - 0.02:
+                cuts.append((min(dur, st + 0.02), dur))
+            elif en - st >= min_sil and (st + pad) < (en - pad):
+                cuts.append((st + pad, en - pad))
+        if not cuts:
+            return False
+        kept: list[tuple[float, float]] = []
+        cur = 0.0
+        for st, en in cuts:
+            if st > cur + 0.01:
+                kept.append((cur, st))
+            cur = max(cur, en)
+        if cur < dur - 0.01:
+            kept.append((cur, dur))
+        active = sum(en - st for st, en in kept)
+        if not kept or active < _MIN_SPEECH_DURATION_SECONDS or active >= dur - 0.08:
+            return False
+        tmp = audio_file.with_suffix(".compact.wav")
+        try:
+            graph = [f"[0:a]asplit={len(kept)}" + "".join(f"[s{i}]" for i in range(len(kept)))]
+            for i, (st, en) in enumerate(kept):
+                seg = max(0.005, en - st)
+                fout = max(0.0, seg - 0.002)
+                graph.append(
+                    f"[s{i}]atrim=start={st:.4f}:end={en:.4f},asetpts=PTS-STARTPTS,"
+                    f"afade=t=in:d=0.002,afade=t=out:st={fout:.4f}:d=0.002[p{i}]"
+                )
+            graph.append("".join(f"[p{i}]" for i in range(len(kept))) + f"concat=n={len(kept)}:v=0:a=1[out]")
+            editor.ff(["-v", "error", "-i", str(audio_file), "-filter_complex", ";".join(graph), "-map", "[out]", "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", str(tmp)])
+            _, _, new_dur = c.media(tmp, "audio")
+            if new_dur >= _MIN_SPEECH_DURATION_SECONDS and new_dur < dur - 0.08:
+                tmp.replace(audio_file)
+                return True
+        except Exception:
+            pass
+        finally:
+            tmp.unlink(missing_ok=True)
+        return False
+
+    # Pass 1: preserve natural <0.30s breathing pauses, trimming only long dead gaps & edges.
+    target_cap = max(0.2, clip_budget - 0.03)
+    changed = _run_pass(0.30, 0.06)
+    _, _, now_dur = c.media(audio_file, "audio")
+    if now_dur <= target_cap:
+        return changed
+    # Pass 2: tighten shorter >=0.11s silences if still slightly over clip_budget at 1.0x.
+    if _run_pass(0.11, 0.015):
+        changed = True
+    return changed
 
 
 def _generate_aistudio_with_pace_fit(
@@ -494,23 +663,275 @@ def _generate_aistudio_with_pace_fit(
     state: dict,
     scene_num: int,
 ) -> Path:
-    """Generate AI Studio WAV and automatically retry once at brisker pace if it exceeds the scene clip's 1.2x budget."""
+    """Generate AI Studio WAV, compact dead pauses, and retry brisker up to 2x if speech exceeds 1.0x clip duration."""
     generate_narration(page, text, voice_direction, out_wav)
     fit_err, vdur = _speech_exceeds_video_budget(out_wav, project_path, state, scene_num)
     if not fit_err:
         return out_wav
+    if _compact_excess_pauses(out_wav, vdur):
+        fit_comp, _ = _speech_exceeds_video_budget(out_wav, project_path, state, scene_num)
+        if not fit_comp:
+            return out_wav
+
     _archive_stale_narration(out_wav)
-    target_hint = f" fitting well under {max(3.0, vdur - 0.3):.1f} seconds" if vdur > 0 else ""
+    target_hint = f" fitting well under {max(2.5, vdur - 0.35):.1f} seconds" if vdur > 0 else ""
     brisk_direction = (
         f"{voice_direction}; rapid crisp one-breath delivery{target_hint}, zero pauses"
     )
     generate_narration(page, text, brisk_direction, out_wav)
     fit_err2, _ = _speech_exceeds_video_budget(out_wav, project_path, state, scene_num)
-    if fit_err2:
+    if not fit_err2:
+        return out_wav
+    if _compact_excess_pauses(out_wav, vdur):
+        fit_comp2, _ = _speech_exceeds_video_budget(out_wav, project_path, state, scene_num)
+        if not fit_comp2:
+            return out_wav
+
+    _archive_stale_narration(out_wav)
+    fast_target = max(1.8, vdur * 0.85) if vdur > 0 else 4.0
+    fast_direction = (
+        f"Calm, focused North Indian Hinglish horror storyteller, steady connected delivery fitting cleanly inside {fast_target:.1f} seconds with minimal pauses"
+    )
+    generate_narration(page, text, fast_direction, out_wav)
+    fit_err3, _ = _speech_exceeds_video_budget(out_wav, project_path, state, scene_num)
+    if fit_err3 and _compact_excess_pauses(out_wav, vdur):
+        fit_err3, _ = _speech_exceeds_video_budget(out_wav, project_path, state, scene_num)
+    if fit_err3:
         raise RuntimeError(
-            f"Scene {scene_num}: regenerated narration still exceeds the selected clip's 1.2x speed limit ({fit_err2})."
+            f"Scene {scene_num}: regenerated narration still exceeds the selected clip's 1.0x natural velocity limit ({fit_err3})."
         )
     return out_wav
+
+
+def _detect_silence_gaps(audio_file: Path, *, noise_db: int = -38, min_silence: float = 0.12) -> tuple[float, list[tuple[float, float]]]:
+    """Return (duration_seconds, [(silence_start, silence_end), ...]) via FFmpeg silencedetect."""
+    _, _, duration = c.media(audio_file, "audio")
+    scan = editor.ff([
+        "-i", str(audio_file),
+        "-af", f"silencedetect=noise={noise_db}dB:d={min_silence:.2f}",
+        "-f", "null", "-",
+    ]).stderr
+    starts = [float(x) for x in re.findall(r"silence_start:\s*([\d.]+)", scan)]
+    ends = [float(x) for x in re.findall(r"silence_end:\s*([\d.]+)", scan)]
+    gaps: list[tuple[float, float]] = []
+    for idx, st in enumerate(starts):
+        en = ends[idx] if idx < len(ends) else duration
+        if en > st:
+            gaps.append((st, min(duration, en)))
+    return duration, gaps
+
+
+def _text_speech_weight(text: str) -> int:
+    """Estimate relative Hindi/Hinglish spoken weight from non-space character count."""
+    cleaned = re.sub(r"[\s।,.!?\"'\-–—]+", "", text or "")
+    return max(2, len(cleaned))
+
+
+def _choose_cut_points(
+    total_dur: float,
+    weights: list[int],
+    silence_gaps: list[tuple[float, float]],
+    budgets: list[float] | None = None,
+) -> list[float]:
+    """Pick optimal strictly increasing scene boundary cuts snapping to acoustic silence gaps via DP."""
+    k = len(weights)
+    if k <= 1:
+        return [0.0, total_dur]
+
+    speech_start = 0.0
+    speech_end = total_dur
+    if silence_gaps and silence_gaps[0][0] < 0.06:
+        speech_start = min(max(0.0, silence_gaps[0][1] - 0.04), total_dur * 0.25)
+    if silence_gaps and silence_gaps[-1][1] >= total_dur - 0.06:
+        speech_end = max(min(total_dur, silence_gaps[-1][0] + 0.04), speech_start + 0.3 * k)
+    span = max(0.3 * k, speech_end - speech_start)
+
+    total_w = max(1, sum(weights))
+    cum = 0
+    ideal: list[float] = []
+    for w in weights[:-1]:
+        cum += w
+        ideal.append(speech_start + (cum / float(total_w)) * span)
+
+    pauses: list[tuple[float, float]] = []
+    for st, en in silence_gaps:
+        mid = 0.5 * (st + en)
+        if speech_start + 0.15 < mid < speech_end - 0.15:
+            pauses.append((mid, en - st))
+
+    # Build candidate cut positions for each interior boundary i in 0..k-2.
+    min_seg = min(0.40, span / (2.5 * k))
+    cands_per_cut: list[list[tuple[float, float]]] = []
+    for t_ideal in ideal:
+        row: list[tuple[float, float]] = []
+        for mid, width in pauses:
+            if abs(mid - t_ideal) <= max(3.5, span * 0.35):
+                # Reward genuine longer inter-line pauses quadratically over brief intra-sentence comma dips.
+                bonus = min(20.0, (max(0.0, width) ** 2) * 20.0)
+                row.append((mid, -bonus))
+        row.append((t_ideal, 4.0))  # proportional fallback if no silence gap occurred nearby
+        row.sort(key=lambda item: item[0])
+        cands_per_cut.append(row)
+
+    # Dynamic programming over interior boundaries i = 0..k-2.
+    dp: list[dict[int, tuple[float, int | None]]] = []
+    first_layer: dict[int, tuple[float, int | None]] = {}
+    for c_idx, (t_cut, base_pen) in enumerate(cands_per_cut[0]):
+        seg = t_cut
+        if seg < min_seg:
+            continue
+        cost = ((t_cut - ideal[0]) ** 2) + base_pen
+        if budgets and budgets[0] > 0 and seg > budgets[0] * 0.96:
+            cost += ((seg - budgets[0] * 0.96) ** 2) * 8.0
+        first_layer[c_idx] = (cost, None)
+    if not first_layer:
+        first_layer[len(cands_per_cut[0]) - 1] = (10.0, None)
+    dp.append(first_layer)
+
+    for i in range(1, k - 1):
+        layer: dict[int, tuple[float, int | None]] = {}
+        prev_layer = dp[-1]
+        for c_idx, (t_cut, base_pen) in enumerate(cands_per_cut[i]):
+            best_cost: float | None = None
+            best_prev: int | None = None
+            for p_idx, (p_cost, _) in prev_layer.items():
+                p_t = cands_per_cut[i - 1][p_idx][0]
+                seg = t_cut - p_t
+                if seg < min_seg:
+                    continue
+                step = p_cost + ((t_cut - ideal[i]) ** 2) + base_pen
+                if budgets and budgets[i] > 0 and seg > budgets[i] * 0.96:
+                    step += ((seg - budgets[i] * 0.96) ** 2) * 8.0
+                if best_cost is None or step < best_cost:
+                    best_cost = step
+                    best_prev = p_idx
+            if best_cost is not None:
+                layer[c_idx] = (best_cost, best_prev)
+        if not layer:
+            # Relaxed monotonic fallback if all candidates collided.
+            p_idx = min(prev_layer, key=lambda idx: prev_layer[idx][0])
+            t_fb = max(cands_per_cut[i][-1][0], cands_per_cut[i - 1][p_idx][0] + min_seg)
+            cands_per_cut[i].append((min(total_dur - 0.1 * (k - i), t_fb), 8.0))
+            layer[len(cands_per_cut[i]) - 1] = (prev_layer[p_idx][0] + 10.0, p_idx)
+        dp.append(layer)
+
+    # Pick ending transition to total_dur minimizing last-segment overflow.
+    best_last_cost: float | None = None
+    best_idx: int | None = None
+    for c_idx, (cost, _) in dp[-1].items():
+        seg = total_dur - cands_per_cut[-1][c_idx][0]
+        if seg < min_seg * 0.5:
+            continue
+        total_cost = cost
+        if budgets and budgets[-1] > 0 and seg > budgets[-1] * 0.96:
+            total_cost += ((seg - budgets[-1] * 0.96) ** 2) * 8.0
+        if best_last_cost is None or total_cost < best_last_cost:
+            best_last_cost = total_cost
+            best_idx = c_idx
+    if best_idx is None:
+        best_idx = min(dp[-1], key=lambda idx: dp[-1][idx][0])
+
+    chosen_mids: list[float] = []
+    cur_idx: int | None = best_idx
+    for i in range(k - 2, -1, -1):
+        assert cur_idx is not None
+        chosen_mids.append(cands_per_cut[i][cur_idx][0])
+        cur_idx = dp[i][cur_idx][1]
+    chosen_mids.reverse()
+    return [0.0, *chosen_mids, total_dur]
+
+
+def split_block_wav_to_scenes(
+    block_wav: Path,
+    block_rows: list[tuple[dict, dict]],
+    out_files: list[Path],
+    clip_budgets: list[float] | None = None,
+) -> list[Path]:
+    """Split one cohesive multi-line AI Studio WAV cleanly at silence pauses into per-scene WAVs."""
+    total_dur, gaps = _detect_silence_gaps(block_wav)
+    weights = [_text_speech_weight(line["text"]) for line, _ in block_rows]
+    cuts = _choose_cut_points(total_dur, weights, gaps, budgets=clip_budgets)
+    for idx, (out_path, st, en) in enumerate(zip(out_files, cuts[:-1], cuts[1:])):
+        seg_dur = max(_MIN_SPEECH_DURATION_SECONDS, en - st)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        fade_out_st = max(0.0, seg_dur - 0.004)
+        editor.ff([
+            "-v", "error",
+            "-i", str(block_wav),
+            "-af", f"atrim=start={st:.4f}:end={en:.4f},asetpts=PTS-STARTPTS,afade=t=in:d=0.004,afade=t=out:st={fade_out_st:.4f}:d=0.004",
+            "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le",
+            str(out_path),
+        ])
+        _, _, actual_dur = c.media(out_path, "audio")
+        if actual_dur < _MIN_SPEECH_DURATION_SECONDS:
+            raise RuntimeError(
+                f"Split narration slice for scene {block_rows[idx][1]['scene']} is too short ({actual_dur:.2f}s)."
+            )
+    return out_files
+
+
+def _clip_budget_seconds(project_path: Path, state: dict, scene_num: int) -> float:
+    sel = (state.get("selections") or {}).get(str(scene_num))
+    if not isinstance(sel, dict):
+        return 0.0
+    if isinstance(sel.get("duration_seconds"), (int, float)) and sel["duration_seconds"] > 0:
+        return float(sel["duration_seconds"])
+    try:
+        sel_path = c.checked_file(project_path, sel)
+        if sel_path.is_file():
+            return float(c.media(sel_path, "video")[2])
+    except Exception:
+        pass
+    return 0.0
+
+
+def _native_clip_needs_tts_fallback(project_path: Path, state: dict, scene_num: int) -> bool:
+    """Return True when a native-dialogue scene's selected video file exists but has no audio stream."""
+    sel = (state.get("selections") or {}).get(str(scene_num))
+    if not isinstance(sel, dict) or not (sel.get("file") or sel.get("path")):
+        return False
+    try:
+        sel_path = c.checked_file(project_path, sel)
+    except Exception:
+        return False
+    if not sel_path.is_file():
+        return False
+    try:
+        streams = c.probe(sel_path).get("streams", [])
+        return not any(s.get("codec_type") == "audio" for s in streams)
+    except Exception:
+        return False
+
+
+def _contiguous_missing_blocks(
+    plan: dict,
+    speech_rows: list[tuple[dict, dict]],
+    existing: dict[int, Path],
+    *,
+    max_lines: int = _FULL_BLOCK_MAX_SCENES,
+) -> list[list[tuple[dict, dict]]]:
+    """Group consecutive missing speech scenes together in one cohesive block (breaking only on non-TTS scenes or max_lines)."""
+    pos_by_scene = {sc["scene"]: idx for idx, sc in enumerate(plan.get("scenes", []))}
+    blocks: list[list[tuple[dict, dict]]] = []
+    cur: list[tuple[dict, dict]] = []
+    last_pos: int | None = None
+    for line, scene in speech_rows:
+        n = scene["scene"]
+        if n in existing:
+            if cur:
+                blocks.append(cur)
+                cur = []
+            last_pos = None
+            continue
+        pos = pos_by_scene.get(n, n)
+        if cur and (len(cur) >= max_lines or (last_pos is not None and pos != last_pos + 1)):
+            blocks.append(cur)
+            cur = []
+        cur.append((line, scene))
+        last_pos = pos
+    if cur:
+        blocks.append(cur)
+    return blocks
 
 
 def run_tts(
@@ -521,12 +942,19 @@ def run_tts(
     voice_direction: str = DEFAULT_VOICE_DIRECTION,
     profile_dir: Path | str | None = None,
     download_dir: Path | str | None = None,
+    chunk_mode: str = "full",
+    target_seconds: float | None = None,
+    from_audio: str | Path | None = None,
+    force: bool = False,
 ) -> dict:
     """Generate/validate all non-native speech files, lock speaker voice, and register in state.json."""
     path, plan, state = c.project(project)
     require_active(path)
     with store.lock(path.parent):
         c.approved(plan, state)
+        c.need(chunk_mode in ("full", "scene"), f"Unsupported tts chunk_mode: {chunk_mode}")
+        if target_seconds is not None:
+            c.need(float(target_seconds) >= 5.0, "target_seconds must be at least 5 seconds")
         current_hash = c.plan_hash(plan)
         cfg = c.config()
         secrets = credentials()
@@ -534,23 +962,53 @@ def run_tts(
         c.need(selected_provider in c.PROVIDERS, f"Unsupported audio provider: {selected_provider}")
 
         pref_voice = cfg.get("preferences", {}).get("voices", {}).get("NARRATOR", {}).get("name")
-        requested_voice = voice_name or pref_voice
+        requested_voice = _normalize_requested_voice(voice_name or pref_voice, selected_provider)
         voice_lock_file = path.parent / "narrator-voice.json"
         chosen_voice = check_voice_lock(voice_lock_file, requested_voice)
 
         speech_rows = [
             (line, scene)
             for line, scene in zip(plan["script"], plan["scenes"])
-            if scene["audio_mode"] != "native"
+            if scene["audio_mode"] not in ("native", "ambient")
+            or (
+                scene["audio_mode"] == "native"
+                and _native_clip_needs_tts_fallback(path, state, scene["scene"])
+            )
         ]
         if not speech_rows:
             return {"project": str(path), "narrated_scenes": 0, "native_only": True}
 
+        effective_direction = voice_direction
+        if target_seconds is not None:
+            effective_direction = f"{voice_direction} [target_seconds={float(target_seconds):.1f}]"
+
         narration_dir = path.parent / "narration"
+        if (force or from_audio is not None) and narration_dir.is_dir():
+            for line, scene in speech_rows:
+                n = scene["scene"]
+                for ext in ("wav", "mp3", "m4a"):
+                    _archive_stale_narration(narration_dir / f"narration-{n:04}.{ext}")
+
         existing: dict[int, Path] = {}
+        if from_audio is not None:
+            src_audio = Path(from_audio).expanduser().resolve()
+            c.media(src_audio, "audio")
+            narration_dir.mkdir(parents=True, exist_ok=True)
+            block_wav = narration_dir / "narration-supplied-full.wav"
+            shutil.copy2(src_audio, block_wav)
+            budgets = [_clip_budget_seconds(path, state, sc["scene"]) for _, sc in speech_rows]
+            out_files = [narration_dir / f"narration-{sc['scene']:04}.wav" for _, sc in speech_rows]
+            split_block_wav_to_scenes(block_wav, speech_rows, out_files, clip_budgets=budgets)
+            for (line, scene), out_wav in zip(speech_rows, out_files):
+                n = scene["scene"]
+                save_narration_identity(out_wav, narration_identity(line["text"], effective_direction, chosen_voice))
+                existing[n] = out_wav
+
         for line, scene in speech_rows:
             n = scene["scene"]
-            expected_identity = narration_identity(line["text"], voice_direction, chosen_voice)
+            if n in existing:
+                continue
+            expected_identity = narration_identity(line["text"], effective_direction, chosen_voice)
             for ext in ("wav", "mp3", "m4a"):
                 candidate = narration_dir / f"narration-{n:04}.{ext}"
                 if not candidate.is_file():
@@ -566,7 +1024,10 @@ def run_tts(
                         raise
                     _archive_stale_narration(candidate)
                     continue
-                fit_err, _ = _speech_exceeds_video_budget(candidate, path, state, n)
+                fit_err, vdur = _speech_exceeds_video_budget(candidate, path, state, n)
+                if fit_err and _compact_excess_pauses(candidate, vdur):
+                    save_narration_identity(candidate, expected_identity)
+                    fit_err, _ = _speech_exceeds_video_budget(candidate, path, state, n)
                 if fit_err:
                     _archive_stale_narration(candidate)
                     continue
@@ -594,19 +1055,107 @@ def run_tts(
                     if locked_voice:
                         store.save(voice_lock_file, {"voice_name": locked_voice})
                         chosen_voice = locked_voice
-                    for line, scene in speech_rows:
-                        n = scene["scene"]
-                        if n in existing:
-                            continue
-                        if locked_voice:
-                            live_voice = _read_selected_voice(page)
-                            if live_voice and live_voice != locked_voice:
-                                raise RuntimeError("AI Studio narrator voice changed during generation; restore locked voice before continuing.")
-                        out_wav = narration_dir / f"narration-{n:04}.wav"
-                        _generate_aistudio_with_pace_fit(page, line["text"], voice_direction, out_wav, path, state, n)
-                        save_narration_identity(out_wav, narration_identity(line["text"], voice_direction, chosen_voice))
-                        existing[n] = out_wav
-                        aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
+
+                    missing_blocks = _contiguous_missing_blocks(
+                        plan,
+                        speech_rows,
+                        existing,
+                        max_lines=(_FULL_BLOCK_MAX_SCENES if chunk_mode == "full" else 1),
+                    )
+                    for block in missing_blocks:
+                        if len(block) >= 2 and chunk_mode == "full":
+                            if locked_voice:
+                                live_voice = _read_selected_voice(page)
+                                if live_voice and live_voice != locked_voice:
+                                    raise RuntimeError("AI Studio narrator voice changed during generation; restore locked voice before continuing.")
+                            budgets = [_clip_budget_seconds(path, state, sc["scene"]) for _, sc in block]
+                            total_budget = sum(b for b in budgets if b > 0)
+                            if target_seconds is not None:
+                                block_target = float(target_seconds) * (len(block) / float(len(speech_rows)))
+                                if total_budget > 0:
+                                    block_target = min(block_target, total_budget * 0.94)
+                            elif total_budget > 0:
+                                block_target = total_budget * 0.88
+                            else:
+                                plan_target = plan.get("target_seconds")
+                                block_target = (float(plan_target) * (len(block) / float(max(1, len(plan.get("scenes", []))))) * 0.90) if plan_target else (len(block) * 4.5)
+
+                            total_words = sum(len((line.get("text") or "").split()) for line, _ in block)
+                            positive_budgets = [b for b in budgets if b > 0]
+                            tight_pace = bool(
+                                positive_budgets
+                                and voice_direction == DEFAULT_VOICE_DIRECTION
+                                and (
+                                    (total_budget > 0 and (total_words / total_budget) >= 1.7)
+                                    or min(positive_budgets) <= 6.2
+                                )
+                            )
+                            if tight_pace:
+                                block_dir_hint = (
+                                    f"Calm, suspenseful, deep conversational North Indian Hinglish horror storyteller, "
+                                    f"crisp connected delivery pacing naturally over roughly {max(4.0, block_target):.0f} seconds "
+                                    f"across {len(block)} lines with brief line transitions"
+                                )
+                            else:
+                                block_dir_hint = (
+                                    f"{voice_direction}; pace naturally over roughly {max(4.0, block_target):.0f} seconds "
+                                    f"across {len(block)} lines with a clean pause at every blank line"
+                                )
+                            joined_text = "\n\n".join(line["text"].strip() for line, _ in block)
+                            first_n, last_n = block[0][1]["scene"], block[-1][1]["scene"]
+                            block_wav = narration_dir / f"narration-block-{first_n:04}-{last_n:04}.wav"
+                            if block_wav.exists():
+                                _archive_stale_narration(block_wav)
+                            generate_narration(page, joined_text, block_dir_hint, block_wav)
+                            out_files = [narration_dir / f"narration-{sc['scene']:04}.wav" for _, sc in block]
+                            split_block_wav_to_scenes(block_wav, block, out_files, clip_budgets=budgets)
+
+                            def _check_block_fits() -> list[tuple[dict, dict, Path]]:
+                                bad: list[tuple[dict, dict, Path]] = []
+                                for (ln, sc), ow in zip(block, out_files):
+                                    ferr, vd = _speech_exceeds_video_budget(ow, path, state, sc["scene"])
+                                    if ferr and _compact_excess_pauses(ow, vd):
+                                        ferr, _ = _speech_exceeds_video_budget(ow, path, state, sc["scene"])
+                                    if ferr:
+                                        bad.append((ln, sc, ow))
+                                return bad
+
+                            overflowed = _check_block_fits()
+                            # Keep cohesive single-take narration whenever any scene overflows: retry WHOLE script once calmly before individual fallback.
+                            if overflowed:
+                                _archive_stale_narration(block_wav)
+                                for ow in out_files:
+                                    _archive_stale_narration(ow)
+                                retry_target = max(4.0, (total_budget * 0.82) if total_budget > 0 else (block_target * 0.85))
+                                retry_dir = (
+                                    f"Calm, suspenseful, deep conversational North Indian Hinglish horror storyteller, "
+                                    f"steady natural pace smoothly completing all {len(block)} lines within {retry_target:.0f} seconds with concise pauses"
+                                )
+                                generate_narration(page, joined_text, retry_dir, block_wav)
+                                split_block_wav_to_scenes(block_wav, block, out_files, clip_budgets=budgets)
+                                overflowed = _check_block_fits()
+
+                            overflow_nums = {sc["scene"] for _, sc, _ in overflowed}
+                            for (line, scene), out_wav in zip(block, out_files):
+                                n = scene["scene"]
+                                if n in overflow_nums:
+                                    _archive_stale_narration(out_wav)
+                                    _generate_aistudio_with_pace_fit(page, line["text"], voice_direction, out_wav, path, state, n)
+                                save_narration_identity(out_wav, narration_identity(line["text"], effective_direction, chosen_voice))
+                                existing[n] = out_wav
+                            aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
+                        else:
+                            for line, scene in block:
+                                n = scene["scene"]
+                                if locked_voice:
+                                    live_voice = _read_selected_voice(page)
+                                    if live_voice and live_voice != locked_voice:
+                                        raise RuntimeError("AI Studio narrator voice changed during generation; restore locked voice before continuing.")
+                                out_wav = narration_dir / f"narration-{n:04}.wav"
+                                _generate_aistudio_with_pace_fit(page, line["text"], voice_direction, out_wav, path, state, n)
+                                save_narration_identity(out_wav, narration_identity(line["text"], effective_direction, chosen_voice))
+                                existing[n] = out_wav
+                                aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
                 else:
                     if chosen_voice:
                         store.save(voice_lock_file, {"voice_name": chosen_voice})
@@ -616,7 +1165,7 @@ def run_tts(
                             continue
                         out_mp3 = narration_dir / f"narration-{n:04}.mp3"
                         _generate_elevenlabs(page, line["text"], out_mp3)
-                        save_narration_identity(out_mp3, narration_identity(line["text"], voice_direction, chosen_voice))
+                        save_narration_identity(out_mp3, narration_identity(line["text"], effective_direction, chosen_voice))
                         existing[n] = out_mp3
                         aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
             aud_progress.update(f"Voiceover is complete ({len(existing)} / {len(speech_rows)} lines).")

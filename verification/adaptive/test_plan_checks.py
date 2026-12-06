@@ -210,3 +210,46 @@ class PlanChecks(unittest.TestCase):
                     cli.main()
                 saved_state = c.read(proj_dir / 'state.json')
                 self.assertEqual(c.plan_hash(updated), saved_state['approval']['plan_sha256'])
+
+    def test_location_mismatch_and_exited_vehicle_continuity_caught(self):
+        p = plan(shots=4)
+        p['backgrounds'] = [
+            {'id': 'BG-01-BUS-STOP', 'name': 'Bus Stop', 'empty_prompt': 'Empty rural bus stop and asphalt road under rain.'},
+            {'id': 'BG-02-BUS-INTERIOR', 'name': 'Bus Interior', 'empty_prompt': 'Empty interior of an old bus with vinyl seats and steering wheel.'},
+            {'id': 'BG-03-HOME-DOORWAY', 'name': "Home Doorway", 'empty_prompt': 'Empty traditional Indian wooden home doorway and veranda.'},
+        ]
+        # Shot 1: exterior bus arrival wrongly placed in Bus Interior plate.
+        p['scenes'][0].update(
+            background='BG-02-BUS-INTERIOR',
+            opening='A vintage bus approaches on the asphalt road toward the bus stop.',
+            action='The bus pulls up and stops.',
+            ending='The bus sits at the stop.',
+        )
+        # Shot 2: steering wheel / driver wrongly placed in Home Doorway plate.
+        p['scenes'][1].update(
+            background='BG-03-HOME-DOORWAY',
+            opening='Driver sits at the steering wheel inside the bus under dashboard light.',
+            action='Driver turns slightly toward the seats.',
+            ending='Driver watches the passenger.',
+        )
+        # Shot 3: protagonist exits bus.
+        p['scenes'][2].update(
+            background='BG-01-BUS-STOP',
+            opening='Meera steps at the bus door.',
+            action='Meera leaps from the bus and sprints down the road toward home.',
+            ending='Meera runs across the wet road away from the bus.',
+        )
+        # Shot 4: teleports back into BG-02-BUS-INTERIOR without re-boarding.
+        p['scenes'][3].update(
+            background='BG-02-BUS-INTERIOR',
+            opening='Meera sits on a bus seat checking a ticket.',
+            action='Meera turns the ticket in her palm.',
+            ending='Meera stares at the old date.',
+        )
+        errs = '\n'.join(check_plan(p, review(p), pre_approval=True)['structural_errors'])
+        self.assertIn('Scene 1:', errs)
+        self.assertIn('exterior road/bus arrival', errs)
+        self.assertIn('Scene 2:', errs)
+        self.assertIn('inside a vehicle', errs)
+        self.assertIn('Scene 4:', errs)
+        self.assertIn('re-enters a bus interior plate', errs)

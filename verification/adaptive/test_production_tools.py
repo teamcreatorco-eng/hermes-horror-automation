@@ -54,11 +54,12 @@ class ProductionTools(unittest.TestCase):
     def test_stage_clis_and_reads_remain_available_while_legacy_mcp_blocked(self):
         from types import SimpleNamespace
         with patch('runtime.production_tools.subprocess.run',return_value=SimpleNamespace(returncode=0,stdout='OK',stderr='')) as run:
-            for stage in ('flow','vibes','tts','edit'):
+            for stage in ('flow', 'video', 'vibes', 'tts', 'edit'):
                 result=json.loads(intercept('terminal',{'command':f'python studio.py {stage} --project projects/story/plan.json'}))
                 self.assertEqual('OK',result['output'])
                 self.assertIs(False,run.call_args.kwargs.get('shell',False))
-                self.assertEqual(1800,run.call_args.kwargs.get('timeout'))
+                self.assertEqual(7200,run.call_args.kwargs.get('timeout'))
+        self.assertIn('error',json.loads(intercept('terminal',{'command':'python studio.py muse --project projects/story/plan.json'})))
         self.assertIn('error',json.loads(intercept('horror_download_asset',{'project':'story','asset_id':'CHAR-01'})))
         self.assertIn('error',json.loads(intercept('mcp_playwright_browser_click',{'ref':'e1'})))
         self.assertIsNone(intercept('read_file',{'path':str(self.root/'docs/production.md')}))

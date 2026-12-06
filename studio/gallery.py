@@ -79,7 +79,8 @@ def manifest(path, plan, state):
     for scene in plan['scenes']:
         n = scene['scene']
         asset = state.get('assets', {}).get(f'opening-{n:03}', {})
-        for key in [scene['background'],*scene['opening_characters'],f'opening-{n:03}']:
+        req_keys = ([scene['background']] if scene.get('background') else []) + [*scene['opening_characters'], f'opening-{n:03}']
+        for key in req_keys:
             c.need(registered_asset_ready(path,key,plan,state,compiled),f'Scene {n}: original download evidence missing or stale for {key}; reconcile the saved file before gallery delivery')
         c.need(asset.get('plan_sha256') == c.plan_hash(plan), f'Scene {n}: opening image not ready')
         file = c.checked_file(path, asset)

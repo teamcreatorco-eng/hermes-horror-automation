@@ -13,7 +13,10 @@ ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / '.local'
 PROJECTS = ROOT / 'projects'
 PROVIDERS = ('google-ai-studio', 'elevenlabs')
+VIDEO_PROVIDERS = ('vibes', 'pavo')
 DOMAINS = {'flow': ('flow.google', 'flow.google.com', 'labs.google'), 'vibes': ('vibes.ai',),
+           'pavo': ('app.pavo-ai.work', 'pavo-ai.work'),
+           'chatgpt': ('chatgpt.com', 'chat.openai.com'),
            'google-ai-studio': ('aistudio.google.com',), 'elevenlabs': ('elevenlabs.io',)}
 
 
@@ -91,6 +94,14 @@ def media(file, kind):
     return info, stream, duration
 
 
+def probe_image(file):
+    """Return decoded image stream metadata (requires non-zero width and height; still images need no duration)."""
+    info = probe(file)
+    stream = next((s for s in info.get('streams', []) if s.get('codec_type') == 'video' and int(s.get('width') or 0) > 0 and int(s.get('height') or 0) > 0), None)
+    need(stream is not None, f'{file}: missing valid image stream')
+    return stream
+
+
 def config():
     return read(LOCAL / 'config.json') if (LOCAL / 'config.json').exists() else {'browser': {}, 'voices': {}}
 
@@ -133,18 +144,21 @@ def _require_english_visual(value, label):
 def validate(plan):
     need(isinstance(plan, dict) and plan.get('format') == 'antigravity.horror.v1', 'Wrong plan format')
     text(plan.get('title'), 'title')
+    video_provider = plan.get('video_provider', 'vibes')
+    need(video_provider in VIDEO_PROVIDERS, f'video_provider must be one of {VIDEO_PROVIDERS}')
+    is_chatgpt = plan.get('workflow_mode') == 'chatgpt'
     duration = plan.get('target_seconds')
     need((duration is None and plan.get('script_source') == 'supplied') or
          (type(duration) is int and 15 <= duration <= 3600), 'Provide a duration for a scratch story; supplied scripts can use automatic media timing')
     script, scenes = plan.get('script'), plan.get('scenes')
     need(isinstance(script, list) and script and isinstance(scenes, list) and len(script) == len(scenes), 'One scene is required per script row')
     options = plan.get('script_options')
-    need(isinstance(options, list) and len(options) in (1, 2), 'Provide one supplied script or two original full script options')
+    need(isinstance(options, list) and ((1 <= len(options) <= 3) if is_chatgpt else len(options) in (1, 2)), 'Provide one supplied script or two original full script options')
     for option in options:
         text(option.get('title'), 'option title')
         text(option.get('text'), 'complete option script')
     chars, bgs = plan.get('characters', []), plan.get('backgrounds', [])
-    need(isinstance(chars, list) and isinstance(bgs, list) and bgs, 'Provide reference lists and at least one background')
+    need(isinstance(chars, list) and isinstance(bgs, list) and (is_chatgpt or bgs), 'Provide reference lists and at least one background')
     ids = set()
     for items, prompt_key, prefix in ((chars, 'reference_prompt', 'CHAR-'), (bgs, 'empty_prompt', 'BG-')):
         for asset in items:
@@ -155,20 +169,24 @@ def validate(plan):
             _require_english_visual(asset.get(prompt_key), prompt_key)
     char_ids = {c['id'] for c in chars}
     bg_ids = {b['id'] for b in bgs}
+    allowed_modes = ('narration', 'offscreen', 'native', 'ambient') if is_chatgpt else ('narration', 'offscreen', 'native')
     for number, (line, scene) in enumerate(zip(script, scenes), 1):
         need(type(line.get('scene')) is int and line['scene'] == number and scene.get('scene') == number, 'Scene order must be consecutive, starting at 1')
         speech = text(line.get('text'), f'scene {number} Hindi text')
-        if plan.get('script_source') != 'supplied':
-            need(any('\u0900' <= c <= '\u097f' for c in speech), f'Scene {number}: scratch Hindi speech must include Devanagari')
+        if plan.get('script_source') != 'supplied' and not (is_chatgpt and scene.get('audio_mode') == 'ambient'):
+            need(any('\u0900' <= c <= '\u097f' for c in speech) or is_chatgpt, f'Scene {number}: scratch Hindi speech must include Devanagari')
         speaker = line.get('speaker')
-        need(speaker == 'NARRATOR' or speaker in char_ids, f'Scene {number}: unknown speaker')
-        need(scene.get('background') in bg_ids, f'Scene {number}: missing background reference')
+        need(speaker == 'NARRATOR' or (is_chatgpt and speaker == 'NONE') or speaker in char_ids, f'Scene {number}: unknown speaker')
+        need((is_chatgpt and not scene.get('background')) or scene.get('background') in bg_ids, f'Scene {number}: missing background reference')
         visible, opening = scene.get('characters'), scene.get('opening_characters')
         need(isinstance(visible, list) and isinstance(opening, list) and len(set(visible)) == len(visible), 'Provide unique character reference lists')
         need(set(opening) <= set(visible) <= char_ids, f'Scene {number}: invalid visible/opening cast')
         mode = scene.get('audio_mode')
-        need(mode in ('narration', 'offscreen', 'native'), 'audio_mode must be narration, offscreen or native')
-        need((speaker == 'NARRATOR') == (mode == 'narration'), f'Scene {number}: speaker/audio mode mismatch')
+        need(mode in allowed_modes, 'audio_mode must be narration, offscreen or native')
+        if mode == 'ambient':
+            need(speaker == 'NONE', f'Scene {number}: ambient SFX beat must use speaker NONE')
+        else:
+            need((speaker == 'NARRATOR') == (mode == 'narration'), f'Scene {number}: speaker/audio mode mismatch')
         if mode == 'native':
             need(speaker in visible, f'Scene {number}: native speaker must be visible')
         if mode == 'offscreen':
@@ -176,7 +194,7 @@ def validate(plan):
         for key in ('opening', 'action', 'camera', 'ending', 'image_prompt'):
             _require_english_visual(scene.get(key), f'Scene {number} {key}')
         text(scene.get('continuity_from_previous'), f'Scene {number} continuity_from_previous')
-        if mode == 'native':
+        if mode == 'native' or is_chatgpt:
             text(scene.get('motion_prompt'), f'Scene {number} motion_prompt')
         else:
             _require_english_visual(scene.get('motion_prompt'), f'Scene {number} motion_prompt')
@@ -196,9 +214,17 @@ def visual_hash(plan):
 
 def accept_plan(plan, state, source):
     validate(plan)
+    is_chatgpt = plan.get('workflow_mode') == 'chatgpt'
     need((source=='supplied') == (plan.get('script_source')=='supplied'), 'Selection must match supplied/scratch intake')
-    need(len(plan['script_options'])==(1 if source=='supplied' else 2), 'Use one supplied script or two complete scratch options')
-    index=1 if source=='option-b' else 0
+    if is_chatgpt:
+        need(1 <= len(plan['script_options']) <= 3, 'Provide one to three ChatGPT script options')
+        index = next((idx for idx, o in enumerate(plan['script_options']) if isinstance(o, dict) and o.get('id') == source), None)
+        if index is None:
+            index = {'option-b': 1, 'idea-2': 1, 'idea-3': 2}.get(source, 0)
+            index = min(index, len(plan['script_options']) - 1)
+    else:
+        need(len(plan['script_options'])==(1 if source=='supplied' else 2), 'Use one supplied script or two complete scratch options')
+        index=1 if source=='option-b' else 0
     need(script_matches(plan['script_options'][index]['text'],plan['script']),
          'Script must preserve the whole supplied/selected text in order, without omitted, repeated or rewritten words')
     old=state.get('approval',{});current=plan_hash(plan)
@@ -270,7 +296,7 @@ def input_fingerprint(path, plan, state, number):
     """Bind a take to the exact opening/background/character assets it was reviewed against."""
     _, scene = line_for(plan, number)
     current = plan_hash(plan)
-    keys = [scene['background'], *scene['characters'], f'opening-{number:03}']
+    keys = ([scene['background']] if scene.get('background') else []) + [*scene['characters'], f'opening-{number:03}']
     hashes = {}
     for key in keys:
         item = state.get('assets', {}).get(key, {})
@@ -279,30 +305,46 @@ def input_fingerprint(path, plan, state, number):
     return plan_hash(hashes)
 
 
-def onboarding_errors():
+def onboarding_errors(video_provider=None):
     cfg = config()
     errors = []
     for tool in ('ffmpeg', 'ffprobe'):
         if not binary(tool): errors.append(f'{tool} missing')
-    if cfg.get('preferences', {}).get('skip_intro') is not True:
+    skip_intro = cfg.get('preferences', {}).get('skip_intro') is True
+    skip_logo = cfg.get('preferences', {}).get('skip_logo')
+    if not skip_intro:
         intro = cfg.get('intro', {})
         try:
             file = LOCAL / intro['file']
             need(file.resolve().is_relative_to(LOCAL.resolve()), 'Invalid intro location')
             need(file.is_file() and digest(file) == intro['sha256'], 'Intro missing/changed')
         except (KeyError, ValueError): errors.append('Valid 5–6s intro with audio missing')
-    for service in ('flow', 'vibes'):
-        if not recent(cfg.get('browser', {}).get(service, {}).get('observed_at')):
-            errors.append(f'{service} browser session needs verification')
+    if skip_logo is not True and (skip_logo is False or not skip_intro or bool(cfg.get('logo'))):
+        logo = cfg.get('logo', {})
+        try:
+            lfile = LOCAL / logo['file']
+            need(lfile.resolve().is_relative_to(LOCAL.resolve()), 'Invalid logo location')
+            need(lfile.is_file() and digest(lfile) == logo['sha256'], 'Logo missing/changed')
+        except (KeyError, ValueError): errors.append('Valid channel logo image missing')
+    if not recent(cfg.get('browser', {}).get('flow', {}).get('observed_at')):
+        errors.append('flow browser session needs verification')
+    target_vp = video_provider if video_provider in VIDEO_PROVIDERS else None
+    if target_vp:
+        if not recent(cfg.get('browser', {}).get(target_vp, {}).get('observed_at')):
+            errors.append(f'{target_vp} browser session needs verification')
+    elif not any(recent(cfg.get('browser', {}).get(p, {}).get('observed_at')) for p in VIDEO_PROVIDERS):
+        errors.append('vibes browser session needs verification')
     providers = [p for p in PROVIDERS if recent(cfg.get('browser', {}).get(p, {}).get('observed_at')) and recent(cfg.get('voices', {}).get(p, {}).get('observed_at'))]
     if not providers: errors.append('At least one audio provider session and recent voice inventory required')
     return errors
 
 
-def validate_vibes_batch_reviews(scene_key, reviews, current_plan_hash, expected_inputs):
-    """Verify all 4 take slots are accounted for cleanly with distinct URLs across generated takes."""
-    need(isinstance(reviews, dict) and set(reviews) == {'1', '2', '3', '4'},
-         f'Scene {scene_key}: review all four takes before selection')
+def _validate_batch_reviews(scene_key, reviews, current_plan_hash, expected_inputs, expected_slots):
+    """Verify expected take slots are accounted for cleanly with distinct URLs across generated takes."""
+    slot_set = set(expected_slots)
+    label = 'four takes' if len(slot_set) == 4 else 'take'
+    need(isinstance(reviews, dict) and set(reviews) == slot_set,
+         f'Scene {scene_key}: review {label} before selection')
     need(all(r.get('plan_sha256') == current_plan_hash and r.get('input_sha256') == expected_inputs for r in reviews.values()),
          f'Scene {scene_key}: take reviews are stale after a plan/input image change')
     generated_urls = []
@@ -317,11 +359,30 @@ def validate_vibes_batch_reviews(scene_key, reviews, current_plan_hash, expected
     return generated_urls
 
 
+def validate_vibes_batch_reviews(scene_key, reviews, current_plan_hash, expected_inputs):
+    """Verify all 4 take slots are accounted for cleanly with distinct URLs across generated takes."""
+    return _validate_batch_reviews(scene_key, reviews, current_plan_hash, expected_inputs, ('1', '2', '3', '4'))
+
+
+def validate_pavo_batch_reviews(scene_key, reviews, current_plan_hash, expected_inputs):
+    """Verify the single Pavo take slot is reviewed cleanly with a distinct source chat URL."""
+    return _validate_batch_reviews(scene_key, reviews, current_plan_hash, expected_inputs, ('1',))
+
+
+def selection_provider(plan, choice, scene_reviews=None):
+    """Return effective video provider ('vibes' or 'pavo') for a selected scene clip."""
+    explicit = choice.get('provider')
+    if explicit is not None:
+        return explicit
+    return plan.get('video_provider') or 'vibes'
+
+
 def ready(path, plan, state):
     approved(plan, state)
     from .gallery import require_continue
     require_continue(path, plan, state)
-    need(not onboarding_errors(), '; '.join(onboarding_errors()))
+    active_vp = plan.get('video_provider') or 'vibes'
+    need(not onboarding_errors(active_vp), '; '.join(onboarding_errors(active_vp)))
     current = plan_hash(plan)
     required = [a['id'] for a in plan['characters'] + plan['backgrounds']] + [f'opening-{s["scene"]:03}' for s in plan['scenes']]
     for asset_id in required:
@@ -331,20 +392,38 @@ def ready(path, plan, state):
         key = str(scene['scene'])
         choice = state.get('selections', {}).get(key, {})
         need(choice.get('plan_sha256') == current, f'Scene {key}: no current selected take')
+        clip_provider = selection_provider(plan, choice, state.get('reviews', {}).get(key))
+        need(clip_provider in VIDEO_PROVIDERS, f'Scene {key}: unknown video provider {clip_provider}')
+        file = checked_file(path, choice)
+        vid_info, v, _ = media(file, 'video')
         batch = state.get('reviews', {}).get(key, {}).get(choice.get('batch'), {})
         inputs = input_fingerprint(path, plan, state, scene['scene'])
-        validate_vibes_batch_reviews(key, batch, current, inputs)
+        if clip_provider == 'pavo':
+            validate_pavo_batch_reviews(key, batch, current, inputs)
+        else:
+            validate_vibes_batch_reviews(key, batch, current, inputs)
         take = batch.get(str(choice.get('take')), {})
         need(take.get('plan_sha256') == current and take.get('verdict') == 'pass', f'Scene {key}: selected take no longer passes')
         need(choice.get('source_url') == take.get('url') and choice.get('review_sha256') == plan_hash(take), f'Scene {key}: selected file belongs to an outdated/different take review')
-        file = checked_file(path, choice)
-        _, v, _ = media(file, 'video')
-        need(int(v['width']) == 1280 and int(v['height']) == 720, f'Scene {key}: expected Vibes 720p landscape')
-        if scene['audio_mode'] == 'native':
-            media(file, 'audio')
-            need(take.get('native_sync_verified') is True, f'Scene {key}: native dialogue/sync not reviewed')
-            need(take.get('speech_only_verified') is True, f'Scene {key}: native track needs listening review for unwanted music/SFX')
+        if clip_provider == 'pavo':
+            need((int(v['width']), int(v['height'])) in ((1280, 720), (2560, 1440)), f'Scene {key}: expected Pavo 720p or 2K landscape')
         else:
+            need(int(v['width']) == 1280 and int(v['height']) == 720, f'Scene {key}: expected Vibes 720p landscape')
+        need_tts = scene['audio_mode'] not in ('native', 'ambient')
+        if scene['audio_mode'] == 'native':
+            has_vid_audio = any(s.get('codec_type') == 'audio' for s in (vid_info or {}).get('streams', []))
+            if has_vid_audio:
+                media(file, 'audio')
+                need(take.get('native_sync_verified') is True, f'Scene {key}: native dialogue/sync not reviewed')
+                need(take.get('speech_only_verified') is True, f'Scene {key}: native track needs listening review for unwanted music/SFX')
+            else:
+                need(bool(state.get('audio', {}).get(key)), f'Scene {key}: video clip has no audio stream; run studio.py tts to supply fallback speech')
+                need_tts = True
+        elif scene['audio_mode'] == 'ambient':
+            has_vid_audio = any(s.get('codec_type') == 'audio' for s in (vid_info or {}).get('streams', []))
+            if has_vid_audio:
+                media(file, 'audio')
+        if need_tts:
             voice = state.get('voices', {}).get(line['speaker'], {})
             need(voice.get('plan_sha256') == current, f'Scene {key}: choose voice for {line["speaker"]}')
             audio = state.get('audio', {}).get(key, {})

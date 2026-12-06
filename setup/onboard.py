@@ -84,7 +84,7 @@ def install():
             run([python, "-m", "playwright", "install", "chromium"], env=download_env)
         marker.write_text(json.dumps(desired, indent=2) + "\n", encoding="utf-8")
     (LOCAL / "chrome-profile").mkdir(parents=True, exist_ok=True)
-    run([python, ROOT / "studio.py", "setup", "--skip-intro"])
+    run([python, ROOT / "studio.py", "setup", "--skip-intro", "--skip-logo"])
 
     secrets_map = read_env(ROOT / ".env")
     missing = [k for k in ("NVIDIA_API_KEY", "TELEGRAM_BOT_TOKEN") if not secrets_map.get(k)]
@@ -103,7 +103,7 @@ def install():
         "Hermes dependencies and isolated profile installed and configured.\n"
         + shortcut_note
         + "Next steps:\n"
-        + f'  1. Optional 5-6s intro (with audio): cd /d "{ROOT}" && {py_rel} studio.py intro --file "PATH_TO_INTRO.mp4"\n'
+        + f'  1. Optional 5-6s intro & channel logo: cd /d "{ROOT}" && {py_rel} studio.py intro --file "PATH_TO_INTRO.mp4" && {py_rel} studio.py logo --file "PATH_TO_LOGO.png"\n'
         + f'  2. Pair Telegram owner once:          cd /d "{ROOT}" && {py_rel} setup\\onboard.py pair\n'
         + f'  3. Open 1 or 2 Chrome browsers for sign-in (run in your OWN terminal if an agent sandbox hides Chrome):\n'
         + f'       1 Chrome:  cd /d "{ROOT}" && {py_rel} studio.py login --count 1 --detach\n'

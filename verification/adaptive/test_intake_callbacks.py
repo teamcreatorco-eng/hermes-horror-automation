@@ -146,7 +146,7 @@ class IntakeAndProgressTests(unittest.IsolatedAsyncioTestCase):
         bad_query.answer.assert_awaited()
         self.assertFalse(c.read(lifecycle.control_file())["followup_dispatched"])
 
-        # Valid owner click on "2 min (120s)" updates card and dispatches exact intake request.
+        # Valid owner click on "2 min (120s)" prompts the 2-button Video Generator picker (Vibes vs Pavo AI).
         good_query = NS(
             data=f"hi:{tok}:d:120",
             id="qok",
@@ -163,10 +163,45 @@ class IntakeAndProgressTests(unittest.IsolatedAsyncioTestCase):
         )
         with patch.dict(sys.modules, {"gateway.platforms.base": NS(MessageEvent=lambda **k: NS(**k))}):
             await intake_callbacks.handle(ok_adapter, NS(callback_query=good_query, update_id=20))
+        ok_adapter.handle_message.assert_not_awaited()
+        self.assertIn("Choose which video generator to use", good_query.edit_message_text.call_args.kwargs["text"])
+        prov_markup = good_query.edit_message_text.call_args.kwargs["reply_markup"]
+        prov_labels = [b.text for row in prov_markup.inline_keyboard for b in row]
+        self.assertEqual(["🎬 Vibes.ai (Web Studio)", "⚡ Pavo AI (Agnes 2.5 Flash + 2K)"], prov_labels)
+
+        # Removed Muse option is STILL rejected cleanly if ever sent.
+        muse_query = NS(
+            data=f"hi:{tok}:v:muse",
+            id="qvmuse",
+            from_user=NS(id=42, full_name="Owner", first_name="Owner"),
+            message=NS(chat_id=42, chat=NS(type="private"), message_id=501, message_thread_id=None),
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+            edit_message_reply_markup=AsyncMock(),
+        )
+        await intake_callbacks.handle(ok_adapter, NS(callback_query=muse_query, update_id=21))
+        muse_query.answer.assert_awaited()
+        self.assertIn("unavailable", muse_query.answer.call_args.kwargs.get("text", "").lower())
+        ok_adapter.handle_message.assert_not_awaited()
+
+        # Selecting Pavo AI dispatches --video-provider pavo cleanly.
+        pavo_query = NS(
+            data=f"hi:{tok}:v:pavo",
+            id="qvpavo",
+            from_user=NS(id=42, full_name="Owner", first_name="Owner"),
+            message=NS(chat_id=42, chat=NS(type="private"), message_id=501, message_thread_id=None),
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+            edit_message_reply_markup=AsyncMock(),
+        )
+        with patch.dict(sys.modules, {"gateway.platforms.base": NS(MessageEvent=lambda **k: NS(**k))}):
+            await intake_callbacks.handle(ok_adapter, NS(callback_query=pavo_query, update_id=22))
         ok_adapter.handle_message.assert_awaited_once()
         dispatched_ev = ok_adapter.handle_message.call_args.args[0]
         self.assertTrue(str(dispatched_ev.message_id).isdigit())
         self.assertIn("duration = 120 seconds", dispatched_ev.text)
+        self.assertIn("--video-provider pavo", dispatched_ev.text)
+        self.assertIn("Pavo AI", pavo_query.edit_message_text.call_args.kwargs["text"])
 
     async def test_own_script_button_and_option_pick_callbacks(self):
         sent_cards = []
@@ -181,7 +216,8 @@ class IntakeAndProgressTests(unittest.IsolatedAsyncioTestCase):
             handle_message=AsyncMock(),
         )
         source = NS(platform="telegram", chat_type="dm", chat_id="42", user_id="42")
-        with patch("runtime.intake_callbacks.Telegram.call", fake_call):
+        with patch("runtime.intake_callbacks.Telegram.call", fake_call), \
+             patch.dict(sys.modules, {"gateway.platforms.base": NS(MessageEvent=lambda **k: NS(**k))}):
             await lifecycle.route(adapter, _Event(text="/new", source=source, message_id="m2"))
             ctrl = c.read(lifecycle.control_file())
             script_q = NS(
@@ -195,9 +231,20 @@ class IntakeAndProgressTests(unittest.IsolatedAsyncioTestCase):
             await intake_callbacks.handle(adapter, NS(callback_query=script_q, update_id=21))
             script_ev = _Event(text="मेरी अपनी कहानी की पहली लाइन\nदूसरी लाइन", source=source, message_id="m3")
             handled = await lifecycle.route(adapter, script_ev)
+            self.assertTrue(handled)
+            self.assertTrue(any("Choose which video generator to use" in item[1].get("text", "") for item in sent_cards))
+            vibes_q = NS(
+                data=f"hi:{ctrl['intake_token']}:v:vibes",
+                id="qvv",
+                from_user=NS(id=42, full_name="Owner", first_name="Owner"),
+                message=NS(chat_id=42, chat=NS(type="private"), message_id=601, message_thread_id=None),
+                answer=AsyncMock(),
+                edit_message_text=AsyncMock(),
+            )
+            await intake_callbacks.handle(adapter, NS(callback_query=vibes_q, update_id=211))
 
-        self.assertTrue(handled)
         self.assertIn("OWN SCRIPT", adapter.handle_message.call_args.args[0].text)
+        self.assertIn("--video-provider vibes", adapter.handle_message.call_args.args[0].text)
 
         # Now bind project and test Option 1 click -> dispatches option-a + "Generating a storyboard..."
         lifecycle.bind_new_project(self.proj, ctrl["id"])
@@ -229,6 +276,40 @@ class IntakeAndProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(res["telegram_intake_buttons"])
         self.assertIn('data.startswith("hg:")', first)
         self.assertIn('data.startswith("hi:")', first)
+
+    async def test_vibes_reset_card_dispatches_fresh_vibes_in_both_chromes_preserving_images(self):
+        p_full = plan()
+        c.accept_plan(p_full, {}, "option-a")
+        c.save(self.proj, p_full)
+        adapter = NS(
+            _is_callback_user_authorized=lambda *a, **k: True,
+            build_source=lambda **k: NS(platform="telegram", **k),
+            handle_message=AsyncMock(),
+        )
+        sent = []
+
+        def fake_call(self, method, data=None, files=None):
+            sent.append((method, dict(data or {})))
+            return {"message_id": 888}
+
+        with patch("runtime.intake_callbacks.Telegram.call", fake_call):
+            res = notifications.notify("vibes-reset", project=str(self.proj), text="Testing fresh Vibes")
+        self.assertTrue(res["sent"])
+        ctrl = c.read(lifecycle.control_file())
+        q_all = NS(
+            data=f"hi:{ctrl['vibes_reset_token']}:f:all",
+            id="qf1",
+            from_user=NS(id=42, full_name="Owner", first_name="Owner"),
+            message=NS(chat_id=42, chat=NS(type="private"), message_id=888, message_thread_id=None),
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        )
+        with patch.dict(sys.modules, {"gateway.platforms.base": NS(MessageEvent=lambda **k: NS(**k))}):
+            await intake_callbacks.handle(adapter, NS(callback_query=q_all, update_id=31))
+        dispatched = adapter.handle_message.call_args.args[0].text
+        self.assertIn("--fresh-vibes --all-scenes", dispatched)
+        self.assertIn(str(self.proj), dispatched)
+        self.assertEqual("active", c.read(lifecycle.control_file())["status"])
 
 
 if __name__ == "__main__":

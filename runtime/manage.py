@@ -93,7 +93,12 @@ def configure():
             "cli": ["terminal", "file", "skills"],
             "telegram": ["terminal", "file", "skills"],
         },
-        agent={"max_turns": 90, "disabled_toolsets": []},
+        agent={
+            "max_turns": 90,
+            "disabled_toolsets": [],
+            "gateway_timeout": 7200,
+            "gateway_timeout_warning": 3600,
+        },
         approvals=approvals,
         compression={"enabled": True, "threshold": 0.40, "target_ratio": 0.15, "protect_last_n": 8, "protect_first_n": 0},
         student={"workspace": str(ROOT), "browser_profile_dir": str(LOCAL / "chrome-profile")},
@@ -108,9 +113,10 @@ def configure():
         "You orchestrate this user's Hindi folk-horror video pipeline. Read skills/horror-studio/SKILL.md.\n"
         f"Workspace: {ROOT}. Native Windows runs Git Bash syntax; invoke studio.py through the runtime Python.\n"
         "Never micromanage browser clicks or guess web elements. Browser automation runs deterministically via "
-        "python studio.py flow, python studio.py vibes, python studio.py tts, and python studio.py edit "
+        "python studio.py chatgpt-ideas, python studio.py chatgpt-build, python studio.py flow-agent (or flow), "
+        "python studio.py video (Vibes.ai), python studio.py tts, and python studio.py edit "
         "using the persistent .local/chrome-profile.\n"
-        "Only script intake/selection and the numbered Telegram scene gallery are creative checkpoints. "
+        "Only Idea selection (3 ChatGPT ideas) and the numbered Telegram scene gallery are creative checkpoints. "
         "Never print .env or secrets. Resume saved projects without duplicating queued jobs.\n"
         + telegram_policy
         + "\n"

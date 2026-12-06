@@ -342,9 +342,11 @@ class BrowserSessionTests(unittest.TestCase):
         self.assertTrue(report["vibes_second_profile_ready"])
 
         vibes_args = cli.parser().parse_args(["vibes"])
-        self.assertEqual(60.0, vibes_args.gap)
-        self.assertEqual(2, vibes_args.in_flight)
+        self.assertEqual(95.0, vibes_args.gap)
+        self.assertEqual(1, vibes_args.in_flight)
         self.assertFalse(vibes_args.no_second_profile)
+        self.assertFalse(vibes_args.fresh_vibes)
+        self.assertFalse(vibes_args.all_scenes)
 
     def test_seed_default_config_preserves_existing_intro_across_login(self):
         from studio import cli
@@ -410,7 +412,7 @@ class BrowserSessionTests(unittest.TestCase):
         cmd1, cmd2 = popen.call_args_list[0][0][0], popen.call_args_list[1][0][0]
         self.assertIn("--window-position=40,40", cmd1)
         self.assertIn("--window-position=180,90", cmd2)
-        self.assertEqual([selectors.FLOW_URL, selectors.VIBES_URL, selectors.AI_STUDIO_SPEECH_URL], [u for u in cmd1 if str(u).startswith("http")])
+        self.assertEqual([selectors.CHATGPT_URL, selectors.FLOW_URL, selectors.VIBES_URL, selectors.AI_STUDIO_SPEECH_URL], [u for u in cmd1 if str(u).startswith("http")])
         self.assertEqual([selectors.VIBES_URL], [u for u in cmd2 if str(u).startswith("http")])
 
         # Case 2: If an isolated agent shell hides Chrome windows, clean up hidden windows and report visible=False.
@@ -436,11 +438,61 @@ class BrowserSessionTests(unittest.TestCase):
         self.assertTrue(fin["secondary_saved"])
         self.assertEqual(2, close_fin.call_count)
         saved_cfg = c.read(self.root / ".local/config.json")
+        self.assertIn("chatgpt", saved_cfg["browser"])
         self.assertIn("flow", saved_cfg["browser"])
         self.assertIn("vibes", saved_cfg["browser"])
         self.assertIn("google-ai-studio", saved_cfg["browser"])
         self.assertIn("vibes_secondary", saved_cfg["browser"])
         self.assertIs(False, saved_cfg["preferences"]["skip_intro"])
+
+    def test_profile_chrome_pids_does_not_collide_between_profile_and_profile_2(self):
+        from types import SimpleNamespace
+
+        p1 = self.root / ".local/chrome-profile"
+        p2 = self.root / ".local/chrome-profile-2"
+        p1.mkdir(parents=True, exist_ok=True)
+        p2.mkdir(parents=True, exist_ok=True)
+        fake_procs = [
+            SimpleNamespace(info={"pid": 101, "name": "chrome.exe", "cmdline": ["chrome.exe", f"--user-data-dir={p1.resolve()}", "--new-window"]}),
+            SimpleNamespace(info={"pid": 202, "name": "chrome.exe", "cmdline": ["chrome.exe", f"--user-data-dir={p2.resolve()}", "--new-window"]}),
+        ]
+        with patch("psutil.process_iter", return_value=fake_procs):
+            self.assertEqual([101], browser_session._profile_chrome_pids(p1))
+            self.assertEqual([202], browser_session._profile_chrome_pids(p2))
+
+    def test_recover_cdp_and_cleanup_orphan_helpers(self):
+        from types import SimpleNamespace
+
+        p1 = (self.root / ".local/chrome-profile").resolve()
+        p1.mkdir(parents=True, exist_ok=True)
+        main_proc = SimpleNamespace(info={"pid": 301, "name": "chrome.exe", "cmdline": ["chrome.exe", f"--user-data-dir={p1}", "--remote-debugging-port=54321", "--new-window"]})
+        crash_proc = SimpleNamespace(info={"pid": 302, "name": "chrome.exe", "cmdline": ["chrome.exe", "--type=crashpad-handler", f"--user-data-dir={p1}"]})
+        with patch("psutil.process_iter", return_value=[main_proc, crash_proc]), \
+             patch("runtime.browser_session._cdp_is_alive", side_effect=lambda port: port == 54321):
+            self.assertEqual((54321, 301), browser_session._recover_cdp_from_processes(p1))
+
+        # Orphan non-main crashpad helper with no main browser process gets terminated cleanly.
+        terminated = []
+
+        class _FakeProc:
+            def __init__(self, pid):
+                self.pid = pid
+            def terminate(self):
+                terminated.append(self.pid)
+
+        state = {"cleared": False}
+
+        def fake_iter(_attrs):
+            return [] if state["cleared"] else [crash_proc]
+
+        def fake_process(pid):
+            state["cleared"] = True
+            return _FakeProc(pid)
+
+        with patch("psutil.process_iter", side_effect=fake_iter), \
+             patch("psutil.Process", side_effect=fake_process):
+            browser_session._cleanup_orphan_chrome_helpers(p1, wait_seconds=2.5)
+        self.assertEqual([302], terminated)
 
 
 if __name__ == "__main__":

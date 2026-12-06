@@ -80,6 +80,152 @@ class SkipIntroTests(unittest.TestCase):
             self.assertLess(result['duration_seconds'], 1.0)
             self.assertEqual(report['story_frames'], len(editor.frame_hashes(result['video_path'])))
 
+    def test_keep_full_scenes_preserves_every_source_frame_even_when_audio_is_shorter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'source.mp4'
+            speech = root / 'speech.wav'
+            editor.ff(['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=24',
+                       '-t', '2.0', '-c:v', 'libx264', '-profile:v', 'high', '-level:v', '3.1',
+                       '-pix_fmt', 'yuv420p', '-an', source])
+            editor.ff(['-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=0.70',
+                       '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=mono:d=1.30',
+                       '-filter_complex', '[0:a][1:a]concat=n=2:v=0:a=1[out]', '-map', '[out]',
+                       '-c:a', 'pcm_s16le', speech])
+            plan = {'title': 'Full scenes test', 'scenes': [{'scene': 1, 'audio_mode': 'narration'}]}
+            project = root / 'proj'
+            project.mkdir()
+            cfg = {'preferences': {'skip_intro': True}}
+            state = {'selections': {'1': {'file': str(source)}}, 'audio': {'1': {'file': str(speech)}}}
+            with patch.object(c, 'LOCAL', root), patch.object(c, 'config', return_value=cfg), \
+                 patch.object(c, 'ready'), patch.object(c, 'update'), \
+                 patch.object(c, 'checked_file', side_effect=lambda _path, item: Path(item['file'])):
+                result = editor.render(project / 'plan.json', plan, state, keep_full_scenes=True)
+            report = c.read(result['edit_report'])
+            self.assertTrue(report['source_story_frames_identical'])
+            self.assertEqual(0.0, report['dead_tail_trimmed_seconds'])
+            self.assertAlmostEqual(2.0, result['duration_seconds'], delta=0.12)
+
+    def test_five_second_story_clip_preserves_internal_pauses_and_action_tail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'source-5s.mp4'
+            speech = root / 'speech-paused.wav'
+            editor.ff(['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=24',
+                       '-t', '5.0', '-c:v', 'libx264', '-profile:v', 'high', '-level:v', '3.1',
+                       '-pix_fmt', 'yuv420p', '-an', source])
+            # 1.0s clause + 0.30s natural breath pause + 1.0s clause + 2.7s silence
+            editor.ff(['-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1.0',
+                       '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=mono:d=0.30',
+                       '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1.0',
+                       '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=mono:d=2.70',
+                       '-filter_complex', '[0:a][1:a][2:a][3:a]concat=n=4:v=0:a=1[out]', '-map', '[out]',
+                       '-c:a', 'pcm_s16le', speech])
+            plan = {'title': '5s Pacing Test', 'scenes': [{'scene': 1, 'audio_mode': 'narration'}]}
+            project = root / 'proj5'
+            project.mkdir()
+            cfg = {'preferences': {'skip_intro': True}}
+            state = {'selections': {'1': {'file': str(source)}}, 'audio': {'1': {'file': str(speech)}}}
+            with patch.object(c, 'LOCAL', root), patch.object(c, 'config', return_value=cfg), \
+                 patch.object(c, 'ready'), patch.object(c, 'update'), \
+                 patch.object(c, 'checked_file', side_effect=lambda _path, item: Path(item['file'])):
+                result = editor.render(project / 'plan.json', plan, state)
+            report = c.read(result['edit_report'])
+            sc_rep = report['scenes'][0]
+            # Preserves the 0.30s natural internal pause AND never chops a 5s action shot below 3.60s.
+            self.assertEqual(1, len(sc_rep['kept_intervals']))
+            self.assertGreaterEqual(sc_rep['speech_seconds'], 2.2)
+            self.assertGreaterEqual(result['duration_seconds'], 3.55)
+
+    def test_clean_speech_leaves_internal_pauses_uncut_when_span_fits_clip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'source-5s.mp4'
+            speech = root / 'speech-long-pause.wav'
+            editor.ff(['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=24',
+                       '-t', '5.0', '-c:v', 'libx264', '-profile:v', 'high', '-level:v', '3.1',
+                       '-pix_fmt', 'yuv420p', '-an', source])
+            # 0.80s speech + 0.70s internal pause + 0.80s speech (2.30s span) + 2.70s trailing silence.
+            editor.ff(['-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=0.80',
+                       '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=mono:d=0.70',
+                       '-f', 'lavfi', '-i', 'sine=frequency=520:sample_rate=48000:duration=0.80',
+                       '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=mono:d=2.70',
+                       '-filter_complex', '[0:a][1:a][2:a][3:a]concat=n=4:v=0:a=1[out]', '-map', '[out]',
+                       '-c:a', 'pcm_s16le', speech])
+            plan = {'title': 'Uncut Speech + Back Tail Trim', 'scenes': [{'scene': 1, 'audio_mode': 'narration'}]}
+            project = root / 'proj'
+            project.mkdir()
+            cfg = {'preferences': {'skip_intro': True}}
+            state = {'selections': {'1': {'file': str(source)}}, 'audio': {'1': {'file': str(speech)}}}
+            with patch.object(c, 'LOCAL', root), patch.object(c, 'config', return_value=cfg), \
+                 patch.object(c, 'ready'), patch.object(c, 'update'), \
+                 patch.object(c, 'checked_file', side_effect=lambda _path, item: Path(item['file'])):
+                result = editor.render(project / 'plan.json', plan, state)
+            sc_rep = c.read(result['edit_report'])['scenes'][0]
+            self.assertEqual(1, len(sc_rep['kept_intervals']))  # Zero internal audio cuts!
+            self.assertEqual(1.0, sc_rep['tempo_multiplier'])
+            self.assertGreaterEqual(sc_rep['speech_seconds'], 2.2)
+            self.assertGreater(sc_rep['trimmed_seconds'], 1.0)
+
+    def test_logo_onboarding_geometry_scaling_and_render_overlay(self):
+        # 1. Exact geometry check at 1280x720 and proportional scaling at 1920x1080 & 2560x1440.
+        g720 = editor.logo_layout(1280, 720, 200, 200)
+        self.assertEqual({'width': 76, 'height': 76, 'x': 1132, 'y': 569, 'right_margin': 72, 'bottom_margin': 75, 'canvas_width': 1280, 'canvas_height': 720}, g720)
+        g1080 = editor.logo_layout(1920, 1080, 200, 200)
+        self.assertEqual({'width': 114, 'height': 114, 'x': 1698, 'y': 854, 'right_margin': 108, 'bottom_margin': 112, 'canvas_width': 1920, 'canvas_height': 1080}, g1080)
+        g2k = editor.logo_layout(2560, 1440, 200, 200)
+        self.assertEqual({'width': 152, 'height': 152, 'x': 2264, 'y': 1138, 'right_margin': 144, 'bottom_margin': 150, 'canvas_width': 2560, 'canvas_height': 1440}, g2k)
+
+        # 2. Onboarding asks for logo whenever intro onboarding is enabled (skip_intro=False).
+        with patch.object(c, 'config', return_value={
+            'intro': {'file': 'intro/demo.mp4', 'sha256': 'a' * 64},
+            'preferences': {'skip_intro': False},
+            'browser': {s: {'observed_at': c.now()} for s in ('flow', 'vibes', 'google-ai-studio')},
+            'voices': {'google-ai-studio': {'observed_at': c.now()}},
+        }):
+            self.assertIn('Valid channel logo image missing', c.onboarding_errors())
+
+        # 3. Real FFmpeg composite places the square logo cleanly at x=1132, y=569 on 1280x720.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'source.mp4'
+            logo_png = root / 'channel-logo.png'
+            editor.ff(['-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=1280x720:r=24:d=0.5',
+                       '-c:v', 'libx264', '-profile:v', 'high', '-level:v', '3.1', '-pix_fmt', 'yuv420p', str(source)])
+            editor.ff(['-v', 'error', '-f', 'lavfi', '-i', 'color=c=red:s=100x100:d=0.1', '-frames:v', '1', str(logo_png)])
+            stored_logo = root / 'logo/logo.png'
+            stored_logo.parent.mkdir(parents=True)
+            stored_logo.write_bytes(logo_png.read_bytes())
+
+            project = root / 'proj-logo'
+            project.mkdir()
+            plan = {'title': 'Logo Overlay Test', 'scenes': [{'scene': 1, 'audio_mode': 'ambient'}]}
+            cfg = {
+                'preferences': {'skip_intro': True, 'skip_logo': False},
+                'logo': {'file': 'logo/logo.png', 'sha256': c.digest(stored_logo), 'width': 100, 'height': 100},
+            }
+            state = {'selections': {'1': {'file': str(source)}}}
+            with patch.object(c, 'LOCAL', root), patch.object(c, 'config', return_value=cfg), \
+                 patch.object(c, 'ready'), patch.object(c, 'update'), \
+                 patch.object(c, 'checked_file', side_effect=lambda _p, item: Path(item['file'])):
+                res = editor.render(project / 'plan.json', plan, state)
+
+            rep = c.read(res['edit_report'])
+            self.assertEqual(1132, rep['logo']['x'])
+            self.assertEqual(569, rep['logo']['y'])
+            self.assertEqual(76, rep['logo']['height'])
+            # Inspect RGB raw bytes cleanly via direct binary subprocess check.
+            import subprocess
+            rgb_bytes = subprocess.check_output([
+                c.binary('ffmpeg'), '-hide_banner', '-v', 'error', '-i', res['video_path'],
+                '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-',
+            ])
+            px_in = ((600 * 1280) + 1160) * 3
+            px_out = ((100 * 1280) + 100) * 3
+            self.assertGreater(rgb_bytes[px_in], 180)
+            self.assertLess(rgb_bytes[px_in + 1], 40)
+            self.assertLess(rgb_bytes[px_out], 20)
+
 
 if __name__ == '__main__':
     unittest.main()

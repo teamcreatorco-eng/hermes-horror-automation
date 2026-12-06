@@ -88,9 +88,12 @@ class RunLifecycle(unittest.TestCase):
         event=Event('Continue',NS(platform='telegram',chat_type='dm',chat_id='42',user_id='42'))
         with patch('runtime.settings.credentials',return_value={'TELEGRAM_ALLOWED_USERS':'42'}):
             self.assertFalse(asyncio.run(lifecycle.route(Adapter(),event)))
+            self.assertIn('[Resume context: active project is', event.text)
             lifecycle.require_active(self.old)
             lifecycle.transition('new')
-            self.assertFalse(asyncio.run(lifecycle.route(Adapter(),event)))
+            event_after_new=Event('Continue',NS(platform='telegram',chat_type='dm',chat_id='42',user_id='42'))
+            self.assertFalse(asyncio.run(lifecycle.route(Adapter(),event_after_new)))
+            self.assertEqual('Continue', event_after_new.text)
             with self.assertRaises(ValueError):lifecycle.require_active(self.old)
 
     def test_later_stop_supersedes_awaiting_reset_and_old_intake_token(self):

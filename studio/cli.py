@@ -14,36 +14,83 @@ def parser():
     p = argparse.ArgumentParser(description='Hermes Horror Automation: project tools, scene gallery and source-preserving editing.')
     sub = p.add_subparsers(dest='command', required=True)
     sub.add_parser('doctor')
-    setup = sub.add_parser('setup'); setup.add_argument('--install-tools', action='store_true'); setup.add_argument('--skip-intro', action='store_true')
+    setup = sub.add_parser('setup'); setup.add_argument('--install-tools', action='store_true'); setup.add_argument('--skip-intro', action='store_true'); setup.add_argument('--skip-logo', action='store_true')
     intro = sub.add_parser('intro'); intro.add_argument('--file', required=True)
+    logo = sub.add_parser('logo'); logo.add_argument('--file', required=True)
     browser = sub.add_parser('browser-check'); browser.add_argument('--service', choices=c.DOMAINS, required=True); browser.add_argument('--url', required=True); browser.add_argument('--evidence', required=True)
     voices = sub.add_parser('voices'); voices.add_argument('--import-file')
     sub.add_parser('onboarding-status')
-    login = sub.add_parser('login'); login.add_argument('--profile-dir'); login.add_argument('--vibes-only', action='store_true'); login.add_argument('--count', type=int, choices=(1, 2)); login.add_argument('--detach', action='store_true'); login.add_argument('--finish', action='store_true')
+    login = sub.add_parser('login'); login.add_argument('--profile-dir'); login.add_argument('--vibes-only', action='store_true'); login.add_argument('--chatgpt-only', action='store_true'); login.add_argument('--pavo-only', action='store_true'); login.add_argument('--count', type=int, choices=(1, 2)); login.add_argument('--detach', action='store_true'); login.add_argument('--finish', action='store_true')
     new = sub.add_parser('new'); new.add_argument('--title', required=True); new.add_argument('--duration', type=int)
     new.add_argument('--source', choices=('supplied','scratch'), default='scratch')
+    new.add_argument('--video-provider', choices=c.VIDEO_PROVIDERS, default='vibes', help='Selected video generation backend (vibes | pavo)')
+    new.add_argument('--workflow', choices=('chatgpt', 'legacy'), default='chatgpt', help='Prompt/image pipeline: chatgpt (ChatGPT + Flow Agent) or legacy (NVIDIA + tile Flow)')
     new.add_argument('--request-id')
     resume=sub.add_parser('resume');resume.add_argument('--project',required=True)
-    for name in ('status', 'validate', 'preflight', 'draft-options', 'build-storyboard', 'accept-script', 'append-scenes', 'flow', 'gallery-prepare', 'gallery-send', 'gallery-decision', 'vibes', 'tts', 'replacement-batch', 'asset', 'choose-voice', 'review-take', 'select', 'audio', 'ready', 'edit', 'motion-prompt'):
+    for name in ('status', 'validate', 'preflight', 'chatgpt-ideas', 'chatgpt-build', 'draft-options', 'build-storyboard', 'accept-script', 'append-scenes', 'flow', 'flow-agent', 'gallery-prepare', 'gallery-send', 'gallery-decision', 'vibes', 'pavo', 'upscale', 'video', 'tts', 'replacement-batch', 'asset', 'choose-voice', 'review-take', 'select', 'audio', 'ready', 'edit', 'motion-prompt'):
         sp = sub.add_parser(name); sp.add_argument('--project', '--plan', help='Plan path or project directory; defaults to the saved current project')
+        if name == 'chatgpt-ideas':
+            sp.add_argument('--category', default='', help='Optional horror category (auto-rotates proven + fresh categories if omitted)')
+            sp.add_argument('--count', type=int, default=3, help='Number of story ideas to request in ChatGPT (default: 3)')
+            sp.add_argument('--no-telegram', action='store_true', help='Skip sending clickable Telegram idea picker card')
+        if name == 'chatgpt-build':
+            sp.add_argument('--idea', default='idea-1', help='Selected ChatGPT idea (idea-1, idea-2, idea-3, or 1/2/3)')
+            sp.add_argument('--language', default='Hinglish', help='Story language placeholder for ChatGPT Step 3 (default: Hinglish)')
         if name == 'draft-options':
             sp.add_argument('--concept', default='', help='Optional premise or theme for story drafting')
         if name == 'build-storyboard':
             sp.add_argument('--source', choices=('supplied', 'option-a', 'option-b'), required=True)
         if name == 'flow':
             sp.add_argument('--no-gallery', action='store_true')
+            sp.add_argument('--legacy-flow', action='store_true', help='Force legacy 3-wave tile Flow runner even on chatgpt plans')
+        if name == 'flow-agent':
+            sp.add_argument('--no-gallery', action='store_true')
         if name == 'vibes':
-            sp.add_argument('--gap', type=float, default=60.0, help='Minimum seconds between Vibes submissions per account (default: 60s)')
-            sp.add_argument('--in-flight', type=int, default=2, help='Maximum concurrent active Vibes batches per account (default: 2)')
+            sp.add_argument('--gap', type=float, default=95.0, help='Maximum wait seconds between Vibes submissions per account (default: 95s)')
+            sp.add_argument('--in-flight', type=int, default=1, help='Maximum concurrent active Vibes batches per account (default: 1)')
             sp.add_argument('--second-profile', help='Optional secondary Chrome profile directory for 2x Vibes speed (defaults to .local/chrome-profile-2 if initialized)')
             sp.add_argument('--no-second-profile', action='store_true', help='Disable automatic secondary Chrome Vibes profile')
+            sp.add_argument('--fresh-vibes', action='store_true', help='Create fresh Vibes projects in both Chrome profiles before submitting')
+            sp.add_argument('--all-scenes', action='store_true', help='With --fresh-vibes, also clear prior scene video selections and re-animate all scenes cleanly')
+        if name == 'pavo':
+            sp.add_argument('--gap', type=float, default=60.0, help='Seconds to wait before creating the next New Work Pavo chat per account (default: 60s)')
+            sp.add_argument('--stagger', type=float, default=0.0, help='Optional stagger delay before secondary Chrome first Pavo chat (default: 0s simultaneous)')
+            sp.add_argument('--upscale-tabs', type=int, default=2, help='Concurrent free.upscaler.video tabs per Chrome for 2K Detail upscaling (default: 2)')
+            sp.add_argument('--no-upscale', action='store_true', help='Skip free.upscaler.video 2K Detail upscaling and keep 720p Pavo clips')
+            sp.add_argument('--second-profile', help='Optional secondary Chrome profile directory (defaults to .local/chrome-profile-2 if initialized)')
+            sp.add_argument('--no-second-profile', action='store_true', help='Disable automatic secondary Chrome profile')
+            sp.add_argument('--fresh', action='store_true', help='Clear saved Pavo job tracking before starting')
+            sp.add_argument('--all-scenes', action='store_true', help='Regenerate and replace prior scene selections cleanly')
+        if name == 'upscale':
+            sp.add_argument('--upscale-tabs', type=int, default=2, help='Concurrent free.upscaler.video tabs per Chrome (default: 2)')
+            sp.add_argument('--second-profile', help='Optional secondary Chrome profile directory')
+            sp.add_argument('--no-second-profile', action='store_true', help='Disable automatic secondary Chrome profile')
+            sp.add_argument('--force', action='store_true', help='Re-upscale even if selection is already 2K (2560x1440)')
+        if name == 'video':
+            sp.add_argument('--provider', choices=c.VIDEO_PROVIDERS, help='Override plan video_provider (vibes | pavo)')
+            sp.add_argument('--gap', type=float, help='Seconds between submissions per account')
+            sp.add_argument('--stagger', type=float, default=0.0, help='Secondary Chrome stagger delay in seconds (Pavo, default: 0s)')
+            sp.add_argument('--in-flight', type=int, default=1, help='Maximum concurrent Vibes batches per account')
+            sp.add_argument('--upscale-tabs', type=int, default=2, help='Concurrent free.upscaler.video tabs per Chrome (Pavo)')
+            sp.add_argument('--no-upscale', action='store_true', help='Skip 2K Detail upscaling (Pavo)')
+            sp.add_argument('--second-profile', help='Optional secondary Chrome profile directory')
+            sp.add_argument('--no-second-profile', action='store_true', help='Disable automatic secondary Chrome profile')
+            sp.add_argument('--fresh-vibes', action='store_true', help='Create fresh provider sessions before submitting')
+            sp.add_argument('--all-scenes', action='store_true', help='Clear prior scene video selections and regenerate all scenes cleanly')
         if name == 'tts':
             sp.add_argument('--provider', choices=c.PROVIDERS)
             sp.add_argument('--voice')
             sp.add_argument('--direction')
+            sp.add_argument('--chunk-mode', choices=('full', 'scene'), default='full', help='Generate contiguous narrative blocks at once (full, default) or one clip per scene (scene)')
+            sp.add_argument('--target-seconds', type=float, help='Optional target spoken duration in seconds (default fits naturally inside selected video clips)')
+            sp.add_argument('--from-audio', help='Split and align a single full-script WAV file across all non-native scenes without opening Chrome')
+            sp.add_argument('--force', action='store_true', help='Archive existing narration files to _backups and regenerate cleanly')
+        if name == 'edit':
+            sp.add_argument('--full-scenes', action='store_true', help='Keep full Vibes clip lengths without trimming trailing pauses')
+            sp.add_argument('--min-trim-excess', type=float, default=0.10, help='Minimum seconds of excess trailing silence required before trimming a video clip (default: 0.10s)')
         if name in ('status', 'validate', 'preflight'):
             sp.add_argument('--json', action='store_true', help=argparse.SUPPRESS)
-        if name == 'accept-script': sp.add_argument('--source', choices=('supplied','option-a','option-b'), required=True)
+        if name == 'accept-script': sp.add_argument('--source', choices=('supplied','option-a','option-b','idea-1','idea-2','idea-3'), required=True)
         if name == 'append-scenes':
             sp.add_argument('--chunk', required=True, help='JSON file with script/scenes (and optional review_scenes) chunk')
             sp.add_argument('--option', choices=('option-a', 'option-b'), help='Script option slot whose combined text should stay synced')
@@ -142,18 +189,19 @@ def _append_scene_chunk(path, plan, state, chunk_path, option_id=None):
 
 
 DEFAULT_AI_STUDIO_VOICES = [
-    {'id': name, 'name': name}
-    for name in ('Enzo', 'Riko', 'Sami', 'Zali', 'Achird', 'Zubenelgenubi')
+    {'id': 'Riko', 'name': 'Riko'},
 ]
 
 
-def _seed_default_config(cfg, *, skip_intro=False, refresh_voices=False):
-    """Populate safe first-run audio/intro defaults on .local/config.json without clobbering user choices."""
+def _seed_default_config(cfg, *, skip_intro=False, skip_logo=False, refresh_voices=False):
+    """Populate safe first-run audio/intro/logo defaults on .local/config.json without clobbering user choices."""
     prefs = cfg.setdefault('preferences', {})
     prefs.setdefault('audio_provider', 'google-ai-studio')
     prefs.setdefault('voices', {}).setdefault('NARRATOR', {'provider': 'google-ai-studio', 'id': 'Riko', 'name': 'Riko'})
     if skip_intro and not cfg.get('intro') and 'skip_intro' not in prefs:
         prefs['skip_intro'] = True
+    if (skip_logo or skip_intro) and not cfg.get('logo') and 'skip_logo' not in prefs:
+        prefs['skip_logo'] = True
     if refresh_voices:
         voices = cfg.setdefault('voices', {})
         existing = voices.get('google-ai-studio') or {}
@@ -210,8 +258,8 @@ def main():
             if command == 'setup':
                 c.LOCAL.mkdir(exist_ok=True); c.PROJECTS.mkdir(exist_ok=True)
                 cfg = c.config()
-                _seed_default_config(cfg, skip_intro=bool(getattr(args, 'skip_intro', False)))
-                if not (c.LOCAL/'config.json').exists() or getattr(args, 'skip_intro', False):
+                _seed_default_config(cfg, skip_intro=bool(getattr(args, 'skip_intro', False)), skip_logo=bool(getattr(args, 'skip_logo', False)))
+                if not (c.LOCAL/'config.json').exists() or getattr(args, 'skip_intro', False) or getattr(args, 'skip_logo', False):
                     c.save(c.LOCAL/'config.json', cfg)
                 if args.install_tools and not all(c.binary(n) for n in ('ffmpeg', 'ffprobe')):
                     if platform.system() == 'Windows' and shutil.which('winget'):
@@ -234,6 +282,17 @@ def main():
             cfg = c.config(); cfg['intro'] = {'file': out.relative_to(c.LOCAL).as_posix(), 'sha256': c.digest(out), 'duration_seconds': duration}
             cfg.setdefault('preferences', {})['skip_intro'] = False
             c.save(c.LOCAL/'config.json', cfg); emit(cfg['intro']); return
+        if command == 'logo':
+            src = Path(args.file).expanduser().resolve()
+            c.need(src.suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp'), 'Channel logo must be a PNG, JPG, or WebP image')
+            vstream = c.probe_image(src)
+            w, h = int(vstream['width']), int(vstream['height'])
+            out = c.LOCAL/'logo'/f'logo-{c.digest(src)[:12]}{src.suffix.lower()}'
+            out.parent.mkdir(parents=True, exist_ok=True)
+            if not out.exists(): shutil.copy2(src, out)
+            cfg = c.config(); cfg['logo'] = {'file': out.relative_to(c.LOCAL).as_posix(), 'sha256': c.digest(out), 'width': w, 'height': h}
+            cfg.setdefault('preferences', {})['skip_logo'] = False
+            c.save(c.LOCAL/'config.json', cfg); emit(cfg['logo']); return
         if command == 'browser-check':
             c.valid_url(args.url, args.service); c.text(args.evidence, 'browser evidence')
             cfg = c.config(); cfg.setdefault('browser', {})[args.service] = {'url': args.url, 'evidence': args.evidence, 'observed_at': c.now()}
@@ -261,15 +320,37 @@ def main():
         if command == 'login':
             from runtime.browser_session import finish_login_sessions, launch_login_sessions
             if args.finish:
-                result = finish_login_sessions(count=args.count, profile_dir=args.profile_dir, vibes_only=args.vibes_only)
+                result = finish_login_sessions(count=args.count, profile_dir=args.profile_dir, vibes_only=args.vibes_only, chatgpt_only=args.chatgpt_only, pavo_only=args.pavo_only)
             elif args.detach:
-                result = launch_login_sessions(count=(args.count or 1), profile_dir=args.profile_dir, vibes_only=args.vibes_only, detach=True)
+                result = launch_login_sessions(count=(args.count or 1), profile_dir=args.profile_dir, vibes_only=args.vibes_only, chatgpt_only=args.chatgpt_only, pavo_only=args.pavo_only, detach=True)
                 emit(result); return
             else:
-                result = launch_login_sessions(count=(args.count or 1), profile_dir=args.profile_dir, vibes_only=args.vibes_only, detach=False)
+                result = launch_login_sessions(count=(args.count or 1), profile_dir=args.profile_dir, vibes_only=args.vibes_only, chatgpt_only=args.chatgpt_only, pavo_only=args.pavo_only, detach=False)
 
             cfg = c.config()
-            if result.get('is_secondary') or (args.vibes_only and not result.get('secondary_saved')):
+            if args.pavo_only:
+                prim_prof = str(Path(result.get('primary_profile') or result.get('profile')).resolve())
+                cfg.setdefault('browser', {})['pavo'] = {
+                    'url': 'https://app.pavo-ai.work/chat',
+                    'profile': prim_prof,
+                    'evidence': f'Persistent {prim_prof} Pavo AI login session',
+                    'observed_at': c.now(),
+                }
+                if result.get('secondary_saved') and result.get('secondary_profile'):
+                    sec_prof = str(Path(result['secondary_profile']).resolve())
+                    cfg.setdefault('browser', {})['pavo_secondary'] = {
+                        'url': 'https://app.pavo-ai.work/chat',
+                        'profile': sec_prof,
+                        'evidence': f'Persistent {sec_prof} Pavo AI login session',
+                        'observed_at': c.now(),
+                    }
+            elif args.chatgpt_only:
+                cfg.setdefault('browser', {})['chatgpt'] = {
+                    'url': 'https://chatgpt.com/',
+                    'evidence': 'Persistent .local/chrome-profile ChatGPT login session',
+                    'observed_at': c.now(),
+                }
+            elif result.get('is_secondary') or (args.vibes_only and not result.get('secondary_saved')):
                 sec_prof = str(Path(result.get('primary_profile') or result.get('profile')).resolve())
                 key = 'vibes_secondary' if result.get('is_secondary') else 'vibes'
                 cfg.setdefault('browser', {})[key] = {
@@ -279,7 +360,7 @@ def main():
                     'observed_at': c.now(),
                 }
             else:
-                for service, url in (('flow', 'https://flow.google.com/'), ('vibes', 'https://vibes.ai/'), ('google-ai-studio', 'https://aistudio.google.com/generate-speech')):
+                for service, url in (('chatgpt', 'https://chatgpt.com/'), ('flow', 'https://flow.google.com/'), ('vibes', 'https://vibes.ai/'), ('google-ai-studio', 'https://aistudio.google.com/generate-speech')):
                     cfg.setdefault('browser', {})[service] = {'url': url, 'evidence': 'Persistent .local/chrome-profile login session', 'observed_at': c.now()}
                 if result.get('secondary_saved') and result.get('secondary_profile'):
                     sec_prof = str(Path(result['secondary_profile']).resolve())
@@ -299,12 +380,19 @@ def main():
             slug = re.sub(r'[^a-z0-9]+', '-', args.title.lower()).strip('-')[:45] or 'hindi-horror'
             folder = c.PROJECTS/f'{slug}-{uuid.uuid4().hex[:8]}'
             folder.mkdir(parents=True)
-            plan = {'format': 'antigravity.horror.v1', 'title': args.title, 'target_seconds': duration, 'script_source':args.source,
+            workflow_mode = 'legacy' if args.source == 'supplied' else args.workflow
+            plan = {'format': 'antigravity.horror.v1', 'title': args.title, 'target_seconds': duration, 'script_source': args.source,
+                    'video_provider': args.video_provider, 'workflow_mode': workflow_mode,
                     'script_options': [], 'script': [], 'characters': [], 'backgrounds': [], 'scenes': []}
             c.save(folder/'plan.json', plan); c.save(folder/'state.json', {'created_at': c.now()})
             from runtime.run_lifecycle import bind_new_project
             bind_new_project(folder/'plan.json',args.request_id)
-            emit({'project': str(folder/'plan.json'), 'next': 'Ask for supplied script or write two complete options, obtain choice/approval, then fill the plan.'}); return
+            next_msg = (
+                'Run chatgpt-ideas to generate 3 story ideas on chatgpt.com and send clickable Telegram buttons.'
+                if workflow_mode == 'chatgpt'
+                else 'Ask for supplied script or write two complete options, obtain choice/approval, then fill the plan.'
+            )
+            emit({'project': str(folder/'plan.json'), 'video_provider': args.video_provider, 'workflow_mode': workflow_mode, 'next': next_msg}); return
         if command=='resume':
             from runtime.run_lifecycle import resume_project
             selected,_,_=c.project(args.project)
@@ -319,6 +407,12 @@ def main():
             try: c.ready(path, plan, state); next_step = 'Ready to edit or inspect saved delivery'
             except (ValueError, KeyError, TypeError) as error: next_step = str(error)
             emit({'project': str(path), 'next': next_step, 'approval_current': state.get('approval', {}).get('plan_sha256') == c.plan_hash(plan), 'delivery': state.get('delivery')}); return
+        if command == 'chatgpt-ideas':
+            from runtime.chatgpt_runner import generate_ideas
+            emit(generate_ideas(path, category=args.category or '', idea_count=args.count, send_telegram=not args.no_telegram)); return
+        if command == 'chatgpt-build':
+            from runtime.chatgpt_runner import build_from_chatgpt
+            emit(build_from_chatgpt(path, idea_choice=args.idea, language=args.language)); return
         if command == 'draft-options':
             from runtime.storyboard_builder import draft_story_options
             emit(draft_story_options(path, concept=args.concept or '')); return
@@ -363,24 +457,72 @@ def main():
             c.accept_plan(plan,state,args.source)
             c.update(path, state); emit({'accepted_script':args.source}); return
         c.approved(plan, state)
+        if command == 'flow-agent':
+            from runtime.flow_agent_runner import run_flow_agent
+            emit(run_flow_agent(path, send_gallery=not args.no_gallery)); return
         if command == 'flow':
+            if plan.get('workflow_mode') == 'chatgpt' and not getattr(args, 'legacy_flow', False):
+                from runtime.flow_agent_runner import run_flow_agent
+                emit(run_flow_agent(path, send_gallery=not args.no_gallery)); return
             from runtime.flow_runner import run_flow
             emit(run_flow(path, send_gallery=not args.no_gallery)); return
-        if command == 'vibes':
-            from runtime.vibes_runner import run_vibes
+        if command == 'upscale':
+            from runtime.upscaler_runner import run_upscale
             secondary = False if args.no_second_profile else args.second_profile
+            emit(run_upscale(
+                path,
+                tabs_per_chrome=args.upscale_tabs,
+                second_profile_dir=secondary,
+                force=bool(args.force),
+            )); return
+        if command == 'pavo':
+            from runtime.pavo_runner import run_pavo
+            secondary = False if args.no_second_profile else args.second_profile
+            emit(run_pavo(
+                path,
+                submit_gap_seconds=60.0 if args.gap is None else args.gap,
+                secondary_delay_seconds=args.stagger,
+                upscale=not bool(args.no_upscale),
+                upscale_tabs_per_chrome=args.upscale_tabs,
+                second_profile_dir=secondary,
+                fresh=bool(getattr(args, 'fresh', False)),
+                clear_selections=bool(args.all_scenes),
+            )); return
+        if command in ('vibes', 'video'):
+            secondary = False if args.no_second_profile else args.second_profile
+            active_provider = (getattr(args, 'provider', None) or plan.get('video_provider') or 'vibes') if command == 'video' else 'vibes'
+            c.need(active_provider in c.VIDEO_PROVIDERS, f'Unsupported video_provider: {active_provider}')
+            if active_provider == 'pavo':
+                from runtime.pavo_runner import run_pavo
+                emit(run_pavo(
+                    path,
+                    submit_gap_seconds=60.0 if args.gap is None else args.gap,
+                    secondary_delay_seconds=getattr(args, 'stagger', 0.0),
+                    upscale=not bool(getattr(args, 'no_upscale', False)),
+                    upscale_tabs_per_chrome=getattr(args, 'upscale_tabs', 2),
+                    second_profile_dir=secondary,
+                    fresh=bool(getattr(args, 'fresh_vibes', False)),
+                    clear_selections=bool(args.all_scenes),
+                )); return
+            from runtime.vibes_runner import run_vibes
             emit(run_vibes(
                 path,
-                submit_gap_seconds=args.gap,
+                submit_gap_seconds=95.0 if args.gap is None else min(100.0, float(args.gap)),
                 max_in_flight=args.in_flight,
                 secondary_profile_dir=secondary,
+                fresh_vibes=bool(getattr(args, 'fresh_vibes', False)),
+                clear_selections=bool(args.all_scenes),
+                min_takes_to_review=4,
+                pick_best=True,
             )); return
         if command == 'tts':
             from runtime.tts_runner import run_tts
-            kwargs = {}
+            kwargs = {'chunk_mode': args.chunk_mode, 'force': bool(args.force)}
             if args.provider: kwargs['provider'] = args.provider
             if args.voice: kwargs['voice_name'] = args.voice
             if args.direction: kwargs['voice_direction'] = args.direction
+            if args.target_seconds is not None: kwargs['target_seconds'] = args.target_seconds
+            if args.from_audio: kwargs['from_audio'] = args.from_audio
             emit(run_tts(path, **kwargs)); return
         current = c.plan_hash(plan)
         if command.startswith('gallery-'):
@@ -478,7 +620,8 @@ def main():
             item = {'provider': args.provider, 'id': args.voice_id, 'name': voice['name'], 'plan_sha256': current, 'chosen_at': c.now()}
             state.setdefault('voices', {})[args.speaker] = item
         elif command == 'review-take':
-            c.line_for(plan, args.scene); c.valid_url(args.url, 'vibes'); c.text(args.batch, 'batch')
+            vp = plan.get('video_provider') or 'vibes'
+            c.line_for(plan, args.scene); c.valid_url(args.url, vp); c.text(args.batch, 'batch')
             c.need(args.full_playback, 'Full playback review required; a thumbnail or sampled screenshot is insufficient')
             observations = c.read(args.observations)
             for key in ('start', 'middle', 'end', 'motion', 'speech', 'continuity'):
@@ -490,17 +633,21 @@ def main():
             state.setdefault('reviews', {}).setdefault(str(args.scene), {}).setdefault(args.batch, {})[str(args.take)] = item
         elif command == 'select':
             c.line_for(plan, args.scene)
+            vp = plan.get('video_provider') or 'vibes'
             reviews = state.get('reviews', {}).get(str(args.scene), {}).get(args.batch, {})
             inputs = c.input_fingerprint(path, plan, state, args.scene)
-            c.validate_vibes_batch_reviews(args.scene, reviews, current, inputs)
+            if vp == 'pavo':
+                c.validate_pavo_batch_reviews(args.scene, reviews, current, inputs)
+            else:
+                c.validate_vibes_batch_reviews(args.scene, reviews, current, inputs)
             selected = reviews[str(args.take)]; c.need(selected['verdict'] == 'pass', 'Cannot select a rejected take')
             c.media(args.file, 'video')
             item = c.import_file(path, args.file, 'videos', f'scene-{args.scene:03}-take-{args.take}')
-            item.update(batch=args.batch, take=args.take, source_url=selected['url'], review_sha256=c.plan_hash(selected), plan_sha256=current)
+            item.update(batch=args.batch, take=args.take, provider=vp, source_url=selected['url'], review_sha256=c.plan_hash(selected), plan_sha256=current)
             state.setdefault('selections', {})[str(args.scene)] = item
         elif command == 'audio':
             line, scene = c.line_for(plan, args.scene)
-            c.need(scene['audio_mode'] != 'native', 'Native character dialogue must stay with the selected source video')
+            c.need(scene['audio_mode'] not in ('native', 'ambient'), 'Native character dialogue or ambient SFX beat stays with the selected source video')
             supplied = Path(args.text_file).read_text(encoding='utf-8-sig').rstrip('\r\n')
             c.need(supplied == line['text'], 'Audio text must match the locked Hindi line exactly')
             voice = state.get('voices', {}).get(line['speaker'], {})
@@ -513,7 +660,7 @@ def main():
             c.ready(path, plan, state)
             if command == 'ready': emit({'ready': True, 'scenes': len(plan['scenes'])}); return
             from .editor import render
-            emit(render(path, plan, state)); return
+            emit(render(path, plan, state, keep_full_scenes=bool(args.full_scenes), min_trim_excess=args.min_trim_excess)); return
         c.update(path, state); emit({'recorded': command, 'project': str(path)})
     except (RuntimeError, ValueError, KeyError, TypeError, OSError, json.JSONDecodeError) as error:
         print(f'ERROR: {error}', file=sys.stderr)

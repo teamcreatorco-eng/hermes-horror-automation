@@ -2816,6 +2816,947 @@ class VibesRunnerIntegrationTests(unittest.TestCase):
         goto_urls = [call.args[0] for call in page.goto.call_args_list]
         self.assertEqual([base_url, base_url], goto_urls)
 
+    def test_wrong_start_frame_and_server_cooldown_and_fresh_vibes_reset(self):
+        state = c.read(self.proj.with_name("state.json"))
+        state["vibes_batches"] = {"1": {"active_batch_id": "b-wf", "batches": {"b-wf": {"id": "b-wf"}}}}
+        attempts_used = {1: 0}
+        scene = self.plan_data["scenes"][0]
+
+        # 1. Wrong start frame error retries cleanly without consuming replacement_batches.
+        wf_batch = {
+            "id": "b-wf",
+            "take_urls": [],
+            "provider_error": "Vibes attached wrong start frame source(s): batch-01-content-3",
+        }
+        next_prompt = vibes_runner._prepare_retry_or_raise(
+            self.proj, state, scene, "ORIG_PROMPT", wf_batch, attempts_used, max_replacements=1
+        )
+        self.assertEqual("ORIG_PROMPT", next_prompt)
+        self.assertEqual(0, attempts_used[1])
+        self.assertEqual([], state.get("replacement_batches", {}).get("1", []))
+        self.assertEqual(1, state["vibes_batches"]["1"]["wrong_frame_retry_count"])
+
+        # 2. Server cooldown errors match "All video generation submissions failed" and "Something went wrong".
+        srv_batch = {"id": "b-srv", "take_urls": [], "provider_error": "All video generation submissions failed"}
+        self.assertTrue(vibes_runner._is_vibes_transient_cooldown_error(srv_batch))
+        self.assertEqual(75.0, vibes_runner._transient_cooldown_seconds(60.0, 1))
+        self.assertEqual(150.0, vibes_runner._transient_cooldown_seconds(60.0, 2))
+        self.assertAlmostEqual(0.45, vibes_runner._transient_cooldown_seconds(0.3, 1))
+
+        # 3. reset_vibes_state clears old Vibes project URLs while keeping Flow assets intact.
+        ctx_file = self.proj.with_name("browser-context.json")
+        c.save(
+            ctx_file,
+            {
+                "project_id": "flow-1",
+                "flow_project_url": "https://flow.google.com/project/flow-1",
+                "vibes_project_id": "vp-old-1",
+                "vibes_project_url": "https://vibes.ai/projects/vp-old-1",
+                "vibes_project_id_2": "vp-old-2",
+                "vibes_project_url_2": "https://vibes.ai/projects/vp-old-2",
+            },
+        )
+        state = c.read(self.proj.with_name("state.json"))
+        state["selections"] = {"1": {"file": "videos/s1.mp4", "sha256": "abc", "plan_sha256": c.plan_hash(self.plan_data)}}
+        c.update(self.proj, state)
+
+        res_rem = vibes_runner.reset_vibes_state(self.proj, clear_selections=False, close_browsers=False)
+        ctx_after = c.read(ctx_file)
+        self.assertEqual("flow-1", ctx_after["project_id"])
+        self.assertNotIn("vibes_project_url", ctx_after)
+        self.assertNotIn("vibes_project_url_2", ctx_after)
+        self.assertIn("1", c.read(self.proj.with_name("state.json"))["selections"])
+        self.assertEqual(2, len(res_rem["cleared_vibes_urls"]))
+
+        res_all = vibes_runner.reset_vibes_state(self.proj, clear_selections=True, close_browsers=False)
+        self.assertTrue(res_all["cleared_all_scenes"])
+        self.assertEqual({}, c.read(self.proj.with_name("state.json"))["selections"])
+
+    def test_fallback_prompts_sanitize_camera_and_minimal_ambient_strips_character_nouns(self):
+        scene = {
+            "scene": 10,
+            "action": "Pale ghost child stands beside hanging chain.",
+            "motion_prompt": "Ghost child points toward bell beside hanging chain.",
+            "camera": "Locked medium shot at eye level, slow pan right following Rohan placing the wrapped bell toward ghost child.",
+        }
+        safe_p = vibes_runner._safe_retry_motion_prompt(scene, "old")
+        self.assertNotIn("ghost child", safe_p.lower())
+        self.assertNotIn("pale pale", safe_p.lower())
+        self.assertNotIn("hanging chain", safe_p.lower())
+        self.assertNotIn(".:", safe_p)
+        self.assertIn("pale floating figure", safe_p.lower())
+
+        ambient_p = vibes_runner._minimal_ambient_motion_prompt(scene)
+        self.assertIn("Locked medium shot at eye level", ambient_p)
+        self.assertNotIn("Rohan", ambient_p)
+        self.assertNotIn("wrapped bell", ambient_p)
+        self.assertNotIn("ghost child", ambient_p.lower())
+        self.assertNotIn("..", ambient_p)
+
+    def test_pipelined_defers_single_scene_camera_only_failure_until_remaining_scenes_finish(self):
+        plan_obj = c.read(self.proj)
+        plan_obj["scenes"] = plan_obj["scenes"][:2]
+        plan_obj["script"] = plan_obj["script"][:2]
+        c.accept_plan(plan_obj, self.state, "option-a")
+        c.save(self.proj, plan_obj)
+        c.save(self.proj.with_name("state.json"), self.state)
+        visual_prompts.compile_plan(self.proj)
+        compiled = c.read(self.proj.with_name("visual-prompts.json"))
+        scene1_id = 1
+        state = c.read(self.proj.with_name("state.json"))
+        state["vibes_batches"] = {
+            str(scene1_id): {
+                "active_batch_id": "b-cam-1",
+                "batches": {
+                    "b-cam-1": {
+                        "id": "b-cam-1",
+                        "phase": "submitted",
+                        "submitted_prompt": vibes_runner._camera_only_motion_prompt(),
+                        "take_urls": [],
+                    }
+                },
+            }
+        }
+        c.save(self.proj.with_name("state.json"), state)
+
+        fake_page = MagicMock(url="https://vibes.ai/projects/vp-1")
+        fake_page.is_closed.return_value = False
+        review_page = MagicMock(url="https://vibes.ai/projects/vp-1")
+        review_page.is_closed.return_value = False
+
+        def fake_submit(page, path, scene_num, opening_file, motion_prompt, st, **kwargs):
+            batch = {"id": f"b-{scene_num}-ok", "phase": "submitted", "submitted_prompt": motion_prompt, "take_urls": ["https://vibes.ai/content/2-0"]}
+            st.setdefault("vibes_batches", {}).setdefault(str(scene_num), {"batches": {}})["batches"][batch["id"]] = batch
+            st["vibes_batches"][str(scene_num)]["active_batch_id"] = batch["id"]
+            return batch
+
+        def fake_sync(page, path, st, in_flight, project_base, project_id, **kwargs):
+            done = []
+            for entry in list(in_flight):
+                sc_num = entry["scene"]["scene"]
+                batch = entry["batch"]
+                if sc_num == scene1_id:
+                    batch["phase"] = "generated"
+                    batch["provider_error"] = "This content could not be generated. Please try a different prompt."
+                    batch["take_urls"] = []
+                else:
+                    batch["phase"] = "generated"
+                done.append(entry)
+            return done
+
+        def fake_dl(page, path, sc, batch, st, dl_dir, winner, take_urls, current_hash):
+            st.setdefault("selections", {})[str(sc["scene"])] = {"take": winner, "plan_sha256": current_hash}
+            vibes_runner._save_state(path, st)
+
+        with patch("runtime.vibes_runner._open_review_page", return_value=(review_page, False)), \
+             patch("runtime.vibes_runner._submit_vibes_batch", side_effect=fake_submit), \
+             patch("runtime.vibes_runner._sync_batch_takes", side_effect=fake_sync), \
+             patch("runtime.vibes_runner._capture_take_contact_sheets", return_value=({}, {})), \
+             patch("runtime.vision_fallback.review_vibes_takes", return_value={"takes": {"1": {"verdict": "pass", "start": "ok", "middle": "ok", "end": "ok", "motion": "ok", "speech": "N/A", "continuity": "ok"}}, "selected_take": 1}), \
+             patch("runtime.vibes_runner._download_and_select_winner", side_effect=fake_dl):
+            with self.assertRaisesRegex(RuntimeError, "Scene 1:.*camera-only"):
+                vibes_runner._run_pipelined_vibes(
+                    fake_page,
+                    self.proj,
+                    plan_obj,
+                    plan_obj["scenes"],
+                    compiled,
+                    state,
+                    "https://vibes.ai/projects/vp-1",
+                    self.root / "dl",
+                    lambda *a, **kw: {"takes": {"1": {"verdict": "pass"}}, "selected_take": 1},
+                    max_replacements=1,
+                    timeout_seconds=60,
+                    submit_gap_seconds=0.0,
+                    max_in_flight=2,
+                    poll_seconds=0.05,
+                )
+        final_state = c.read(self.proj.with_name("state.json"))
+        self.assertIn("2", final_state["selections"])
+
+    def test_run_vibes_auto_recompiles_stale_compiler_version(self):
+        vp_path = self.proj.with_name("visual-prompts.json")
+        vp = c.read(vp_path)
+        vp.pop("compiler_version", None)
+        c.save(vp_path, vp)
+
+        fake_ctx = MagicMock()
+        fake_ctx.pages = [MagicMock(url="https://vibes.ai/projects/vp-1")]
+        fake_ctx.pages[0].is_closed.return_value = False
+
+        @contextmanager
+        def fake_open(*args, **kwargs):
+            yield fake_ctx, self.root / "dl"
+
+        def mark_all(page, path, plan_obj, scene, batch, state, dl_dir, vision_fn, **kwargs):
+            state.setdefault("selections", {})[str(scene["scene"])] = {"plan_sha256": c.plan_hash(plan_obj)}
+            return True
+
+        with patch("studio.gallery.manifest", return_value={"id": "gal-1"}), \
+             patch("runtime.vibes_runner.open_session", fake_open), \
+             patch("runtime.vibes_runner._ensure_vibes_project", return_value={"vibes_project_url": "https://vibes.ai/projects/vp-1"}), \
+             patch("runtime.vibes_runner.compile_plan", wraps=visual_prompts.compile_plan) as compile_spy, \
+             patch("runtime.vibes_runner._configure_and_submit_batch", return_value={"id": "b1", "phase": "generated", "take_urls": ["https://vibes.ai/content/1"]}), \
+             patch("runtime.vibes_runner._review_and_download_batch", side_effect=mark_all):
+            vibes_runner.run_vibes(self.proj, secondary_profile_dir=False, submit_gap_seconds=0.0)
+        compile_spy.assert_called_once_with(self.proj)
+        self.assertEqual(visual_prompts.COMPILER_VERSION, c.read(vp_path).get("compiler_version"))
+
+    def test_rewrite_motion_prompt_from_approved_uses_selected_examples_and_sanitizes(self):
+        plan_obj = plan(shots=3)
+        st_obj = dict(self.state)
+        c.accept_plan(plan_obj, st_obj, "option-a")
+        c.save(self.proj, plan_obj)
+        c.save(self.proj.with_name("state.json"), st_obj)
+        c.save(self.proj.with_name("semantic-review.json"), review(plan_obj))
+        visual_prompts.compile_plan(self.proj)
+        compiled = c.read(self.proj.with_name("visual-prompts.json"))
+        current_hash = c.plan_hash(plan_obj)
+        st_obj["selections"] = {
+            "1": {"plan_sha256": current_hash},
+            "2": {"plan_sha256": current_hash},
+        }
+        seen_prompts = []
+
+        def fake_llm(prompt, **kwargs):
+            seen_prompts.append(prompt)
+            return {
+                "prompt": (
+                    "### HEADER\n"
+                    "2D semi-realistic cel-shaded cartoon illustration, bold clean outlines, teal-amber lighting.\n"
+                    "ACTION: A ghost child holds still gently beside a hanging chain.\n"
+                    "CAMERA: Locked medium shot at eye level, slow dolly push-in.\n"
+                    "PHYSICS & EFFECTS: Warm lamp flicker and drifting dust motes."
+                )
+            }
+
+        rewritten = vibes_runner._rewrite_motion_prompt_from_approved(
+            plan_obj["scenes"][2],
+            plan_obj,
+            compiled,
+            st_obj,
+            compiled["motions"]["3"]["prompt"],
+            "All video generation submissions failed",
+            llm_fn=fake_llm,
+        )
+        self.assertEqual(1, len(seen_prompts))
+        self.assertIn(compiled["motions"]["1"]["prompt"], seen_prompts[0])
+        self.assertIn(compiled["motions"]["2"]["prompt"], seen_prompts[0])
+        self.assertNotIn("### HEADER", rewritten)
+        self.assertNotIn("ghost child", rewritten.lower())
+        self.assertNotIn("hanging chain", rewritten.lower())
+        self.assertIn("pale floating figure", rewritten.lower())
+        self.assertIn("suspended brass fixture", rewritten.lower())
+        self.assertIn("mouths calmly closed", rewritten.lower())
+
+    def test_dual_account_defers_failing_scene_and_single_scene_spills_to_account2(self):
+        prof2 = self.root / ".local/chrome-profile-2"
+        (prof2 / "Default").mkdir(parents=True, exist_ok=True)
+        plan_obj = plan(shots=4)
+        st_obj = c.read(self.proj.with_name("state.json"))
+        c.accept_plan(plan_obj, st_obj, "option-a")
+        c.save(self.proj, plan_obj)
+        c.save(self.proj.with_name("semantic-review.json"), review(plan_obj))
+        current_hash = c.plan_hash(plan_obj)
+        for key in ("CHAR-01-MEERA", "BG-01-ROOM", "opening-001", "opening-002", "opening-003", "opening-004"):
+            img = _png_file(self.proj.parent / f"{key}.png")
+            item = c.import_file(self.proj, img, "assets", key)
+            item.update(
+                plan_sha256=current_hash,
+                provider_asset_id=f"media-{key}",
+                provenance={
+                    "status": "verified-original",
+                    "sha256": item["sha256"],
+                    "provider_project_id": "p1",
+                    "provider_media_id": f"media-{key}",
+                    "submission_receipt": f"job-{key}",
+                },
+            )
+            st_obj["assets"][key] = item
+        c.save(self.proj.with_name("state.json"), st_obj)
+        visual_prompts.compile_plan(self.proj)
+        c.save(
+            self.proj.with_name("browser-context.json"),
+            {
+                "vibes_project_url": "https://vibes.ai/projects/acct-1",
+                "vibes_project_id": "acct-1",
+                "vibes_project_url_2": "https://vibes.ai/projects/acct-2",
+                "vibes_project_id_2": "acct-2",
+            },
+        )
+
+        open_log = []
+        submit_log = []
+        log_lock = threading.Lock()
+        pass_review = {
+            "takes": {"1": {"verdict": "pass", "start": "ok", "middle": "ok", "end": "ok", "motion": "ok", "speech": "N/A", "continuity": "ok"}},
+            "selected_take": 1,
+        }
+
+        @contextmanager
+        def fake_open(profile_dir=None, *, headless=False, download_dir=None):
+            acct = "acct-2" if profile_dir is not None and Path(profile_dir).resolve() == prof2.resolve() else "acct-1"
+            with log_lock:
+                open_log.append(acct)
+            ctx = MagicMock()
+            pg = MagicMock(url=f"https://vibes.ai/projects/{acct}")
+            pg.is_closed.return_value = False
+            ctx.pages = [pg]
+            ctx.new_page.return_value = pg
+            yield ctx, Path(download_dir or self.root / "dl")
+
+        def fake_ensure(page, path_arg, ctx_arg, *, url_key="vibes_project_url", id_key="vibes_project_id", profile_label=""):
+            acct = "acct-2" if url_key == "vibes_project_url_2" else "acct-1"
+            return {url_key: f"https://vibes.ai/projects/{acct}", id_key: acct}
+
+        def fake_submit(page, path_arg, scene_num, opening_file, motion_prompt, st, **kwargs):
+            acct = "acct-2" if "acct-2" in page.url else "acct-1"
+            with log_lock:
+                submit_log.append((acct, scene_num, motion_prompt))
+                sub_idx = len(submit_log)
+            bid = f"b-{acct}-{scene_num}-{sub_idx}"
+            batch = {
+                "id": bid,
+                "phase": "submitted",
+                "url": f"https://vibes.ai/projects/{acct}",
+                "submitted_prompt": motion_prompt,
+                "take_urls": [f"https://vibes.ai/projects/{acct}/content/{scene_num}-0"],
+            }
+            with vibes_runner._STATE_LOCK:
+                node = st.setdefault("vibes_batches", {}).setdefault(str(scene_num), {"batches": {}})
+                node.setdefault("batches", {})[bid] = batch
+                node["active_batch_id"] = bid
+            return batch
+
+        def fake_sync(page, path_arg, st, in_flight, project_base, project_id, **kwargs):
+            done = []
+            for entry in list(in_flight):
+                sc_num = entry["scene"]["scene"]
+                batch = entry["batch"]
+                if sc_num == 3 and project_id == "acct-2":
+                    batch["phase"] = "generated"
+                    batch["provider_error"] = "All video generation submissions failed"
+                    batch["take_urls"] = []
+                else:
+                    batch["phase"] = "generated"
+                done.append(entry)
+            return done
+
+        def fake_dl(page, path_arg, sc, batch, st, dl_dir, winner, take_urls, chash):
+            with vibes_runner._STATE_LOCK:
+                st.setdefault("selections", {})[str(sc["scene"])] = {"take": winner, "plan_sha256": chash}
+                vibes_runner._save_state(path_arg, st)
+
+        rewrite_calls = []
+
+        def fake_rewrite(prompt, **kwargs):
+            rewrite_calls.append(prompt)
+            return {
+                "prompt": (
+                    "2D semi-realistic cel-shaded cartoon illustration, bold clean outlines, moody teal-amber lighting.\n"
+                    "ACTION: Gentle natural posture beside the glowing warm lamp.\n"
+                    "CAMERA: Locked medium shot at eye level, slow dolly push-in.\n"
+                    "PHYSICS & EFFECTS: Subtle warm lamp flicker and drifting dust motes.\n"
+                    "PERFORMANCE RULE: Keep framing steady and all characters' mouths calmly closed with no speech."
+                )
+            }
+
+        with patch("studio.gallery.manifest", return_value={"id": "gal-1"}), \
+             patch("runtime.vibes_runner.open_session", fake_open), \
+             patch("runtime.vibes_runner._ensure_vibes_project", side_effect=fake_ensure), \
+             patch("runtime.vibes_runner._wait_for_vibes_composer", return_value=None), \
+             patch("runtime.vibes_runner._on_vibes_project_root", return_value=True), \
+             patch("runtime.vibes_runner._submit_vibes_batch", side_effect=fake_submit), \
+             patch("runtime.vibes_runner._sync_batch_takes", side_effect=fake_sync), \
+             patch("runtime.vibes_runner._capture_take_contact_sheets", return_value=({}, {})), \
+             patch("runtime.vision_fallback.review_vibes_takes", return_value=pass_review), \
+             patch("runtime.vibes_runner._download_and_select_winner", side_effect=fake_dl):
+            res = vibes_runner.run_vibes(
+                self.proj,
+                download_dir=self.root / "dl",
+                submit_gap_seconds=0.0,
+                max_in_flight=2,
+                poll_seconds=0.02,
+                timeout_seconds=10,
+                llm_rewrite_fn=fake_rewrite,
+            )
+
+        self.assertEqual(4, res["selected_scenes"])
+        final_state = c.read(self.proj.with_name("state.json"))
+        self.assertEqual({"1", "2", "3", "4"}, set(final_state["selections"].keys()))
+        # Phase 1 opened acct-1 & acct-2; Phase 2 moved Scene 3 onto healthy acct-1 AFTER Scene 4 finished!
+        self.assertEqual("acct-1", open_log[-1])
+        self.assertEqual(("acct-1", 3), (submit_log[-1][0], submit_log[-1][1]))
+        self.assertIn("Gentle natural posture beside the glowing warm lamp", submit_log[-1][2])
+        self.assertTrue(any(sc == 4 for _, sc, _ in submit_log[:-1]))
+
+        # Part B: single remaining pending scene fails on Account 1 and automatically spills to Account 2.
+        st_b = c.read(self.proj.with_name("state.json"))
+        st_b["selections"].pop("4", None)
+        st_b["vibes_batches"].pop("4", None)
+        c.save(self.proj.with_name("state.json"), st_b)
+        open_log.clear()
+        submit_log.clear()
+
+        def fake_seq_submit(page, path_arg, scene_num, opening_file, motion_prompt, st, **kwargs):
+            acct = "acct-2" if "acct-2" in page.url else "acct-1"
+            submit_log.append((acct, scene_num, motion_prompt))
+            bid = f"seq-{acct}-{len(submit_log)}"
+            if acct == "acct-1":
+                b = {"id": bid, "phase": "generated", "take_urls": [], "provider_error": "All video generation submissions failed", "submitted_prompt": motion_prompt}
+            else:
+                b = {"id": bid, "phase": "generated", "take_urls": [f"https://vibes.ai/projects/{acct}/content/{scene_num}-0"], "submitted_prompt": motion_prompt}
+            node = st.setdefault("vibes_batches", {}).setdefault(str(scene_num), {"batches": {}})
+            node.setdefault("batches", {})[bid] = b
+            node["active_batch_id"] = bid
+            return b
+
+        def fake_seq_review(page, path_arg, plan_arg, sc, batch, st, dl_dir, vfn, **kwargs):
+            if batch.get("take_urls"):
+                st.setdefault("selections", {})[str(sc["scene"])] = {"take": 1, "plan_sha256": current_hash}
+                vibes_runner._save_state(path_arg, st)
+                return True
+            return False
+
+        with patch("studio.gallery.manifest", return_value={"id": "gal-1"}), \
+             patch("runtime.vibes_runner.open_session", fake_open), \
+             patch("runtime.vibes_runner._ensure_vibes_project", side_effect=fake_ensure), \
+             patch("runtime.vibes_runner._wait_for_vibes_composer", return_value=None), \
+             patch("runtime.vibes_runner._on_vibes_project_root", return_value=True), \
+             patch("runtime.vibes_runner._configure_and_submit_batch", side_effect=fake_seq_submit), \
+             patch("runtime.vibes_runner._review_and_download_batch", side_effect=fake_seq_review):
+            res2 = vibes_runner.run_vibes(
+                self.proj,
+                download_dir=self.root / "dl",
+                submit_gap_seconds=0.0,
+                max_in_flight=2,
+                poll_seconds=0.02,
+                timeout_seconds=10,
+                llm_rewrite_fn=fake_rewrite,
+            )
+
+        self.assertEqual(4, res2["selected_scenes"])
+        self.assertEqual(["acct-1", "acct-2"], open_log)
+        self.assertEqual("acct-2", submit_log[-1][0])
+        self.assertEqual(4, submit_log[-1][1])
+
+    def test_prompt_error_triggers_chatgpt_thread_rewrite_and_preserves_handles(self):
+        from runtime import chatgpt_runner
+
+        proj = self._setup_multi_shot_project("vp-cg-rewrite", shots=2)
+        state = c.read(proj.with_name("state.json"))
+        plan_obj = c.read(proj)
+        compiled = c.read(proj.with_name("visual-prompts.json"))
+        thread_url = "https://chatgpt.com/c/6b12d9bd-b160-83ee-a5dd-e93b3b7a56d3"
+        c.save(proj.with_name("browser-context.json"), {"chatgpt_thread_url": thread_url})
+
+        sent_payloads = []
+        vibes_tab = MagicMock()
+        chat_tab = MagicMock()
+        chat_tab.url = thread_url
+        fake_ctx = MagicMock()
+        fake_ctx.new_page.return_value = chat_tab
+
+        def fake_send(pg, text, **kwargs):
+            sent_payloads.append(text)
+            return (
+                'Sure, here is a safer rewritten version:\n\n```text\n'
+                '2D flat cel-shaded cartoon illustration. @CHAR-01-RADHIKA and @CHAR-03-DEAD-PATIENT '
+                'hold calmly still as warm lamp light flickers across the room.\n```\n\n'
+                'Let me know if you want changes.',
+                thread_url,
+            )
+
+        with patch("runtime.chatgpt_runner._ensure_chatgpt_ready") as ensure_mock, \
+             patch("runtime.chatgpt_runner._send_and_wait_reply", side_effect=fake_send):
+            rewritten_direct = chatgpt_runner.rewrite_prompt_in_thread(
+                proj,
+                "Original scary prompt with @CHAR-03-DEAD-PATIENT",
+                context=fake_ctx,
+                page=vibes_tab,
+                timeout_seconds=15,
+            )
+
+        ensure_mock.assert_called_once()
+        self.assertIn("Original scary prompt with @CHAR-03-DEAD-PATIENT", sent_payloads[0])
+        self.assertTrue(sent_payloads[0].endswith("Rewrite this prompt."))
+        self.assertIn("@CHAR-03-DEAD-PATIENT", rewritten_direct)
+        self.assertNotIn("Here is", rewritten_direct)
+        self.assertNotIn("Let me know", rewritten_direct)
+        chat_tab.close.assert_called_once()
+        vibes_tab.bring_to_front.assert_called_once()
+
+        # Verify _apply_moderation_rewrites preserves @CHAR-03-DEAD-PATIENT while sanitizing prose.
+        sanitized = vibes_runner._apply_moderation_rewrites("@CHAR-03-DEAD-PATIENT lies dead beside blood.")
+        self.assertIn("@CHAR-03-DEAD-PATIENT", sanitized)
+        self.assertNotIn("beside blood", sanitized)
+
+        # Verify _prepare_retry_or_raise routes moderation error through chatgpt_rewrite_fn (and skips on rate-limit).
+        cg_calls = []
+        state["vibes_batches"] = {"1": {"active_batch_id": "b-mod", "batches": {"b-mod": {"id": "b-mod"}}}}
+        mod_prompt = vibes_runner._prepare_retry_or_raise(
+            proj,
+            state,
+            plan_obj["scenes"][0],
+            "Flagged horror prompt",
+            {"id": "b-mod", "take_urls": [], "provider_error": "This content could not be generated. Please try a different prompt."},
+            {1: 0},
+            1,
+            plan=plan_obj,
+            compiled=compiled,
+            chatgpt_rewrite_fn=lambda p: (cg_calls.append(p) or "Rewritten safe prompt from ChatGPT"),
+        )
+        self.assertEqual(["Flagged horror prompt"], cg_calls)
+        self.assertEqual("Rewritten safe prompt from ChatGPT", mod_prompt)
+
+        state["vibes_batches"]["1"]["active_batch_id"] = "b-rl"
+        state["vibes_batches"]["1"]["batches"]["b-rl"] = {"id": "b-rl"}
+        rl_prompt = vibes_runner._prepare_retry_or_raise(
+            proj,
+            state,
+            plan_obj["scenes"][0],
+            mod_prompt,
+            {"id": "b-rl", "take_urls": [], "provider_error": "Too many requests. Please wait."},
+            {1: 1},
+            1,
+            plan=plan_obj,
+            compiled=compiled,
+            chatgpt_rewrite_fn=lambda p: (cg_calls.append(p) or "Should not run on rate limit"),
+        )
+        self.assertEqual(mod_prompt, rl_prompt)
+        self.assertEqual(1, len(cg_calls))
+
+    def test_ensure_vibes_project_retries_transient_nav_and_uses_per_account_url_key(self):
+        page = MagicMock()
+        page.is_closed.return_value = False
+        page.url = "about:blank"
+        attempts = {"n": 0}
+
+        def fake_goto(url, **kwargs):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise RuntimeError("Page.goto: net::ERR_INVALID_AUTH_CREDENTIALS at https://vibes.ai/")
+            page.url = "https://vibes.ai/projects/acct2-saved"
+
+        page.goto.side_effect = fake_goto
+        login_loc = MagicMock()
+        login_loc.count.return_value = 0
+        create_loc = MagicMock()
+        create_loc.is_visible.return_value = False
+
+        def fake_locator(sel):
+            wrap = MagicMock()
+            wrap.first = login_loc if "Log in" in sel else create_loc
+            return wrap
+
+        page.locator.side_effect = fake_locator
+        proj = self._setup_multi_shot_project("vp-nav-retry", shots=1)
+        ctx_data = {
+            "vibes_project_url": "https://vibes.ai/projects/acct1-other",
+            "vibes_project_id": "acct1-other",
+            "vibes_project_url_2": "https://vibes.ai/projects/acct2-saved",
+            "vibes_project_id_2": "acct2-saved",
+        }
+        updated = vibes_runner._ensure_vibes_project(
+            page,
+            proj,
+            ctx_data,
+            url_key="vibes_project_url_2",
+            id_key="vibes_project_id_2",
+            profile_label=".local/chrome-profile-2",
+            timeout_ms=5000,
+        )
+        self.assertEqual(2, attempts["n"])
+        self.assertEqual("https://vibes.ai/projects/acct2-saved", updated["vibes_project_url_2"])
+        # Ensure Account 1's URL was never navigated to.
+        for call in page.goto.call_args_list:
+            self.assertNotIn("acct1-other", call.args[0])
+
+    def test_dual_account_broker_and_worker_crash_recovery(self):
+        prof2 = self.root / ".local/chrome-profile-2"
+        (prof2 / "Default").mkdir(parents=True, exist_ok=True)
+        plan_obj = plan(shots=4)
+        st_obj = dict(self.state)
+        c.accept_plan(plan_obj, st_obj, "option-a")
+        c.save(self.proj, plan_obj)
+        c.save(self.proj.with_name("semantic-review.json"), review(plan_obj))
+        current_hash = c.plan_hash(plan_obj)
+        for key in ("CHAR-01-MEERA", "BG-01-ROOM", "opening-001", "opening-002", "opening-003", "opening-004"):
+            img = _png_file(self.proj.parent / f"{key}.png")
+            item = c.import_file(self.proj, img, "assets", key)
+            item.update(
+                plan_sha256=current_hash,
+                provider_asset_id=f"media-{key}",
+                provenance={
+                    "status": "verified-original",
+                    "sha256": item["sha256"],
+                    "provider_project_id": "p1",
+                    "provider_media_id": f"media-{key}",
+                    "submission_receipt": f"job-{key}",
+                },
+            )
+            st_obj["assets"][key] = item
+        c.save(self.proj.with_name("state.json"), st_obj)
+        visual_prompts.compile_plan(self.proj)
+        c.save(
+            self.proj.with_name("browser-context.json"),
+            {
+                "chatgpt_thread_url": "https://chatgpt.com/c/6b12d9bd-b160-83ee-a5dd-e93b3b7a56d3",
+                "vibes_project_url": "https://vibes.ai/projects/acct-1",
+                "vibes_project_id": "acct-1",
+                "vibes_project_url_2": "https://vibes.ai/projects/acct-2",
+                "vibes_project_id_2": "acct-2",
+            },
+        )
+
+        # Part A: Account 2 crashes during startup -> Account 1 recovers Scenes 3..4 cleanly without failing run_vibes.
+        open_accts = []
+        handled = []
+        lock = threading.Lock()
+
+        @contextmanager
+        def fake_open_crash_acct2(profile_dir=None, *, headless=False, download_dir=None):
+            is_sec = profile_dir is not None and Path(profile_dir).resolve() == prof2.resolve()
+            with lock:
+                open_accts.append("acct-2" if is_sec else "acct-1")
+            if is_sec:
+                raise RuntimeError("Page.goto: net::ERR_INVALID_AUTH_CREDENTIALS at https://vibes.ai/")
+            ctx = MagicMock()
+            pg = MagicMock(url="https://vibes.ai/projects/acct-1")
+            pg.is_closed.return_value = False
+            ctx.pages = [pg]
+            ctx.new_page.return_value = pg
+            yield ctx, Path(download_dir or self.root / "dl")
+
+        def fake_ensure(page, path_arg, ctx_arg, *, url_key="vibes_project_url", id_key="vibes_project_id", profile_label=""):
+            return {url_key: "https://vibes.ai/projects/acct-1", id_key: "acct-1"}
+
+        def fake_submit(page, path_arg, scene_num, opening_file, motion_prompt, st, **kwargs):
+            with lock:
+                handled.append(scene_num)
+            bid = f"b-rec-{scene_num}"
+            b = {
+                "id": bid,
+                "phase": "submitted",
+                "url": "https://vibes.ai/projects/acct-1",
+                "submitted_prompt": motion_prompt,
+                "take_urls": [f"https://vibes.ai/projects/acct-1/content/{scene_num}-0"],
+            }
+            with vibes_runner._STATE_LOCK:
+                node = st.setdefault("vibes_batches", {}).setdefault(str(scene_num), {"batches": {}})
+                node.setdefault("batches", {})[bid] = b
+                node["active_batch_id"] = bid
+            return b
+
+        def fake_dl(page, path_arg, sc, batch, st, dl_dir, winner, take_urls, chash):
+            with vibes_runner._STATE_LOCK:
+                st.setdefault("selections", {})[str(sc["scene"])] = {"take": winner, "plan_sha256": chash}
+                vibes_runner._save_state(path_arg, st)
+
+        pass_review = {
+            "takes": {"1": {"verdict": "pass", "start": "ok", "middle": "ok", "end": "ok", "motion": "ok", "speech": "N/A", "continuity": "ok"}},
+            "selected_take": 1,
+        }
+
+        def fake_sync(page_arg, pa, st, inf, *a, **k):
+            done = []
+            for entry in list(inf):
+                entry["batch"]["phase"] = "generated"
+                done.append(entry)
+            return done
+
+        with patch("studio.gallery.manifest", return_value={"id": "gal-1"}), \
+             patch("runtime.vibes_runner.open_session", fake_open_crash_acct2), \
+             patch("runtime.vibes_runner._ensure_vibes_project", side_effect=fake_ensure), \
+             patch("runtime.vibes_runner._wait_for_vibes_composer", return_value=None), \
+             patch("runtime.vibes_runner._on_vibes_project_root", return_value=True), \
+             patch("runtime.vibes_runner._submit_vibes_batch", side_effect=fake_submit), \
+             patch("runtime.vibes_runner._sync_batch_takes", side_effect=fake_sync), \
+             patch("runtime.vibes_runner._capture_take_contact_sheets", return_value=({}, {})), \
+             patch("runtime.vision_fallback.review_vibes_takes", return_value=pass_review), \
+             patch("runtime.vibes_runner._download_and_select_winner", side_effect=fake_dl):
+            res_rec = vibes_runner.run_vibes(
+                self.proj,
+                download_dir=self.root / "dl",
+                submit_gap_seconds=0.0,
+                max_in_flight=2,
+                poll_seconds=0.02,
+                timeout_seconds=10,
+            )
+
+        self.assertEqual(4, res_rec["selected_scenes"])
+        self.assertEqual({1, 2, 3, 4}, set(handled))
+
+        # Part B: Verify _ChatGPTRewriteBroker services Thread 2 on Thread 1's active context promptly,
+        # then falls back to standalone profile_dir once Account 1 closes.
+        broker = vibes_runner._ChatGPTRewriteBroker(self.proj, self.root / ".local/chrome-profile", timeout_seconds=5, poll_seconds=0.05)
+        fake_ctx = MagicMock()
+        fake_pg = MagicMock()
+        broker.attach_primary(fake_ctx, fake_pg)
+        seen_calls = []
+
+        def fake_thread_rewrite(proj_arg, prompt_arg, **kwargs):
+            seen_calls.append((threading.get_ident(), kwargs.get("context"), kwargs.get("profile_dir"), prompt_arg))
+            return "Clean ChatGPT rewrite via broker"
+
+        t2_out = []
+        with patch("runtime.chatgpt_runner.rewrite_prompt_in_thread", side_effect=fake_thread_rewrite):
+            t2 = threading.Thread(target=lambda: t2_out.append(broker.rewrite("Bad prompt 1")))
+            t2.start()
+            import time as _time
+            _time.sleep(0.05)
+            broker.service_pending()
+            t2.join(timeout=2.0)
+            self.assertFalse(t2.is_alive())
+            self.assertEqual(["Clean ChatGPT rewrite via broker"], t2_out)
+            self.assertEqual(threading.get_ident(), seen_calls[0][0])
+            self.assertIs(fake_ctx, seen_calls[0][1])
+
+            broker.drain_and_detach_before_close()
+            broker.mark_primary_closed()
+            caller_tid = threading.get_ident()
+            after_close = broker.rewrite("Bad prompt 2")
+            self.assertEqual("Clean ChatGPT rewrite via broker", after_close)
+            self.assertIsNone(seen_calls[1][1])
+            self.assertNotEqual(caller_tid, seen_calls[1][0])
+
+        # Part C: Verify 'SCENE' stub prompt defense, direct MP4 URL fallback download, largest-video pick, and pick_best VLM fallback.
+        scene_meta = {"scene": 3, "action": "Mahesh walks toward the tree", "camera": "Slow push-in", "audio_mode": "narration"}
+        repaired_init = vibes_runner._initial_scene_motion_prompt(scene_meta, "SCENE")
+        self.assertGreater(len(repaired_init), 80)
+        self.assertNotEqual("SCENE", repaired_init.strip())
+        repaired_resume = vibes_runner._resume_scene_motion_prompt(
+            scene_meta,
+            {"active_batch_id": "b1", "batches": {"b1": {"submitted_prompt": "SCENE"}}},
+            "SCENE",
+            [],
+        )
+        self.assertGreater(len(repaired_resume), 80)
+
+        # VLM malformed JSON under pick_best=True falls back cleanly to Take 1 instead of crashing worker.
+        mini_frames = [_png_file(self.root / f"mini-{i}.png", (10 * i, 20, 40)) for i in range(3)]
+        mini_sheets = {
+            n: vision_fallback.build_take_contact_sheet(n, mini_frames, self.root / f"mini-s-{n}.jpg")
+            for n in (1, 2)
+        }
+        fb_pick = vision_fallback.review_vibes_takes(
+            {"opening": "Tree", "action": "Walks", "camera": "Slow push-in", "ending": "Stops"},
+            mini_sheets,
+            vision_fn=lambda p, imgs: {"bad": "shape"},
+            pick_best=True,
+        )
+        self.assertEqual(1, fb_pick["selected_take"])
+        self.assertEqual("pass", fb_pick["takes"]["1"]["verdict"])
+
+        # Largest visible <video> selector skips small thumbnail video at index 0.
+        thumb_v = MagicMock()
+        thumb_v.is_visible.return_value = True
+        thumb_v.bounding_box.return_value = {"width": 96, "height": 54}
+        main_v = MagicMock()
+        main_v.is_visible.return_value = True
+        main_v.bounding_box.return_value = {"width": 800, "height": 450}
+        v_col = MagicMock()
+        v_col.count.return_value = 2
+        v_col.nth.side_effect = lambda idx: thumb_v if idx == 0 else main_v
+        mock_pg = MagicMock()
+        mock_pg.locator.return_value = v_col
+        self.assertIs(main_v, vibes_runner._select_primary_video_locator(mock_pg))
+
+        # Direct videoUrl download fallback succeeds when Download button is missing.
+        import subprocess
+        mp4_src = self.root / "direct-fallback.mp4"
+        subprocess.run(
+            [c.binary("ffmpeg"), "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=navy:s=64x48:d=0.4", "-pix_fmt", "yuv420p", str(mp4_src)],
+            check=True,
+        )
+        mp4_bytes = mp4_src.read_bytes()
+        dl_pg = MagicMock()
+        dl_pg.is_closed.return_value = False
+        dl_pg.url = "https://vibes.ai/projects/p1/content/b1-content-0"
+        dl_pg.context.request.get.return_value = MagicMock(ok=True, status=200, body=lambda: mp4_bytes)
+        dl_dest = self.root / "dl-fallback.mp4"
+        with patch("runtime.vibes_runner.find_first", side_effect=vision_fallback.SelectorNotFoundError("no download")), \
+             patch("runtime.vibes_runner._find_take_video_url", return_value="https://cdn.example.com/take.mp4"):
+            saved_dl = vibes_runner._download_selected_take(dl_pg, dl_pg.url, dl_dest, self.root / "dl")
+        self.assertTrue(saved_dl.is_file())
+        self.assertEqual(mp4_bytes, saved_dl.read_bytes())
+
+    def test_four_take_best_pick_watches_all_takes_and_never_blocks_all_rejected(self):
+        # 1. Simplified prompts with SCENE XX — Title and negated speech phrases stay intact without reverting to boilerplate.
+        simple_prompt = "SCENE 01\nCLIP LENGTH: 7 seconds\nSCENE ACTION\nRadhika enters without speaking.\nCAMERA MOVEMENT\nSlow push-in."
+        self.assertEqual(simple_prompt, vibes_runner._initial_scene_motion_prompt({"audio_mode": "narration"}, simple_prompt))
+        titled_prompt = (
+            "SCENE 01 — Aakhri Sanskar\n\nCLIP LENGTH: 7 seconds\n\n"
+            "SCENE ACTION:\n@CHAR-01-RAGHUNATH adjusts his gamcha calmly. No character speaks.\n\n"
+            "MOUTH / DIALOGUE RULE:\n@CHAR-01-RAGHUNATH keeps his mouth completely closed. No dialogue or lip movement.\n\n"
+            "CAMERA MOVEMENT:\nSlow cinematic push-in toward @CHAR-01-RAGHUNATH."
+        )
+        self.assertFalse(vibes_runner._is_broken_stub_motion_prompt(titled_prompt))
+        self.assertEqual(titled_prompt, vibes_runner._initial_scene_motion_prompt({"audio_mode": "narration"}, titled_prompt))
+        self.assertTrue(vibes_runner._is_broken_stub_motion_prompt("SCENE 02 — Gayab Laashein"))
+
+        # Live ChatGPT rewrites should NOT run on transient 'All video generation submissions failed' queue errors.
+        state_tr = c.read(self.proj.with_name("state.json"))
+        state_tr["vibes_batches"] = {"1": {"active_batch_id": "b-srv-skip", "batches": {"b-srv-skip": {"id": "b-srv-skip"}}}}
+        cg_srv_calls = []
+        retried = vibes_runner._prepare_retry_or_raise(
+            self.proj,
+            state_tr,
+            self.plan_data["scenes"][0],
+            titled_prompt,
+            {"id": "b-srv-skip", "take_urls": [], "provider_error": "All video generation submissions failed"},
+            {1: 0},
+            1,
+            plan=self.plan_data,
+            compiled=c.read(self.proj.with_name("visual-prompts.json")),
+            chatgpt_rewrite_fn=lambda p: (cg_srv_calls.append(p) or "Should not rewrite"),
+        )
+        self.assertEqual([], cg_srv_calls)
+        self.assertEqual(titled_prompt, retried)
+
+        # 2. Direct review_vibes_takes(..., pick_best=True) watches all 4 sheets and picks cleanest take even if VLM marks all reject.
+        frames = [_png_file(self.root / f"pb-{i}.png", (20 * i, 30, 50)) for i in range(3)]
+        sheets = {
+            n: vision_fallback.build_take_contact_sheet(n, frames, self.root / f"pb-sheet-{n}.jpg")
+            for n in (1, 2, 3, 4)
+        }
+        seen = {}
+
+        def all_reject_vlm(prompt, images):
+            seen["prompt"] = prompt
+            seen["count"] = len(images)
+            return {
+                "takes": {
+                    "1": {"verdict": "reject", "start": "Two people instead of one duplicate figure", "middle": "Two people", "end": "Duplicate person glitch", "motion": "Broken", "speech": "Closed", "continuity": "Glitch"},
+                    "2": {"verdict": "reject", "start": "Static", "middle": "Frozen still", "end": "Wrong action", "motion": "Frozen", "speech": "Closed", "continuity": "Broken"},
+                    "3": {"verdict": "reject", "start": "Matches opening", "middle": "Smooth accurate walk", "end": "Natural ending", "motion": "Smooth natural motion", "speech": "Closed", "continuity": "Preserved minor drift"},
+                    "4": {"verdict": "reject", "start": "Ok", "middle": "Deformed hand glitch", "end": "Distorted", "motion": "Distorted", "speech": "Closed", "continuity": "Broken"},
+                },
+                "selected_take": None,
+            }
+
+        res_best = vision_fallback.review_vibes_takes(
+            {"opening": "Alone in room", "action": "Walks forward", "camera": "Slow push-in", "ending": "Stops"},
+            sheets,
+            vision_fn=all_reject_vlm,
+            pick_best=True,
+        )
+        self.assertEqual(4, seen["count"])
+        self.assertIn("two people", seen["prompt"].lower())
+        self.assertEqual(3, res_best["selected_take"])
+        self.assertEqual("pass", res_best["takes"]["3"]["verdict"])
+
+        # 3. End-to-end staggered 4-take Vibes run waits for all 4 takes, reviews all 4 in one pass, and downloads Take 3.
+        proj, live_url, submissions, fake_open_session = self._run_staggered_take_server(
+            shots=1,
+            project_slug="vp-pick-best-4",
+            ready_delays=[0.05, 0.08, 0.12, 0.16],
+        )
+        e2e_counts = []
+
+        def vlm_four_takes(prompt, images):
+            e2e_counts.append(len(images))
+            return all_reject_vlm(prompt, images)
+
+        with patch.object(selectors, "VIBES_URL", live_url), \
+             patch("studio.gallery.manifest", return_value={"id": "gal-1"}), \
+             patch("runtime.vibes_runner.credentials", return_value={"MAX_REPLACEMENT_BATCHES": "1"}), \
+             patch("runtime.vibes_runner.open_session", fake_open_session):
+            run_res = vibes_runner.run_vibes(
+                proj,
+                vision_fn=vlm_four_takes,
+                timeout_seconds=12.0,
+                submit_gap_seconds=0.1,
+                max_in_flight=2,
+                poll_seconds=0.05,
+                min_takes_to_review=4,
+                pick_best=True,
+            )
+
+        self.assertEqual(1, run_res["selected_scenes"])
+        self.assertEqual([4], e2e_counts)
+        self.assertEqual(1, len(submissions))
+        saved_state = c.read(proj.with_name("state.json"))
+        self.assertEqual(3, saved_state["selections"]["1"]["take"])
+        self.assertTrue((proj.parent / saved_state["selections"]["1"]["file"]).is_file())
+
+    def test_vibes_scene5_sanitization_partial_resume_rebalance_and_simultaneous_t0_dual_start(self):
+        # 1. Complex bend/pickup + door creaks + boilerplate headers get cleaned cleanly to the passing Vibes pattern.
+        s5_raw = (
+            "SCENE 05 — Doosra Sandesh\n\nCLIP LENGTH: 7 seconds\n\n"
+            "SCENE ACTION: @CHAR-01-RAGHAV slowly bends down and picks up the returned letter as his hands shake and the wooden door creaks gently.\n\n"
+            "MOUTH / DIALOGUE RULE: All characters keep their mouths completely closed. No dialogue or lip movement.\n\n"
+            "CAMERA MOVEMENT: Slow over-the-shoulder push toward the letter."
+        )
+        sanitized_cg = visual_prompts.sanitize_chatgpt_vibes_motion(s5_raw, "narration")
+        self.assertNotIn("creaks", sanitized_cg.lower())
+        self.assertNotIn("bends down", sanitized_cg.lower())
+        self.assertIn("relaxed closed mouths", sanitized_cg.lower())
+
+        safe_retry = vibes_runner._safe_retry_motion_prompt(
+            {"scene": 5, "motion_prompt": s5_raw, "camera": "Slow over-the-shoulder push toward the letter.", "audio_mode": "narration"},
+            s5_raw,
+        )
+        self.assertNotIn("CLIP LENGTH", safe_retry)
+        self.assertNotIn("@CHAR-01-RAGHAV", safe_retry)
+        self.assertIn("Raghav", safe_retry)
+        self.assertNotIn("creaks", safe_retry.lower())
+
+        # 2. Partial resume (e.g. scenes 6..9 done, scenes 1..5 pending) rebalances so BOTH Chromes run together!
+        plan_9 = {"scenes": [{"scene": i} for i in range(1, 10)]}
+        pending_5 = [{"scene": i} for i in range(1, 6)]
+        p1, p2 = vibes_runner._partition_scenes_for_dual_accounts(
+            plan_9, pending_5, {"vibes_batches": {}}, "acct-2"
+        )
+        self.assertEqual([1, 2, 3], [s["scene"] for s in p1])
+        self.assertEqual([4, 5], [s["scene"] for s in p2])
+
+        # 3. Dual-account run_vibes starts both accounts at initial_delay_seconds=0.0 with no staggered global gate.
+        prof2 = self.root / ".local/chrome-profile-2"
+        (prof2 / "Default").mkdir(parents=True, exist_ok=True)
+        proj = self.root / "projects/dual-t0/plan.json"
+        proj.parent.mkdir(parents=True, exist_ok=True)
+        p_t0 = plan(shots=4)
+        st_t0 = {}
+        c.accept_plan(p_t0, st_t0, "option-a")
+        for n in range(1, 5):
+            png = proj.parent / f"assets/open-{n}.png"
+            _png_file(png)
+            st_t0.setdefault("assets", {})[f"opening-{n:03}"] = {"file": str(png), "sha256": c.digest(png), "plan_sha256": c.plan_hash(p_t0)}
+        c.save(proj, p_t0)
+        c.save(proj.with_name("state.json"), st_t0)
+        visual_prompts.compile_plan(proj)
+        observed_delays = []
+        observed_gates = []
+
+        @contextmanager
+        def fake_sess(*args, **kwargs):
+            pg = MagicMock(url="https://vibes.ai/projects/vp-x")
+            pg.is_closed.return_value = False
+            yield MagicMock(pages=[pg]), self.root / "dl"
+
+        def capture_pipeline(*args, **kwargs):
+            observed_delays.append(kwargs.get("initial_delay_seconds"))
+            observed_gates.append(kwargs.get("global_submit_gate"))
+
+        with patch("studio.gallery.require_continue"), \
+             patch("runtime.vibes_runner.open_session", fake_sess), \
+             patch(
+                 "runtime.vibes_runner._ensure_vibes_project",
+                 return_value={
+                     "vibes_project_url": "https://vibes.ai/projects/vp-x",
+                     "vibes_project_url_2": "https://vibes.ai/projects/vp-y",
+                     "vibes_project_id": "vp-x",
+                     "vibes_project_id_2": "vp-y",
+                 },
+             ), \
+             patch("runtime.vibes_runner._run_pipelined_vibes", side_effect=capture_pipeline), \
+             patch.object(c, "checked_file", side_effect=lambda _p, item: Path(item["file"])):
+            vibes_runner.run_vibes(proj, submit_gap_seconds=95.0, max_in_flight=1)
+
+        self.assertEqual([0.0, 0.0], observed_delays)
+        self.assertEqual([None, None], observed_gates)
+
 
 if __name__ == "__main__":
     unittest.main()

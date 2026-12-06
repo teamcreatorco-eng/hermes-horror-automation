@@ -2,8 +2,11 @@
 
 FLOW_URL = "https://flow.google.com/"
 VIBES_URL = "https://vibes.ai/"
+PAVO_URL = "https://app.pavo-ai.work/chat"
+UPSCALER_URL = "https://free.upscaler.video/"
 AI_STUDIO_SPEECH_URL = "https://aistudio.google.com/generate-speech"
 ELEVENLABS_URL = "https://elevenlabs.io/app/"
+CHATGPT_URL = "https://chatgpt.com/"
 
 FLOW = {
     "new_project": [
@@ -122,6 +125,77 @@ FLOW = {
     ],
     "approve_button": [
         "button:has-text('Approve')",
+    ],
+    "agent_toggle": [
+        "button[aria-label='Flow agent']",
+        "button.agent-action-button",
+    ],
+    "use_side_panel": [
+        "button[aria-label='Use side panel']",
+        "button:has-text('Use side panel')",
+    ],
+    "side_panel_open_marker": [
+        "button[aria-label='Close']:has-text('right_panel_close')",
+        "button[aria-label='Open session history']",
+    ],
+    "agent_add_new": [
+        "button:has-text('Add new')",
+    ],
+    "download_project": [
+        "button[role='menuitem']:has-text('Download project')",
+        "[role='menuitem']:has-text('Download project')",
+    ],
+    "download_project_confirm": [
+        "[role='dialog'] button:has-text('Download')",
+        ".cdk-overlay-pane button:has-text('Download')",
+        "button[type='submit']:has-text('Download')",
+    ],
+}
+
+CHATGPT = {
+    "prompt_input": [
+        "[role='textbox'][aria-label='Ask ChatGPT']",
+        "div[contenteditable='true'][aria-label='Ask ChatGPT']",
+        "form[data-chatgpt-composer] [data-composer-markdown][contenteditable='true']",
+        "form[data-chatgpt-composer] div.ProseMirror[contenteditable='true']",
+        "#prompt-textarea",
+        "div#prompt-textarea[contenteditable='true']",
+        "div.ProseMirror[contenteditable='true']:not([aria-label='Start writing'])",
+        "[role='textbox'][aria-label*='ChatGPT' i]",
+        "textarea[placeholder*='Ask ChatGPT']",
+    ],
+    "send_button": [
+        "button[data-testid='send-button']",
+        "button[aria-label='Send prompt']",
+        "button[aria-label='Send']",
+        "form button[type='submit']",
+        "button[type='submit']",
+    ],
+    "stop_button": [
+        "button[data-testid='stop-button']",
+        "button[aria-label*='Stop streaming' i]",
+        "button[aria-label*='Stop generating' i]",
+        "form button[aria-label*='Stop' i]",
+        "button:has-text('Stop streaming')",
+        "button:has-text('Stop generating')",
+    ],
+    "continue_generating": [
+        "button:has-text('Continue generating')",
+        "button[aria-label*='Continue generating' i]",
+    ],
+    "assistant_turns": [
+        "[data-markdown-text-style='assistant-message']",
+        "[data-message-author-role='assistant']",
+        "[data-dil-response]",
+    ],
+    "login_button": [
+        "button[data-testid='login-button']",
+        "button:has-text('Log in')",
+        "a:has-text('Log in')",
+    ],
+    "new_chat": [
+        "a[data-testid='create-new-chat-button']",
+        "button[aria-label='New chat']",
     ],
 }
 
@@ -311,5 +385,86 @@ ELEVENLABS = {
     "download_button": [
         "button[aria-label*='Download' i]",
         "button:has-text('Download')",
+    ],
+}
+
+PAVO = {
+    "new_work": [
+        "div[class*='group/newwork']",
+        "[class*='newwork']",
+        "span:text-is('New Work')",
+    ],
+    "mode_pill": [
+        ".ant-select.intelli-input-pill.intelli-input-select--primary .ant-select-selection-item",
+        ".intelli-input-select--primary .ant-select-selection-item",
+    ],
+    "model_pill": [
+        ".ant-select.intelli-input-pill.intelli-input-select:not(.intelli-input-select--primary) .ant-select-selection-item",
+        ".ant-select.intelli-input-pill.intelli-input-select .ant-select-selection-item",
+    ],
+    "settings_button": [
+        "button#dle_setting",
+        "#dle_setting",
+    ],
+    "duration_input": [
+        "div[role='tooltip']:visible input[type='number'][aria-label='Duration']",
+        "input[type='number'][aria-label='Duration']",
+    ],
+    "upload_input": [
+        "button[title='Upload reference'] input[type='file']",
+        "input[type='file']",
+    ],
+    "composer": [
+        "div[contenteditable='true'][aria-label='Intelligent input area']",
+        "[aria-label='Intelligent input area']",
+    ],
+    "send_button": [
+        "button#dle_send_button[aria-label='Send']",
+        "button#dle_send_button",
+    ],
+    "preview_video": [
+        "video[data-preview-video='true']",
+        "video",
+    ],
+    "download_button": [
+        "button[aria-label='Download']",
+        "button:has(img[src*='download'])",
+    ],
+    "completed_text": [
+        "text=The creation has been completed",
+    ],
+    "regenerate_button": [
+        "button:has-text('Regenerate')",
+    ],
+}
+
+UPSCALER = {
+    "batch_entry": [
+        "button.batch-entry",
+        "button:has-text('Upload multiple files')",
+    ],
+    "batch_drop": [
+        "#batch-panel button.batch-drop",
+        "button.batch-drop",
+        "button:has-text('Add videos')",
+    ],
+    "detail_button": [
+        "#batch-panel button.output-seg-btn:has-text('Detail')",
+        "button.output-seg-btn:has-text('Detail')",
+    ],
+    "start_batch": [
+        "#batch-panel button.batch-primary",
+        "button.batch-primary",
+    ],
+    "batch_rows": [
+        "#batch-panel ul.batch-list > li.batch-row",
+        "li.batch-row",
+    ],
+    "batch_download": [
+        "#batch-panel button.batch-dl",
+        "button.batch-dl",
+    ],
+    "single_upload": [
+        "#input-button",
     ],
 }

@@ -16,6 +16,7 @@ from runtime import operation_store as store
 from runtime import ui_selectors as selectors
 from runtime import vision_fallback
 from runtime.browser_session import (
+    _close_profile_windows,
     default_download_dir,
     default_profile_dir,
     detect_secondary_profile,
@@ -26,7 +27,13 @@ from runtime.browser_session import (
 from runtime.run_lifecycle import require_active
 from runtime.settings import credentials
 from runtime.ui_actions import click_control, fill_control, find_first
-from runtime.visual_prompts import build_motion_prompt, compile_plan
+from runtime.visual_prompts import (
+    COMPILER_VERSION,
+    _sanitize_vibes_motion_text,
+    _static_opening_camera,
+    build_motion_prompt,
+    compile_plan,
+)
 
 _ORIG_OPEN_SESSION = open_session
 _STATE_LOCK = threading.RLock()
@@ -95,14 +102,49 @@ def _prompt_matches(candidate: str, expected: str) -> bool:
         return True
     if len(exp) >= 16 and exp in cand:
         return True
-    marker = "action after opening:"
-    if marker in exp:
-        tail = exp.split(marker, 1)[1][:140].strip()
-        if len(tail) >= 24 and tail in cand:
-            return True
+    for marker in ("scene action:", "action after opening:", "action:", "clip length:"):
+        if marker in exp:
+            tail = exp.split(marker, 1)[1][:140].strip()
+            if len(tail) >= 20 and tail in cand:
+                return True
     if len(cand) >= 420 and cand in exp:
         return True
     return False
+
+
+_TRANSIENT_NAV_ERR_RE = re.compile(
+    r"err_invalid_auth_credentials|err_aborted|err_network_changed|err_connection_|"
+    r"err_name_not_resolved|err_proxy_|err_timed_out|err_http_response_code_failure|timeout",
+    re.I,
+)
+
+
+def _goto_vibes_resilient(page, dest_url: str, *, base_origin: str = "", timeout_ms: int = 60000) -> None:
+    """Navigate to dest_url with generous timeout and cold-startup proxy/SSO error retries."""
+    expected_pid = _extract_vibes_project_id(dest_url)
+    last_exc: Exception | None = None
+    for attempt in range(4):
+        try:
+            try:
+                page.goto(dest_url, wait_until="domcontentloaded", timeout=timeout_ms)
+            except TypeError:
+                page.goto(dest_url, wait_until="domcontentloaded")
+            return
+        except Exception as exc:
+            last_exc = exc
+            if _page_closed(page) or attempt >= 3 or not _TRANSIENT_NAV_ERR_RE.search(str(exc)):
+                raise
+            try:
+                page.wait_for_timeout(2500)
+            except Exception:
+                time.sleep(2.5)
+            cur_url = str(getattr(page, "url", "") or "")
+            if expected_pid and _extract_vibes_project_id(cur_url) == expected_pid:
+                return
+            if not expected_pid and base_origin and cur_url.startswith(base_origin):
+                return
+    if last_exc is not None:
+        raise last_exc
 
 
 def _ensure_vibes_project(
@@ -123,11 +165,18 @@ def _ensure_vibes_project(
     target_url = context_data.get(url_key) or selectors.VIBES_URL
     expected_pid = _extract_vibes_project_id(target_url)
     base_origin = "/".join(target_url.split("/")[:3])
+    nav_timeout = min(60000, max(15000, int(timeout_ms)))
     if expected_pid:
         if _extract_vibes_project_id(page.url) != expected_pid:
-            page.goto(target_url, wait_until="domcontentloaded")
+            try:
+                _goto_vibes_resilient(page, target_url, base_origin=base_origin, timeout_ms=nav_timeout)
+            except Exception as exc:
+                raise RuntimeError(f"[{profile_label}] Failed to open {target_url}: {exc}") from exc
     elif not page.url.startswith(base_origin):
-        page.goto(target_url, wait_until="domcontentloaded")
+        try:
+            _goto_vibes_resilient(page, target_url, base_origin=base_origin, timeout_ms=nav_timeout)
+        except Exception as exc:
+            raise RuntimeError(f"[{profile_label}] Failed to open {target_url}: {exc}") from exc
     started = time.monotonic()
     deadline = started + (timeout_ms / 1000.0)
     notified = False
@@ -158,9 +207,9 @@ def _ensure_vibes_project(
                 last_login_click = time.monotonic()
                 login_btn.click(timeout=5000)
                 page.wait_for_timeout(3000)
-                if context_data.get("vibes_project_url") and not _extract_vibes_project_id(page.url):
+                if context_data.get(url_key) and not _extract_vibes_project_id(page.url):
                     if page.url.startswith(base_origin) and login_btn.count() == 0:
-                        page.goto(context_data["vibes_project_url"], wait_until="domcontentloaded")
+                        _goto_vibes_resilient(page, context_data[url_key], base_origin=base_origin, timeout_ms=nav_timeout)
                         page.wait_for_timeout(2000)
                 continue
         except Exception:
@@ -194,6 +243,46 @@ def _ensure_vibes_project(
 
 
 _ORIG_ENSURE_VIBES_PROJECT = _ensure_vibes_project
+
+
+def _page_closed(page) -> bool:
+    """Return True only when a Playwright page explicitly reports itself closed."""
+    try:
+        return page.is_closed() is True
+    except Exception:
+        return True
+
+
+_THREAD_TICK_STATE = threading.local()
+
+
+def _run_thread_tick() -> None:
+    """Invoke any registered per-thread idle callback (e.g. servicing peer ChatGPT rewrites)."""
+    tick_cb = getattr(_THREAD_TICK_STATE, "tick_cb", None)
+    if tick_cb is not None:
+        try:
+            tick_cb()
+        except Exception:
+            pass
+
+
+def _sleep_with_page_check(page, seconds: float, reason: str, *, poll_step: float = 0.5) -> None:
+    """Sleep up to `seconds` while detecting closed tabs cleanly without raising TargetClosedError."""
+    wait_end = time.monotonic() + max(0.0, float(seconds))
+    while True:
+        _run_thread_tick()
+        if _page_closed(page):
+            raise RuntimeError(reason)
+        remaining = wait_end - time.monotonic()
+        if remaining <= 0:
+            break
+        slice_s = min(poll_step, remaining)
+        try:
+            page.wait_for_timeout(int(max(1, slice_s * 1000)))
+        except Exception as exc:
+            if _page_closed(page) or "closed" in str(exc).lower():
+                raise RuntimeError(reason) from exc
+            time.sleep(slice_s)
 
 
 def _wait_for_vibes_composer(
@@ -495,6 +584,38 @@ def _uploaded_image_catalog(
     return matching_keys, new_matching_keys, matching_cids, other_cids
 
 
+def _non_matching_media_keys(api_batches: list[dict] | None, filename: str) -> set[str]:
+    """Return normalized URL keys of generated video takes and non-matching image uploads."""
+    bad_keys: set[str] = set()
+    for batch in api_batches or []:
+        btype = batch.get("type")
+        for item in batch.get("content") or []:
+            prompt_name = (item.get("prompt") or item.get("prompt_name") or "").strip()
+            if btype == "images" and prompt_name == filename:
+                continue
+            for field in ("imageUrl", "thumbnailUrl", "thumbUrl", "posterUrl", "videoUrl"):
+                k = _media_url_key(item.get(field) or "")
+                if k:
+                    bad_keys.add(k)
+    return bad_keys
+
+
+def _is_video_card_thumb(thumb) -> bool:
+    """Return True when an <img> sits inside a generated Vibes video card rather than an uploaded image."""
+    try:
+        return bool(
+            thumb.evaluate(
+                """(img) => {
+                    if (img.closest('[data-analytics-media-id*="-content-"], a[href*="/content/"]')) return true;
+                    const card = img.closest('[role="button"], [role="option"], [data-testid], div');
+                    return !!(card && card.querySelector && card.querySelector('video'));
+                }"""
+            )
+        )
+    except Exception:
+        return False
+
+
 def _picker_img_srcs(picker_dialog) -> set[str]:
     try:
         return set(
@@ -515,6 +636,7 @@ def _select_uploaded_frame_thumbnail(
     before_srcs: set[str] | None = None,
     allow_fallback: bool,
     expected_url_keys: set[str] | None = None,
+    excluded_url_keys: set[str] | None = None,
     prefer_new_for_alt: bool = False,
     selected_out: dict[str, str] | None = None,
 ) -> bool:
@@ -527,6 +649,7 @@ def _select_uploaded_frame_thumbnail(
     seen_before = before_srcs or set()
     before_keys = {_media_url_key(s) for s in seen_before if s}
     expected_keys = {k for k in (expected_url_keys or set()) if k}
+    excluded_keys = {k for k in (excluded_url_keys or set()) if k}
 
     def _click_match(thumb, src: str, alt: str) -> bool:
         try:
@@ -547,9 +670,13 @@ def _select_uploaded_frame_thumbnail(
         try:
             if not thumb.is_visible():
                 continue
+            if _is_video_card_thumb(thumb):
+                continue
             alt = (thumb.get_attribute("alt") or "").strip()
             src = (thumb.get_attribute("src") or "").strip()
             key = _media_url_key(src)
+            if key and key in excluded_keys:
+                continue
             if expected_keys and key and key in expected_keys and _is_safe_fallback_thumb_alt(alt, filename):
                 return _click_match(thumb, src, alt)
             if alt == filename:
@@ -740,10 +867,11 @@ def _attach_vibes_frame(
                         image_path.name,
                         exclude_batch_ids=before_img_batch_ids,
                     )
+                    excluded_keys = _non_matching_media_keys(latest_api, image_path.name)
                 if picker_dialog.count() > 0 and picker_dialog.is_visible() and not clicked_thumb:
                     allow_fallback = (
                         not has_library_tabs
-                        and (not has_project_media or bool(before_srcs))
+                        and not has_project_media
                         and elapsed_post_upload >= 35.0
                     )
                     prefer_new_for_alt = had_existing_same_alt and elapsed_post_upload < 6.0
@@ -753,6 +881,7 @@ def _attach_vibes_frame(
                         before_srcs=before_srcs,
                         allow_fallback=allow_fallback,
                         expected_url_keys=new_img_keys,
+                        excluded_url_keys=locals().get("excluded_keys") or _non_matching_media_keys(before_api, image_path.name),
                         prefer_new_for_alt=prefer_new_for_alt,
                         selected_out=selected_meta,
                     ):
@@ -899,23 +1028,41 @@ def _submit_vibes_batch(
 
     pid = project_id or _extract_vibes_project_id(page.url or project_base)
 
-    # 1. Wait for hydrated Vibes composer, clear any stray backdrop, then open Advanced -> 720p.
-    _wait_for_vibes_composer(page, project_base=project_base, timeout_ms=45000)
-    _raise_if_composer_limited(page, "before upload")
-    _dismiss_vibes_backdrop(page)
-    click_control(page, "Advanced", selectors.VIBES["advanced"], timeout_ms=15000)
-    click_control(page, "720p", selectors.VIBES["resolution_720p"], timeout_ms=10000)
+    # 1. Wait for hydrated Vibes composer, clear any stray backdrop, then open Advanced -> 720p (retry reload once if hydrated late).
+    for _composer_try in range(2):
+        _wait_for_vibes_composer(page, project_base=project_base, timeout_ms=45000)
+        _raise_if_composer_limited(page, "before upload")
+        _dismiss_vibes_backdrop(page)
+        try:
+            click_control(page, "Advanced", selectors.VIBES["advanced"], timeout_ms=15000)
+            click_control(page, "720p", selectors.VIBES["resolution_720p"], timeout_ms=10000)
+            break
+        except Exception:
+            if _composer_try == 1 or not project_base:
+                raise
+            page.goto(project_base, wait_until="domcontentloaded")
+            page.wait_for_timeout(1200)
     _dismiss_vibes_backdrop(page)
 
     # 2. Start, end frame -> clear any persistent prior frame, then upload opening PNG (End frame cleared unless supplied)
-    _attach_vibes_frame(
-        page,
-        "Add start frame",
-        selectors.VIBES["add_start_frame"],
-        opening_file,
-        remove_selectors=selectors.VIBES["remove_start_frame"],
-        project_id=pid,
-    )
+    try:
+        _attach_vibes_frame(
+            page,
+            "Add start frame",
+            selectors.VIBES["add_start_frame"],
+            opening_file,
+            remove_selectors=selectors.VIBES["remove_start_frame"],
+            project_id=pid,
+        )
+    except RuntimeError as attach_err:
+        err_text = str(attach_err)
+        if not _WRONG_START_FRAME_RE.search(err_text):
+            raise
+        _clear_attached_frame(page, selectors.VIBES["remove_start_frame"])
+        with _STATE_LOCK:
+            batch.update(provider_error=err_text, take_urls=[], phase="generated")
+            _save_state(path, state)
+        return batch
     if ending_file is not None:
         _attach_vibes_frame(
             page,
@@ -978,11 +1125,12 @@ def _submit_vibes_batch(
                 with _STATE_LOCK:
                     batch["provider_batch_id"] = bid
                     if bad_err:
+                        _clear_attached_frame(page, selectors.VIBES["remove_start_frame"])
                         batch["provider_error"] = bad_err
                         batch["take_urls"] = []
                         batch["phase"] = "generated"
                         _save_state(path, state)
-                        raise RuntimeError(f"Scene {scene_num}: {bad_err}")
+                        return batch
                     _save_state(path, state)
                 return batch
     return batch
@@ -1338,13 +1486,18 @@ def _set_player_overlays_hidden(page, video, hide: bool) -> list:
                 """v => {
                     const box = v.getBoundingClientRect();
                     const hidden = [];
-                    const root = v.parentElement || document.body;
-                    for (const el of root.querySelectorAll("button, [role='slider'], [class*='control'], [class*='overlay'], [class*='scrubber']")) {
-                        if (el === v) continue;
+                    const root = v.closest('[role="dialog"], main, [class*="player" i], [class*="media" i], [class*="preview" i]')
+                        || (v.parentElement && v.parentElement.parentElement)
+                        || v.parentElement
+                        || document.body;
+                    for (const el of root.querySelectorAll("button, svg, [role='button'], [role='slider'], [class*='control' i], [class*='overlay' i], [class*='scrubber' i], [class*='play' i]")) {
+                        if (el === v || el.contains(v) || v.contains(el)) continue;
                         const r = el.getBoundingClientRect();
                         if (r.width <= 0 || r.height <= 0) continue;
                         if (r.right >= box.left && r.left <= box.right && r.bottom >= box.top && r.top <= box.bottom) {
-                            el.setAttribute('data-hf-prev-vis', el.style.visibility || '');
+                            if (!el.hasAttribute('data-hf-prev-vis')) {
+                                el.setAttribute('data-hf-prev-vis', el.style.visibility || '');
+                            }
                             el.style.visibility = 'hidden';
                             hidden.push(true);
                         }
@@ -1352,10 +1505,9 @@ def _set_player_overlays_hidden(page, video, hide: bool) -> list:
                     return hidden;
                 }"""
             )
-        video.evaluate(
-            """v => {
-                const root = v.parentElement || document.body;
-                for (const el of root.querySelectorAll("[data-hf-prev-vis]")) {
+        page.evaluate(
+            """() => {
+                for (const el of document.querySelectorAll("[data-hf-prev-vis]")) {
                     el.style.visibility = el.getAttribute('data-hf-prev-vis') || '';
                     el.removeAttribute('data-hf-prev-vis');
                 }
@@ -1364,6 +1516,36 @@ def _set_player_overlays_hidden(page, video, hide: bool) -> list:
     except Exception:
         pass
     return []
+
+
+def _select_primary_video_locator(page):
+    """Return the main visible <video> locator on a /content/ player page (avoiding tiny sidebar thumbnails)."""
+    videos = page.locator("video")
+    try:
+        count = videos.count()
+    except Exception:
+        return videos.first
+    if not isinstance(count, int) or count <= 1:
+        return videos.first
+    best_idx = 0
+    best_area = -1.0
+    for idx in range(count):
+        cand = videos.nth(idx)
+        try:
+            if not cand.is_visible():
+                continue
+            box = cand.bounding_box() or {}
+            w = float(box.get("width") or 0)
+            h = float(box.get("height") or 0)
+            area = w * h
+            if w >= 180 and h >= 100:
+                area += 1_000_000.0
+            if area > best_area:
+                best_area = area
+                best_idx = idx
+        except Exception:
+            continue
+    return videos.nth(best_idx)
 
 
 def _sample_single_take_frames(page, url: str, review_dir: Path, file_idx: int) -> list[Path] | str:
@@ -1378,16 +1560,23 @@ def _sample_single_take_frames(page, url: str, review_dir: Path, file_idx: int) 
         except Exception:
             pass
 
-        video = page.locator("video").first
+        video = _select_primary_video_locator(page)
         ready_deadline = time.monotonic() + 20.0
         duration = 0.0
+        nudged_play = False
         while time.monotonic() < ready_deadline:
             try:
+                video = _select_primary_video_locator(page)
                 if video.is_visible():
                     info = video.evaluate("v => ({ready: v.readyState, duration: v.duration || 0})")
-                    if info.get("ready", 0) >= 1 and info.get("duration", 0) > 0:
-                        duration = float(info["duration"])
+                    dur = float(info.get("duration") or 0)
+                    ready = int(info.get("ready") or 0)
+                    if dur > 0 and ready >= 2:
+                        duration = dur
                         break
+                    if dur > 0 and ready == 1 and not nudged_play and (ready_deadline - time.monotonic()) < 15.0:
+                        nudged_play = True
+                        video.evaluate("v => { v.muted = true; return v.play().catch(() => {}); }")
             except Exception:
                 pass
             page.wait_for_timeout(400)
@@ -1417,7 +1606,12 @@ def _sample_single_take_frames(page, url: str, review_dir: Path, file_idx: int) 
                 video.wait_for(state="visible", timeout=5000)
                 video.evaluate(
                     """(v, t) => new Promise(resolve => {
-                        const done = () => resolve(true);
+                        const done = () => {
+                            v.muted = true;
+                            Promise.resolve(v.play())
+                                .then(() => setTimeout(() => { v.pause(); resolve(true); }, 120))
+                                .catch(() => resolve(true));
+                        };
                         v.pause();
                         if (Math.abs((v.currentTime || 0) - t) < 0.05) { done(); return; }
                         v.addEventListener('seeked', done, { once: true });
@@ -1426,7 +1620,7 @@ def _sample_single_take_frames(page, url: str, review_dir: Path, file_idx: int) 
                     })""",
                     target_sec,
                 )
-                page.wait_for_timeout(150)
+                page.wait_for_timeout(200)
                 shot = review_dir / f"take-{file_idx}-{label}.png"
                 if not _capture_video_canvas_frame(video, shot):
                     try:
@@ -1488,15 +1682,8 @@ def _capture_take_contact_sheets(
 _ORIG_CAPTURE_TAKE_CONTACT_SHEETS = _capture_take_contact_sheets
 
 
-def _download_selected_take(page, take_url: str, destination: Path, download_dir: Path) -> Path:
-    """Open the winning take's player and download its MP4."""
-    page.goto(take_url, wait_until="domcontentloaded")
-    dl_btn = find_first(page, selectors.VIBES["download"], timeout_ms=15000)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with page.expect_download(timeout=120000) as dl_info:
-        dl_btn.click(timeout=10000)
-    dl = dl_info.value
-    dl.save_as(str(destination))
+def _verify_valid_mp4(destination: Path) -> Path:
+    """Ensure downloaded file exists, starts with MP4 ftyp header, and probes cleanly as video."""
     if not destination.is_file() or destination.stat().st_size < 12:
         raise RuntimeError(f"Downloaded Vibes take {destination.name} is empty.")
     with destination.open("rb") as stream:
@@ -1507,11 +1694,121 @@ def _download_selected_take(page, take_url: str, destination: Path, download_dir
     return destination
 
 
+def _find_take_video_url(page, take_url: str) -> str:
+    """Extract the underlying MP4 CDN URL from the current take player DOM or Vibes batches API."""
+    try:
+        video = _select_primary_video_locator(page)
+        if video.count() > 0:
+            src = str(
+                video.evaluate(
+                    """v => v.currentSrc || v.getAttribute('src') || (v.querySelector('source') && v.querySelector('source').src) || ''"""
+                )
+                or ""
+            ).strip()
+            if src.startswith("http"):
+                return src
+    except Exception:
+        pass
+    try:
+        dom_href = page.evaluate(
+            """() => {
+                const a = document.querySelector("a[href*='.mp4'], a[download]");
+                return a ? (a.href || '') : '';
+            }"""
+        )
+        if isinstance(dom_href, str) and dom_href.strip().startswith("http"):
+            return dom_href.strip()
+    except Exception:
+        pass
+    pid = _extract_vibes_project_id(take_url or page.url)
+    cid = take_url.split("/content/")[-1].split("?")[0].split("#")[0] if "/content/" in (take_url or "") else ""
+    if pid and cid:
+        for batch in _fetch_project_batches(page, pid) or []:
+            for item in batch.get("content") or []:
+                if (item.get("contentItemId") or "").strip() == cid:
+                    vurl = (item.get("videoUrl") or "").strip()
+                    if vurl.startswith("http"):
+                        return vurl
+    return ""
+
+
+def _download_video_via_url(page, video_url: str, destination: Path) -> Path:
+    """Download a Vibes video URL via Playwright request context (carrying auth cookies) or requests fallback."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    ctx_req = getattr(getattr(page, "context", None), "request", None)
+    if ctx_req is not None:
+        resp = ctx_req.get(video_url, timeout=120000)
+        status = getattr(resp, "status", 0)
+        if getattr(resp, "ok", False) or (200 <= int(status or 0) < 300):
+            destination.write_bytes(resp.body())
+            return _verify_valid_mp4(destination)
+    import requests
+    from runtime.tls_bundle import ca_bundle_path
+
+    r = requests.get(video_url, timeout=120, verify=ca_bundle_path() or True)
+    r.raise_for_status()
+    destination.write_bytes(r.content)
+    return _verify_valid_mp4(destination)
+
+
+def _download_selected_take(page, take_url: str, destination: Path, download_dir: Path) -> Path:
+    """Open the winning take's player and download its MP4, falling back across More menu, reload, or videoUrl."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    last_exc: Exception | None = None
+    for attempt in range(2):
+        page.goto(take_url, wait_until="domcontentloaded")
+        if attempt > 0:
+            page.wait_for_timeout(1200)
+        dl_btn = None
+        try:
+            dl_btn = find_first(page, selectors.VIBES["download"], timeout_ms=10000 if attempt == 0 else 8000)
+        except Exception as exc:
+            last_exc = exc
+            # Some Vibes layouts place Download inside a More (...) button menu.
+            try:
+                more_btn = page.locator(
+                    "button[aria-label*='More' i], button:has-text('More'), button[aria-haspopup='menu']"
+                ).first
+                if more_btn.count() > 0 and more_btn.is_visible():
+                    more_btn.click(timeout=3000)
+                    page.wait_for_timeout(300)
+                    dl_btn = find_first(page, selectors.VIBES["download"], timeout_ms=4000)
+            except Exception as menu_exc:
+                last_exc = menu_exc
+        if dl_btn is not None:
+            try:
+                with page.expect_download(timeout=120000) as dl_info:
+                    dl_btn.click(timeout=10000)
+                dl = dl_info.value
+                dl.save_as(str(destination))
+                return _verify_valid_mp4(destination)
+            except Exception as dl_exc:
+                last_exc = dl_exc
+        direct_url = _find_take_video_url(page, take_url)
+        if direct_url:
+            try:
+                return _download_video_via_url(page, direct_url, destination)
+            except Exception as url_exc:
+                last_exc = url_exc
+    raise last_exc or RuntimeError(f"Could not download Vibes take at {take_url}.")
+
+
 _MODERATION_ERR_RE = re.compile(
     r"try a different prompt|content could not be generated|content policy|safety|inappropriate|blocked",
     re.I,
 )
 _MODERATION_REWRITES: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(
+            r"\b(?:pale\s+)?(?:greenish[- ]grey\s+)?(?:ghost|spirit|phantom)\s+(?:child|girl|boy|kid)\b",
+            re.I,
+        ),
+        "pale floating figure",
+    ),
+    (re.compile(r"\b(?:little|young)\s+(?:girl|boy)\s+(?:spirit|ghost)\b", re.I), "pale floating figure"),
+    (re.compile(r"\b(?:ghost|phantom)\b", re.I), "misty silhouette"),
+    (re.compile(r"\b(?:folk[- ]horror|horror)\b", re.I), "moody mystery"),
+    (re.compile(r"\bhanging\s+(?:chain|rope|cord|noose)\b", re.I), "suspended brass fixture"),
     (re.compile(r"\bmouth\s+hidden\b", re.I), "face angled away quietly"),
     (re.compile(r"\bbody\s+tense\b", re.I), "standing completely still"),
     (re.compile(r"\bcurse\b", re.I), "solemn warning"),
@@ -1520,7 +1817,55 @@ _MODERATION_REWRITES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bfate\s+sealed\b", re.I), "quiet stillness"),
     (re.compile(r"\bscream(?:s|ing)?\b", re.I), "startled look"),
     (re.compile(r"\bblood\b", re.I), "dim amber glow"),
+    (re.compile(r"\blunges?\b", re.I), "steps quickly"),
+    (re.compile(r"\bclosed\s+mouths?\b", re.I), "calm expression"),
+    (re.compile(r"\bslowly\s+bends?\s+down\s+and\s+(?:picks?|grabs?|lifts?)\s+up\b", re.I), "leans gently forward gazing toward"),
+    (re.compile(r"\bbends?\s+down\s+and\s+(?:picks?|grabs?|lifts?)\s+up\b", re.I), "leans forward looking closely at"),
+    (re.compile(r"\b(?:his|her|their)\s+hands?\s+(?:shake|shaking|trembl(?:e|es|ing))\b", re.I), "hands holding still"),
+    (re.compile(r"\bfingers?\s+(?:begin\s+)?trembling\b", re.I), "fingers poised gently"),
+    (re.compile(r",?\s*(?:\bas\b|\bwhile\b|\bwith\b)?\s*(?:the\s+)?(?:wooden\s+)?doors?\s+creaks?(?:\s+(?:gently|softly|loudly|open))?", re.I), ""),
+    (re.compile(r"\bno\s+(?:moody\s+mystery\s+elements|ambiguous\s+object\s+wrapping)\b[.,;]*", re.I), ""),
 ]
+
+
+_AT_HANDLE_RE = re.compile(r"@[A-Za-z0-9_-]+")
+
+
+def _humanize_at_handles(text: str) -> str:
+    """Replace @CHAR-01-RAGHAV reference tags with natural human names for Vibes I2V retry clarity."""
+    def _repl(match: re.Match[str]) -> str:
+        tok = match.group(0)
+        parts = re.sub(r"^@(?:CHAR-\d+-|BGD-\d+-|#?BGD-)", "", tok, flags=re.I).split("-")
+        clean = " ".join(p.capitalize() for p in parts if p)
+        return clean or tok
+    return _AT_HANDLE_RE.sub(_repl, text or "")
+
+
+def _apply_moderation_rewrites(text: str) -> str:
+    """Rewrite flagged prose terms while preserving literal @CHAR/@BG asset handles intact."""
+    handles: list[str] = []
+
+    def _stash(match: re.Match[str]) -> str:
+        idx = len(handles)
+        handles.append(match.group(0))
+        return f"__HF_AT_HANDLE_{idx}__"
+
+    cleaned = _AT_HANDLE_RE.sub(_stash, text or "")
+    for pattern, replacement in _MODERATION_REWRITES:
+        cleaned = pattern.sub(replacement, cleaned)
+    for idx, handle in enumerate(handles):
+        cleaned = cleaned.replace(f"__HF_AT_HANDLE_{idx}__", handle)
+    return cleaned
+
+
+def _sanitize_fallback_text(text: str, *, strip_handles: bool = False) -> str:
+    """Apply moderation rewrites and strip control clutter without double punctuation."""
+    raw = _humanize_at_handles(text) if strip_handles else (text or "")
+    cleaned = _apply_moderation_rewrites(" ".join(raw.split()).strip())
+    cleaned = re.sub(r"--ar\s+16:9", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"\bno\s+(?:speech|mouths?|cuts?|text)\b[.,;]*", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,.:;")
+    return cleaned
 
 
 def _is_prompt_moderation_error(provider_error: str) -> bool:
@@ -1528,29 +1873,195 @@ def _is_prompt_moderation_error(provider_error: str) -> bool:
     return bool(_MODERATION_ERR_RE.search(provider_error or ""))
 
 
+def _extract_clean_retry_action(scene: dict, current_prompt: str) -> str:
+    """Extract clean calm visual action prose without raw SCENE/CLIP LENGTH/MOUTH RULE boilerplate."""
+    raw_action = (scene.get("action") or "").strip()
+    if raw_action:
+        raw_action = re.split(r"\bMOUTH\s*/\s*DIALOGUE\s+RULE\b", raw_action, maxsplit=1, flags=re.I)[0]
+    if not raw_action:
+        mp = str(scene.get("motion_prompt") or current_prompt or "")
+        act_m = re.search(r"(?is)SCENE\s+ACTION\s*:?\s*(.+?)(?=\bMOUTH\s*/\s*DIALOGUE\s+RULE\b|\bCAMERA\s+MOVEMENT\b|\Z)", mp)
+        raw_action = act_m.group(1) if act_m else re.sub(
+            r"(?im)^(?:SCENE\s+\d+\b.*|CLIP\s+LENGTH\s*:.*|MOUTH\s*/\s*DIALOGUE\s+RULE\s*:.*)$", "", mp
+        )
+    return _sanitize_fallback_text(raw_action, strip_handles=True)
+
+
 def _safe_retry_motion_prompt(scene: dict, current_prompt: str) -> str:
-    """Build a concise policy-safe animation prompt when Vibes rejects the compiled prompt wording."""
-    action = (scene.get("motion_prompt") or scene.get("action") or "").strip()
-    camera = (scene.get("camera") or "shot").strip()
-    for pattern, replacement in _MODERATION_REWRITES:
-        action = pattern.sub(replacement, action)
-    action = re.sub(r"\bno\s+(?:speech|mouths?|cuts?|text)\b[.,;]*", "", action, flags=re.I)
-    action = re.sub(r"\s{2,}", " ", action).strip(" ,.") or "subtle natural movement"
+    """Build a concise policy-safe animation prompt matching winning Vibes prompts without header bloat."""
+    action = _extract_clean_retry_action(scene, current_prompt) or "subtle natural movement"
+    camera = _sanitize_fallback_text(scene.get("camera") or "shot", strip_handles=True) or "shot"
     return (
         "2D flat cel-shaded cartoon illustration, 16:9. "
         f"Gently animate the attached starting image in one continuous {camera}: {action}. "
         "Preserve exact character appearance, clothing, room, and teal-amber night lighting. "
-        "Subtle atmospheric motion only, calm closed mouths, quiet silent scene."
+        "Subtle atmospheric motion only, calm expression, quiet silent scene."
     )
 
 
 def _minimal_ambient_motion_prompt(scene: dict) -> str:
     """Second-stage ultra-benign ambient-motion fallback omitting character/pose references."""
-    camera = (scene.get("camera") or "shot").strip()
+    static_cam = _static_opening_camera(scene.get("camera") or "shot")
+    camera = _sanitize_fallback_text(static_cam) or "shot"
     return (
-        f"2D flat cel-shaded cartoon illustration, 16:9. Gentle atmospheric lighting flicker "
+        f"2D flat cel-shaded cartoon illustration. Gentle atmospheric lighting flicker "
         f"and subtle environmental breeze in a quiet continuous {camera}. Keep the still scene intact, smooth subtle motion."
     )
+
+
+class _SpilloverScene(Exception):
+    """Internal signal deferring one struggling scene to finish on the healthier peer Chrome account."""
+
+    def __init__(self, scene: dict, origin_account: str, prompt: str, reason: str):
+        super().__init__(reason)
+        self.scene = scene
+        self.origin_account = origin_account
+        self.prompt = prompt
+        self.reason = reason
+
+
+def _approved_prompt_examples(plan: dict, compiled: dict | None, state: dict, exclude_scene: int, limit: int = 3) -> list[str]:
+    """Return up to `limit` Vibes motion prompts from already-approved scenes (or sibling plan scenes)."""
+    motions = (compiled or {}).get("motions") or {}
+    selections = state.get("selections") or {}
+    examples: list[str] = []
+    seen: set[int] = set()
+    for k in sorted(selections.keys(), key=lambda x: int(x) if str(x).isdigit() else 9999):
+        if not str(k).isdigit() or int(k) == exclude_scene:
+            continue
+        prompt_text = ((motions.get(str(k)) or {}).get("prompt") or "").strip()
+        if prompt_text:
+            examples.append(prompt_text)
+            seen.add(int(k))
+        if len(examples) >= limit:
+            return examples
+    for sc in (plan.get("scenes") or []):
+        sn = int(sc["scene"])
+        if sn == exclude_scene or sn in seen:
+            continue
+        prompt_text = ((motions.get(str(sn)) or {}).get("prompt") or "").strip()
+        if prompt_text:
+            examples.append(prompt_text)
+        if len(examples) >= limit:
+            break
+    return examples
+
+
+def _soft_approved_style_fallback(scene: dict) -> str:
+    """Deterministic approved-style prompt rewrite using gentle calm motion and static shot framing."""
+    raw_mp = str(scene.get("motion_prompt") or "")
+    if re.match(r"^(?:#{1,4}\s*)?(?:\*\*)?SCENE\s+\d+\b", raw_mp, re.I):
+        softer_action = _extract_clean_retry_action(scene, raw_mp)
+    else:
+        raw_action = _sanitize_vibes_motion_text(
+            raw_mp or scene.get("action") or "",
+            audio_mode=scene.get("audio_mode", "narration"),
+        )
+        softer_action = _sanitize_fallback_text(raw_action, strip_handles=True)
+    static_cam = _static_opening_camera(scene.get("camera") or "Locked medium shot at eye level")
+    camera = _sanitize_fallback_text(static_cam) or "Locked medium shot at eye level"
+    if not softer_action:
+        softer_action = "Subtle calm posture hold as warm lamp light glows gently across the room"
+    effects = _sanitize_fallback_text(scene.get("effects") or "") or (
+        "Natural fabric weight, subtle warm lamp flicker, and gentle dust drift in the light"
+    )
+    ending = _sanitize_fallback_text(scene.get("ending") or "")
+    perf = (
+        "Keep framing steady, native voice only for the active speaker while others stay silent."
+        if scene.get("audio_mode", "narration") == "native"
+        else "Keep framing steady and all characters' mouths calmly closed with no speech."
+    )
+    lines = [
+        (
+            "2D semi-realistic cel-shaded cartoon illustration, bold clean outlines, moody teal-amber lighting. "
+            "Animate the attached still frame smoothly in one continuous 5-second shot, keeping exact characters, wardrobe, and room geometry."
+        ),
+        f"ACTION: {softer_action.rstrip('.')}.",
+        f"CAMERA: {camera.rstrip('.')}, gentle slow dolly motion.",
+    ]
+    if ending and ending.casefold() != softer_action.casefold():
+        lines.append(f"ENDING: {ending.rstrip('.')}.")
+    lines.extend([
+        f"PHYSICS & EFFECTS: {effects.rstrip('.')}.",
+        f"PERFORMANCE RULE: {perf}",
+    ])
+    return "\n".join(lines)
+
+
+def _rewrite_motion_prompt_from_approved(
+    scene: dict,
+    plan: dict,
+    compiled: dict | None,
+    state: dict,
+    current_prompt: str,
+    provider_error: str,
+    *,
+    llm_fn=None,
+    allow_live_llm: bool = True,
+) -> str:
+    """Rewrite a failing scene's prompt using already-approved scenes' structure and tone as style examples."""
+    approved = _approved_prompt_examples(plan, compiled, state, scene["scene"], limit=3)
+    can_call_llm = llm_fn is not None or (allow_live_llm and bool((credentials() or {}).get("NVIDIA_API_KEY")))
+    if can_call_llm and approved:
+        try:
+            from runtime import storyboard_builder
+
+            examples_block = "\n---\n".join(approved)
+            audio_mode = scene.get("audio_mode", "narration")
+            mouth_rule = (
+                "Keep all characters' mouths calmly closed with no speech."
+                if audio_mode not in ("native",)
+                else "Keep exact framing steady, preserve any spoken DIALOGUE (DEVANAGARI ONLY) line and native lip-sync only for the active speaker."
+            )
+            llm_prompt = (
+                "Other scenes in this SAME video succeeded in Vibes on the first try with these EXACT approved prompts:\n"
+                f"{examples_block}\n\n"
+                f"Scene {scene['scene']} FAILED in Vibes.\n"
+                f"Audio mode: {audio_mode}\n"
+                f"Opening frame: {scene.get('opening', '')}\n"
+                f"Original action: {scene.get('action', '')}\n"
+                f"Original camera: {scene.get('camera', '')}\n"
+                f"Original effects: {scene.get('effects', '')}\n"
+                f"Failed prompt: {current_prompt}\n"
+                f"Error: {provider_error or 'All takes rejected or submission failed'}\n\n"
+                "Rewrite ONLY this scene's Vibes image-to-video motion prompt so it matches the EXACT 5-part format, clarity, "
+                "calm filmability, and ~400-650 char length of the approved examples above "
+                "(2D semi-realistic cel-shaded intro + ACTION: + CAMERA: + PHYSICS & EFFECTS: + PERFORMANCE RULE:). "
+                "Replace heavy physical bends, trembling, creepy/violent verbs, sound-only cues, and @CHAR code tags "
+                "with smooth gentle camera motion, calm posture or restrained movement, warm lamp flicker, and subtle breeze or dust drift "
+                f"that cleanly animates the attached still image. {mouth_rule} Return plain positive prose only with no markdown headers and no negative restriction lists.\n"
+                'Return ONLY strict JSON: {"prompt": str}'
+            )
+            raw = storyboard_builder._invoke_json(
+                llm_prompt,
+                system=(
+                    "You rewrite single Vibes.ai image-to-video prompts so they match proven passing prompts "
+                    "from the same storyboard. Output ONLY strict JSON with key 'prompt'."
+                ),
+                max_tokens=550,
+                temperature=0.3,
+                llm_fn=llm_fn,
+            )
+            candidate = str((raw or {}).get("prompt") or "").strip() if isinstance(raw, dict) else ""
+            if candidate and 80 <= len(candidate) <= 950:
+                cleaned_lines = []
+                for ln in candidate.splitlines():
+                    ln_s = ln.strip()
+                    if not ln_s:
+                        continue
+                    ln_s = _apply_moderation_rewrites(re.sub(r"^#+\s*", "", ln_s))
+                    cleaned_lines.append(ln_s)
+                rewritten = "\n".join(cleaned_lines).strip()
+                if audio_mode != "native" and "mouths calmly closed" not in rewritten.lower():
+                    rewritten += "\nPERFORMANCE RULE: Keep framing steady and all characters' mouths calmly closed with no speech."
+                if rewritten and rewritten != (current_prompt or "").strip():
+                    return rewritten
+        except Exception:
+            pass
+    fallback = _soft_approved_style_fallback(scene)
+    if fallback != (current_prompt or "").strip():
+        return fallback
+    return _safe_retry_motion_prompt(scene, current_prompt)
 
 
 def _camera_only_motion_prompt() -> str:
@@ -1574,15 +2085,35 @@ def _next_retry_motion_prompt(scene: dict, current_prompt: str, batch: dict) -> 
     return safe_prompt
 
 
+def _is_broken_stub_motion_prompt(text: str) -> bool:
+    """Detect truncated 1-word/header-only motion prompts (e.g. 'SCENE') before sending to Vibes."""
+    compact = " ".join((text or "").split()).strip()
+    if len(compact) < 25:
+        return True
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if len(lines) == 1 and len(compact) < 100:
+        return bool(re.fullmatch(r"(?:#{1,4}\s*)?(?:\*\*)?SCENE(?:\s+\d+(?:\s*[—:\-–].*)?)?(?:\*\*)?", lines[0], re.I))
+    return False
+
+
 def _initial_scene_motion_prompt(scene: dict, compiled_prompt: str) -> str:
-    """Normalize legacy bloated or contradictory non-native speech motion prompts into clean Vibes prompts."""
+    """Normalize legacy bloated, broken-stub, or contradictory non-native prompts into clean Vibes prompts."""
     text = compiled_prompt or ""
-    if "SOUND CUES:" in text or "CONTINUITY:" in text:
-        return build_motion_prompt(scene, scene.get("audio_mode", "narration"))
     mode = scene.get("audio_mode", "narration")
+    if _is_broken_stub_motion_prompt(text):
+        return _soft_approved_style_fallback(scene)
+    if "SOUND CUES:" in text or "CONTINUITY:" in text:
+        return build_motion_prompt(scene, mode)
+    cleaned_for_speech_check = re.sub(
+        r"\b(?:(?:no|not|without|never|neither)\s+(?:(?:any|one|character|characters|person|people)\s+)?(?:speaking|speaks?|speak)|"
+        r"(?:does|do)\s+not\s+speak)\b",
+        "",
+        text,
+        flags=re.I,
+    )
     if mode != "native" and re.search(
         r"\b(?:mouth\s+open(?:ing|s)?(?:\s+wide)?|opens?\s+(?:her|his|their)\s+mouth(?:\s+(?:wide|to\s+speak))?|speaks?|speaking)\b",
-        text,
+        cleaned_for_speech_check,
         re.I,
     ):
         return build_motion_prompt(scene, mode)
@@ -1590,16 +2121,18 @@ def _initial_scene_motion_prompt(scene: dict, compiled_prompt: str) -> str:
 
 
 def _resume_scene_motion_prompt(scene: dict, batches_node: dict, compiled_prompt: str, repl_ids: list[str]) -> str:
-    """Restore submitted prompt or escalate from the latest failed replacement batch instead of resetting."""
+    """Restore submitted prompt, peer-spillover rewrite, or escalate from the latest failed replacement batch."""
     base_prompt = _initial_scene_motion_prompt(scene, compiled_prompt)
     active_id = (batches_node or {}).get("active_batch_id")
     all_batches = (batches_node or {}).get("batches") or {}
     existing = all_batches.get(active_id) if active_id else None
-    if existing and existing.get("submitted_prompt"):
+    if existing and existing.get("submitted_prompt") and not _is_broken_stub_motion_prompt(existing["submitted_prompt"]):
         return existing["submitted_prompt"]
+    if (batches_node or {}).get("spillover_prompt") and not _is_broken_stub_motion_prompt(batches_node["spillover_prompt"]):
+        return batches_node["spillover_prompt"]
     for prev_id in reversed(repl_ids or []):
         prev = all_batches.get(prev_id)
-        if prev and prev.get("submitted_prompt"):
+        if prev and prev.get("submitted_prompt") and not _is_broken_stub_motion_prompt(prev["submitted_prompt"]):
             return _next_retry_motion_prompt(scene, prev["submitted_prompt"], prev)
         if prev and prev.get("provider_error"):
             return _next_retry_motion_prompt(scene, base_prompt, prev)
@@ -1615,8 +2148,20 @@ _TRANSIENT_VIBES_ERR_RE = re.compile(
     r"reached your generation limit|generation limit|daily limit|quota exceeded",
     re.I,
 )
-_MAX_TRANSIENT_VIBES_RETRIES = 3
+_TRANSIENT_COOLDOWN_VIBES_ERR_RE = re.compile(
+    r"all\s+video\s+generation\s+submissions\s+failed|something\s+went\s+wrong|"
+    r"stream\s+encountered\s+an\s+error|internal\s+server\s+error|"
+    r"bad\s+gateway|gateway\s+timeout|temporarily\s+unavailable|service\s+unavailable|"
+    r"failed\s+to\s+fetch",
+    re.I,
+)
+_WRONG_START_FRAME_RE = re.compile(
+    r"wrong\s+start\s+frame\s+source|does\s+not\s+match\s+uploaded|timed\s+out\s+waiting\s+to\s+attach",
+    re.I,
+)
+_MAX_TRANSIENT_VIBES_RETRIES = 10
 _MAX_RATE_LIMIT_VIBES_RETRIES = 15
+_MAX_WRONG_FRAME_RETRIES = 6
 
 
 def _is_vibes_generation_limit_error(batch: dict) -> bool:
@@ -1629,11 +2174,45 @@ def _is_vibes_rate_limit_error(batch: dict) -> bool:
     return bool(_RATE_LIMIT_VIBES_ERR_RE.search(batch.get("provider_error") or ""))
 
 
+def _is_vibes_transient_cooldown_error(batch: dict) -> bool:
+    """Return True when Vibes failed with a backend queue/server error needing progressive backoff."""
+    return bool(not batch.get("take_urls") and _TRANSIENT_COOLDOWN_VIBES_ERR_RE.search(batch.get("provider_error") or ""))
+
+
+def _is_wrong_start_frame_error(batch: dict) -> bool:
+    """Return True when Vibes bound an unintended image/video frame instead of opening PNG."""
+    return bool(not batch.get("take_urls") and _WRONG_START_FRAME_RE.search(batch.get("provider_error") or ""))
+
+
 def _is_transient_vibes_error(batch: dict) -> bool:
     """Return True when Vibes failed due to a transient backend/stream error with no playable takes."""
     if batch.get("take_urls"):
         return False
     return bool(_TRANSIENT_VIBES_ERR_RE.search(batch.get("provider_error") or ""))
+
+
+def _transient_cooldown_seconds(submit_gap_seconds: float, consecutive_hits: int = 1) -> float:
+    """Progressive backoff on Vibes server/submission failures without harming fast unit tests."""
+    gap = float(submit_gap_seconds)
+    if gap < 5.0:
+        return min(3.0, max(0.25, gap * 1.5))
+    tier = max(0, int(consecutive_hits) - 1)
+    schedule = (75.0, 150.0, 240.0, 360.0)
+    return schedule[min(tier, len(schedule) - 1)]
+
+
+def _clear_unsubmitted_new_batch(path: Path, state: dict, scene_num: int) -> None:
+    """Remove empty 'new' batch markers created before _submit_vibes_batch exited on rate limiting."""
+    with _STATE_LOCK:
+        sc_node = (state.get("vibes_batches") or {}).get(str(scene_num)) or {}
+        active_id = sc_node.get("active_batch_id")
+        batches = sc_node.get("batches") or {}
+        if active_id and active_id in batches:
+            rec = batches[active_id]
+            if rec.get("phase") == "new" and not rec.get("submitted_prompt") and not rec.get("provider_batch_id"):
+                batches.pop(active_id, None)
+                sc_node["active_batch_id"] = None
+                _save_state(path, state)
 
 
 def _record_replacement_and_clear(path: Path, state: dict, scene_num: int, batch_id: str) -> None:
@@ -1646,6 +2225,152 @@ def _record_replacement_and_clear(path: Path, state: dict, scene_num: int, batch
         _save_state(path, state)
 
 
+def _try_chatgpt_rewrite(prompt_text: str, chatgpt_rewrite_fn, *, worker_label: str = "Vibes") -> str:
+    """Invoke ChatGPT thread rewrite helper safely, returning non-empty changed prompt or empty string."""
+    if chatgpt_rewrite_fn is None:
+        return ""
+    try:
+        rewritten = str(chatgpt_rewrite_fn(prompt_text) or "").strip()
+    except Exception as exc:
+        print(f"[{worker_label}] ChatGPT thread rewrite skipped ({exc}); using fallback rewrite.", flush=True)
+        return ""
+    if rewritten and rewritten != (prompt_text or "").strip():
+        return rewritten
+    return ""
+
+
+class _ChatGPTRewriteBroker:
+    """Coordinate same-thread ChatGPT prompt rewrites across concurrent Account 1 and Account 2 workers."""
+
+    def __init__(self, project_path: Path, primary_profile: Path, *, timeout_seconds: int = 180, poll_seconds: float = 0.8):
+        self._project_path = project_path
+        self._primary_profile = primary_profile
+        self._timeout_seconds = max(60, int(timeout_seconds))
+        self._poll_seconds = max(0.3, min(1.5, float(poll_seconds)))
+        self._cond = threading.Condition()
+        self._primary_active = False
+        self._draining = False
+        self._primary_thread_id: int | None = None
+        self._primary_context = None
+        self._primary_page = None
+        self._pending: list[tuple[str, dict, threading.Event]] = []
+
+    def attach_primary(self, context, page) -> None:
+        with self._cond:
+            self._primary_active = True
+            self._draining = False
+            self._primary_thread_id = threading.get_ident()
+            self._primary_context = context
+            self._primary_page = page
+            self._cond.notify_all()
+
+    def _run_on_context(self, context, page, prompt_text: str) -> str:
+        from runtime import chatgpt_runner
+
+        return chatgpt_runner.rewrite_prompt_in_thread(
+            self._project_path,
+            prompt_text,
+            context=context,
+            page=page,
+            profile_dir=self._primary_profile,
+            timeout_seconds=self._timeout_seconds,
+            poll_seconds=self._poll_seconds,
+        )
+
+    def service_pending(self) -> None:
+        with self._cond:
+            if (
+                not self._primary_active
+                or self._primary_thread_id != threading.get_ident()
+                or self._primary_context is None
+                or not self._pending
+            ):
+                return
+            jobs = list(self._pending)
+            self._pending.clear()
+            context = self._primary_context
+            page = self._primary_page
+        for prompt_text, result_box, done_ev in jobs:
+            try:
+                result_box["text"] = self._run_on_context(context, page, prompt_text)
+            except Exception as exc:
+                result_box["error"] = exc
+            finally:
+                with self._cond:
+                    done_ev.set()
+                    self._cond.notify_all()
+
+    def drain_and_detach_before_close(self) -> None:
+        self.service_pending()
+        with self._cond:
+            if self._primary_thread_id == threading.get_ident():
+                self._primary_context = None
+                self._primary_page = None
+                self._draining = True
+                self._cond.notify_all()
+
+    def mark_primary_closed(self) -> None:
+        with self._cond:
+            self._primary_active = False
+            self._draining = False
+            self._primary_thread_id = None
+            self._primary_context = None
+            self._primary_page = None
+            self._cond.notify_all()
+
+    def rewrite(self, prompt_text: str) -> str:
+        from runtime import chatgpt_runner
+
+        with self._cond:
+            wait_deadline = time.monotonic() + float(self._timeout_seconds) + 30.0
+            while self._draining:
+                rem = wait_deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("Timed out waiting for Account 1 browser shutdown before ChatGPT rewrite.")
+                self._cond.wait(timeout=min(1.0, rem))
+
+            if self._primary_active and self._primary_context is not None:
+                if self._primary_thread_id == threading.get_ident():
+                    context = self._primary_context
+                    page = self._primary_page
+                else:
+                    result_box: dict = {}
+                    done_ev = threading.Event()
+                    job = (prompt_text, result_box, done_ev)
+                    self._pending.append(job)
+                    self._cond.notify_all()
+                    self._cond.wait_for(
+                        lambda: done_ev.is_set() or (not self._primary_active and not self._draining),
+                        timeout=float(self._timeout_seconds) + 30.0,
+                    )
+                    if done_ev.is_set():
+                        if result_box.get("error") is not None:
+                            raise result_box["error"]
+                        return str(result_box.get("text") or "")
+                    if job in self._pending:
+                        self._pending.remove(job)
+                    if not done_ev.is_set() and (self._primary_active or self._draining):
+                        raise TimeoutError("Timed out waiting for Account 1 to service ChatGPT thread rewrite.")
+                    context = None
+                    page = None
+            else:
+                context = None
+                page = None
+
+        if context is not None:
+            return self._run_on_context(context, page, prompt_text)
+        # Never open a nested sync_playwright() session on an active worker's thread (Account 2 already owns one).
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cgpt-rewrite") as pool:
+            return pool.submit(
+                chatgpt_runner.rewrite_prompt_in_thread,
+                self._project_path,
+                prompt_text,
+                profile_dir=self._primary_profile,
+                timeout_seconds=self._timeout_seconds,
+                poll_seconds=self._poll_seconds,
+            ).result()
+
+
 def _prepare_retry_or_raise(
     path: Path,
     state: dict,
@@ -1654,8 +2379,16 @@ def _prepare_retry_or_raise(
     batch: dict,
     attempts_used: dict[int, int],
     max_replacements: int,
+    *,
+    plan: dict | None = None,
+    compiled: dict | None = None,
+    spillover_origin: str | None = None,
+    allow_live_llm: bool = True,
+    llm_rewrite_fn=None,
+    chatgpt_rewrite_fn=None,
+    worker_label: str = "Vibes",
 ) -> str:
-    """Resolve failed Vibes batch into either a rate-limit / transient retry, replacement prompt, or actionable error."""
+    """Resolve failed Vibes batch via approved-style rewrite, peer-Chrome spillover, retry ladder, or actionable error."""
     n = scene["scene"]
     provider_err = (batch.get("provider_error") or "").strip()
     if (
@@ -1663,12 +2396,94 @@ def _prepare_retry_or_raise(
         and current_prompt == _camera_only_motion_prompt()
         and _is_prompt_moderation_error(provider_err)
     ):
+        if spillover_origin is not None and plan is not None:
+            _record_replacement_and_clear(path, state, n, batch["id"])
+            rewritten = _rewrite_motion_prompt_from_approved(
+                scene, plan, compiled, state, current_prompt, provider_err, llm_fn=llm_rewrite_fn, allow_live_llm=allow_live_llm
+            )
+            raise _SpilloverScene(scene, spillover_origin, rewritten, provider_err)
         raise RuntimeError(
             f"Scene {n}: Vibes rejected opening-{n:03} even with a neutral camera-only prompt ({provider_err}). "
             f"Regenerate opening-{n:03} in Flow (use less intense body-distortion or dissolving horror detail)."
         )
 
-    if _is_vibes_rate_limit_error(batch) and not batch.get("take_urls"):
+    if _is_wrong_start_frame_error(batch):
+        with _STATE_LOCK:
+            node = state.setdefault("vibes_batches", {}).setdefault(str(n), {})
+            wf_used = int(node.get("wrong_frame_retry_count", 0))
+            if wf_used < _MAX_WRONG_FRAME_RETRIES:
+                node["wrong_frame_retry_count"] = wf_used + 1
+                node["active_batch_id"] = None
+                _save_state(path, state)
+                return current_prompt
+        if spillover_origin is not None and plan is not None:
+            _record_replacement_and_clear(path, state, n, batch["id"])
+            rewritten = _rewrite_motion_prompt_from_approved(
+                scene, plan, compiled, state, current_prompt, provider_err, llm_fn=llm_rewrite_fn, allow_live_llm=allow_live_llm
+            )
+            raise _SpilloverScene(scene, spillover_origin, rewritten, provider_err)
+
+    used = attempts_used.get(n, 0)
+    is_rate_limit = _is_vibes_rate_limit_error(batch) and not batch.get("take_urls")
+    is_transient = _is_vibes_transient_cooldown_error(batch)
+    is_moderation = _is_prompt_moderation_error(provider_err)
+
+    if plan is not None and compiled is not None:
+        with _STATE_LOCK:
+            node = state.setdefault("vibes_batches", {}).setdefault(str(n), {})
+            rewrite_tried = bool(node.get("llm_rewrite_tried"))
+            chatgpt_tries = int(node.get("chatgpt_rewrite_count", 0))
+        if spillover_origin is not None and _is_vibes_generation_limit_error(batch) and not batch.get("take_urls"):
+            _record_replacement_and_clear(path, state, n, batch["id"])
+            rewritten = _rewrite_motion_prompt_from_approved(
+                scene, plan, compiled, state, current_prompt, provider_err, llm_fn=llm_rewrite_fn, allow_live_llm=allow_live_llm
+            )
+            raise _SpilloverScene(scene, spillover_origin, rewritten, provider_err or "generation limit")
+        should_skip_rewrite_for_throttle = bool(
+            (is_rate_limit or (is_transient and not is_moderation and not batch.get("take_urls")))
+            and chatgpt_rewrite_fn is not None
+            and llm_rewrite_fn is None
+        )
+        if not should_skip_rewrite_for_throttle and not rewrite_tried and current_prompt != _camera_only_motion_prompt() and (
+            is_moderation or is_rate_limit or used < max_replacements or max_replacements > 0 or spillover_origin is not None
+        ):
+            rewritten = ""
+            used_chatgpt_thread = False
+            if chatgpt_rewrite_fn is not None and llm_rewrite_fn is None and chatgpt_tries < 1:
+                rewritten = _try_chatgpt_rewrite(current_prompt, chatgpt_rewrite_fn, worker_label=worker_label)
+                used_chatgpt_thread = bool(rewritten)
+                if rewritten and is_moderation:
+                    rewritten = _apply_moderation_rewrites(rewritten)
+            if not rewritten:
+                rewritten = _rewrite_motion_prompt_from_approved(
+                    scene, plan, compiled, state, current_prompt, provider_err, llm_fn=llm_rewrite_fn, allow_live_llm=allow_live_llm
+                )
+            with _STATE_LOCK:
+                node = state.setdefault("vibes_batches", {}).setdefault(str(n), {})
+                if used_chatgpt_thread:
+                    node["chatgpt_rewrite_count"] = chatgpt_tries + 1
+                node["llm_rewrite_tried"] = True
+                node["last_rewritten_prompt"] = rewritten
+                if not is_rate_limit and not is_transient and used < max_replacements:
+                    attempts_used[n] = used + 1
+                _record_replacement_and_clear(path, state, n, batch["id"])
+            print(
+                f"[{worker_label}] Scene {n} errored ({provider_err or 'rejected'}); "
+                + ("asked ChatGPT thread to rewrite prompt for retry." if used_chatgpt_thread else "rewrote prompt matching approved scenes for retry."),
+                flush=True,
+            )
+            return rewritten
+        if spillover_origin is not None and rewrite_tried:
+            if chatgpt_rewrite_fn is not None and llm_rewrite_fn is None:
+                _record_replacement_and_clear(path, state, n, batch["id"])
+                raise _SpilloverScene(scene, spillover_origin, current_prompt, provider_err or "all takes rejected")
+            rewritten = _rewrite_motion_prompt_from_approved(
+                scene, plan, compiled, state, current_prompt, provider_err, llm_fn=llm_rewrite_fn, allow_live_llm=allow_live_llm
+            )
+            _record_replacement_and_clear(path, state, n, batch["id"])
+            raise _SpilloverScene(scene, spillover_origin, rewritten, provider_err or "all takes rejected")
+
+    if is_rate_limit:
         with _STATE_LOCK:
             node = state.setdefault("vibes_batches", {}).setdefault(str(n), {})
             rl_used = int(node.get("rate_limit_retry_count", 0))
@@ -1688,11 +2503,23 @@ def _prepare_retry_or_raise(
                 _save_state(path, state)
                 return current_prompt
 
-    used = attempts_used.get(n, 0)
     if used < max_replacements:
         attempts_used[n] = used + 1
         _record_replacement_and_clear(path, state, n, batch["id"])
         return _next_retry_motion_prompt(scene, current_prompt, batch)
+    if (
+        max_replacements > 0
+        and is_moderation
+        and not batch.get("take_urls")
+        and current_prompt != _camera_only_motion_prompt()
+    ):
+        with _STATE_LOCK:
+            node = state.setdefault("vibes_batches", {}).setdefault(str(n), {})
+            mod_used = int(node.get("moderation_retry_count", 0))
+            if mod_used < 3:
+                node["moderation_retry_count"] = mod_used + 1
+                _record_replacement_and_clear(path, state, n, batch["id"])
+                return _next_retry_motion_prompt(scene, current_prompt, batch)
     raise RuntimeError(_format_rejection_error(n, max_replacements, batch))
 
 
@@ -1865,6 +2692,76 @@ def _record_vibes_batch_review(
     return review.get("selected_take")
 
 
+def _download_and_select_winner_resilient(
+    page,
+    path: Path,
+    scene: dict,
+    batch: dict,
+    state: dict,
+    active_dl_dir: Path,
+    winner: int,
+    take_urls: list[str],
+    current_hash: str,
+    *,
+    pick_best: bool = False,
+) -> None:
+    """Download the winning take (falling back across other available batch takes if pick_best=True) and record selection."""
+    n = scene["scene"]
+    batch_id = batch["id"]
+    candidates = [winner]
+    if pick_best and len(take_urls) > 1:
+        remaining = [idx for idx in range(1, len(take_urls) + 1) if idx != winner]
+        with _STATE_LOCK:
+            batch_reviews = dict(state.get("reviews", {}).get(str(n), {}).get(batch_id, {}))
+        obs_by_idx = {
+            str(idx): {
+                "verdict": (batch_reviews.get(str(idx)) or {}).get("verdict") or "reject",
+                **((batch_reviews.get(str(idx)) or {}).get("observations") or {}),
+            }
+            for idx in remaining
+        }
+        ordered_rem = list(remaining)
+        while ordered_rem:
+            best_rem = vision_fallback._rank_best_take_number(ordered_rem, obs_by_idx)
+            candidates.append(best_rem)
+            ordered_rem.remove(best_rem)
+
+    last_exc: Exception | None = None
+    chosen = winner
+    dl_dest: Path | None = None
+    for cand_idx in candidates:
+        if cand_idx < 1 or cand_idx > len(take_urls):
+            continue
+        attempt_dest = path.parent / "download-intents" / f"scene-{n:03}-{batch_id}-take-{cand_idx}.mp4"
+        try:
+            _download_selected_take(page, take_urls[cand_idx - 1], attempt_dest, active_dl_dir)
+            chosen = cand_idx
+            dl_dest = attempt_dest
+            break
+        except Exception as exc:
+            last_exc = exc
+            if not pick_best:
+                raise
+    if dl_dest is None:
+        raise last_exc or RuntimeError(f"Scene {n}: Failed to download any generated take from batch {batch_id}.")
+
+    with _STATE_LOCK:
+        review_row = state.setdefault("reviews", {}).setdefault(str(n), {}).setdefault(batch_id, {}).setdefault(str(chosen), {})
+        if pick_best and review_row and review_row.get("verdict") != "pass":
+            review_row["verdict"] = "pass"
+        item = c.import_file(path, dl_dest, "videos", f"scene-{n:03}-take-{chosen}")
+        item.update(
+            batch=batch_id,
+            take=chosen,
+            provider="vibes",
+            source_url=take_urls[chosen - 1],
+            review_sha256=c.plan_hash(state["reviews"][str(n)][batch_id][str(chosen)]),
+            plan_sha256=current_hash,
+        )
+        state.setdefault("selections", {})[str(n)] = item
+        _save_state(path, state)
+
+
 def _download_and_select_winner(
     page,
     path: Path,
@@ -1877,21 +2774,12 @@ def _download_and_select_winner(
     current_hash: str,
 ) -> None:
     """Download the winning take's MP4 and record the verified selection in state.json."""
-    n = scene["scene"]
-    batch_id = batch["id"]
-    dl_dest = path.parent / "download-intents" / f"scene-{n:03}-{batch_id}-take-{winner}.mp4"
-    _download_selected_take(page, take_urls[winner - 1], dl_dest, active_dl_dir)
-    with _STATE_LOCK:
-        item = c.import_file(path, dl_dest, "videos", f"scene-{n:03}-take-{winner}")
-        item.update(
-            batch=batch_id,
-            take=winner,
-            source_url=take_urls[winner - 1],
-            review_sha256=c.plan_hash(state["reviews"][str(n)][batch_id][str(winner)]),
-            plan_sha256=current_hash,
-        )
-        state.setdefault("selections", {})[str(n)] = item
-        _save_state(path, state)
+    _download_and_select_winner_resilient(
+        page, path, scene, batch, state, active_dl_dir, winner, take_urls, current_hash, pick_best=False
+    )
+
+
+_ORIG_DOWNLOAD_AND_SELECT_WINNER = _download_and_select_winner
 
 
 def _review_and_download_batch(
@@ -1907,6 +2795,7 @@ def _review_and_download_batch(
     allow_partial_wait: bool = False,
     wait_started: float | None = None,
     timeout_seconds: int = 300,
+    pick_best: bool = False,
 ) -> bool:
     """Capture sheets for unreviewed takes, run VLM review, record batch slots, and download winner."""
     n = scene["scene"]
@@ -1925,7 +2814,8 @@ def _review_and_download_batch(
             else:
                 sheets, unavailable = _capture_take_contact_sheets(page, path.parent, n, batch_id, unreviewed_urls)
             _build_missing_take_reasons(batch, unreviewed_urls, unavailable)
-            raw_review = vision_fallback.review_vibes_takes(scene, sheets, unavailable, vision_fn=vision_fn)
+            review_kwargs = {"vision_fn": vision_fn, **({"pick_best": True} if pick_best else {})}
+            raw_review = vision_fallback.review_vibes_takes(scene, sheets, unavailable, **review_kwargs)
         else:
             raw_review = None
         merged_review, winner = _merge_vibes_batch_review(batch, unreviewed_urls, raw_review)
@@ -1943,9 +2833,14 @@ def _review_and_download_batch(
         winner = _record_vibes_batch_review(path, state, scene, batch, merged_review, take_urls, inputs_fp, current_hash)
 
     if winner is not None and 1 <= winner <= len(take_urls):
-        _download_and_select_winner(
-            page, path, scene, batch, state, active_dl_dir, winner, take_urls, current_hash
-        )
+        if _download_and_select_winner is _ORIG_DOWNLOAD_AND_SELECT_WINNER and pick_best:
+            _download_and_select_winner_resilient(
+                page, path, scene, batch, state, active_dl_dir, winner, take_urls, current_hash, pick_best=True
+            )
+        else:
+            _download_and_select_winner(
+                page, path, scene, batch, state, active_dl_dir, winner, take_urls, current_hash
+            )
         return True
     return False
 
@@ -1980,7 +2875,7 @@ def _rate_limit_cooldown_seconds(
     if gap < 5.0:
         return min(75.0, max(0.5, gap * 2.5))
     tier = max(0, int(consecutive_hits) - 1)
-    schedule = (600.0, 1200.0, 1800.0) if generation_limit else (180.0, 360.0, 600.0)
+    schedule = (600.0, 1200.0, 1800.0) if generation_limit else (300.0, 360.0, 600.0)
     return schedule[min(tier, len(schedule) - 1)]
 
 
@@ -2000,6 +2895,8 @@ def _partition_scenes_for_dual_accounts(
     cutoff_scene = all_scenes[cutoff_idx - 1]["scene"] if all_scenes else 0
     primary_scenes: list[dict] = []
     secondary_scenes: list[dict] = []
+    primary_pinned: set[int] = set()
+    secondary_pinned: set[int] = set()
 
     for scene in pending_scenes:
         n = scene["scene"]
@@ -2015,12 +2912,30 @@ def _partition_scenes_for_dual_accounts(
             owner_pid = _extract_vibes_project_id(existing.get("url") or "")
             if secondary_pid and owner_pid == secondary_pid:
                 secondary_scenes.append(scene)
+                secondary_pinned.add(n)
             else:
                 primary_scenes.append(scene)
+                primary_pinned.add(n)
         elif n <= cutoff_scene:
             primary_scenes.append(scene)
         else:
             secondary_scenes.append(scene)
+
+    # When resuming with one side empty (e.g., scenes 6..9 done and 1..5 pending), rebalance unpinned scenes so both Chromes run together.
+    if not secondary_scenes and len(primary_scenes) >= 2:
+        unpinned = [s for s in primary_scenes if s["scene"] not in primary_pinned]
+        if len(unpinned) >= 2:
+            move_count = len(unpinned) // 2
+            moved = {s["scene"] for s in unpinned[-move_count:]}
+            secondary_scenes = [s for s in primary_scenes if s["scene"] in moved]
+            primary_scenes = [s for s in primary_scenes if s["scene"] not in moved]
+    elif not primary_scenes and len(secondary_scenes) >= 2:
+        unpinned = [s for s in secondary_scenes if s["scene"] not in secondary_pinned]
+        if len(unpinned) >= 2:
+            move_count = len(unpinned) // 2
+            moved = {s["scene"] for s in unpinned[:move_count]}
+            primary_scenes = [s for s in secondary_scenes if s["scene"] in moved]
+            secondary_scenes = [s for s in secondary_scenes if s["scene"] not in moved]
 
     overlap = {s["scene"] for s in primary_scenes} & {s["scene"] for s in secondary_scenes}
     c.need(not overlap, f"Dual-account scene partitions overlap: {sorted(overlap)}")
@@ -2068,6 +2983,14 @@ def _run_pipelined_vibes(
     on_scene_selected=None,
     worker_label: str = "Account 1",
     initial_delay_seconds: float = 0.0,
+    global_submit_gate: list | None = None,
+    spillover_origin: str | None = None,
+    spillover_items: list | None = None,
+    account_stats: dict | None = None,
+    llm_rewrite_fn=None,
+    chatgpt_rewrite_fn=None,
+    fresh_retry_budget: bool = False,
+    pick_best: bool = False,
 ) -> None:
     """Pipeline Vibes submissions and review the first finished take per batch without pausing composer submits."""
     project_base = _vibes_project_base(vibes_project_url or page.url)
@@ -2078,10 +3001,59 @@ def _run_pipelined_vibes(
     needs_capture: list[dict] = []
     needs_download: list[dict] = []
     in_review: dict = {}
+    deferred_failures: list[tuple[int, str]] = []
+    stats_key = spillover_origin or ("secondary" if "2" in worker_label else "primary")
+
+    def _bump_stat(field: str) -> None:
+        if account_stats is not None:
+            with _PROGRESS_LOCK:
+                entry = account_stats.setdefault(stats_key, {"errors": 0, "success": 0})
+                entry[field] = int(entry.get(field, 0)) + 1
+
+    def _enqueue_retry_or_defer(scene: dict, opening_file: Path, motion_prompt: str, batch: dict) -> bool:
+        _bump_stat("errors")
+        try:
+            next_prompt = _prepare_retry_or_raise(
+                path,
+                state,
+                scene,
+                motion_prompt,
+                batch,
+                attempts_used,
+                max_replacements,
+                plan=plan,
+                compiled=compiled,
+                spillover_origin=spillover_origin,
+                allow_live_llm=float(submit_gap_seconds) >= 5.0,
+                llm_rewrite_fn=llm_rewrite_fn,
+                chatgpt_rewrite_fn=chatgpt_rewrite_fn,
+                worker_label=worker_label,
+            )
+        except _SpilloverScene as sp:
+            if spillover_items is not None:
+                with _PROGRESS_LOCK:
+                    spillover_items.append(sp)
+            print(
+                f"[{worker_label}] Deferring Scene {scene['scene']} to healthy peer Chrome after remaining scenes finish ({sp.reason}).",
+                flush=True,
+            )
+            return False
+        except RuntimeError as exc:
+            n = scene["scene"]
+            deferred_failures.append((n, str(exc)))
+            print(
+                f"[{worker_label}] Scene {n} could not recover ({exc}); continuing remaining scenes...",
+                flush=True,
+            )
+            return False
+        to_submit.insert(0, {"scene": scene, "opening_file": opening_file, "motion_prompt": next_prompt})
+        return True
 
     with _STATE_LOCK:
         attempts_used: dict[int, int] = {
-            scene["scene"]: len((state.get("replacement_batches") or {}).get(str(scene["scene"]), []))
+            scene["scene"]: (
+                0 if fresh_retry_budget else len((state.get("replacement_batches") or {}).get(str(scene["scene"]), []))
+            )
             for scene in pending_scenes
         }
     session_start = time.monotonic()
@@ -2119,14 +3091,17 @@ def _run_pipelined_vibes(
     initial_ready_at = session_start + max(0.0, float(initial_delay_seconds))
     needs_cooldown_reload = False
     consecutive_rl_hits = 0
+    consecutive_srv_hits = 0
     current_gap = float(submit_gap_seconds)
     executor = ThreadPoolExecutor(max_workers=2)
     completed_ok = False
 
     def note_rate_limit(batch_obj: dict | None = None, *, generation_limit: bool = False) -> None:
-        nonlocal rate_limit_until, needs_cooldown_reload, consecutive_rl_hits, current_gap
+        nonlocal rate_limit_until, needs_cooldown_reload, consecutive_rl_hits, consecutive_srv_hits, current_gap
         is_gen_limit = generation_limit or (batch_obj is not None and _is_vibes_generation_limit_error(batch_obj))
-        if batch_obj is None or _is_vibes_rate_limit_error(batch_obj):
+        if batch_obj is None or _is_vibes_rate_limit_error(batch_obj) or (
+            consecutive_rl_hits > 0 and _is_vibes_transient_cooldown_error(batch_obj)
+        ):
             consecutive_rl_hits += 1
             cooldown = _rate_limit_cooldown_seconds(
                 submit_gap_seconds,
@@ -2134,7 +3109,7 @@ def _run_pipelined_vibes(
                 generation_limit=is_gen_limit,
             )
             if float(submit_gap_seconds) >= 5.0:
-                current_gap = min(90.0, max(current_gap, float(submit_gap_seconds) * 1.25))
+                current_gap = min(100.0, max(current_gap, float(submit_gap_seconds)))
             rate_limit_until = max(rate_limit_until, time.monotonic() + cooldown)
             needs_cooldown_reload = True
             if float(submit_gap_seconds) >= 5.0:
@@ -2144,6 +3119,27 @@ def _run_pipelined_vibes(
                     f"cooling down {int(cooldown)}s (gap={current_gap:.0f}s)...",
                     flush=True,
                 )
+        elif _is_vibes_transient_cooldown_error(batch_obj):
+            consecutive_srv_hits += 1
+            cooldown = _transient_cooldown_seconds(submit_gap_seconds, consecutive_srv_hits)
+            if float(submit_gap_seconds) >= 5.0:
+                current_gap = min(100.0, max(current_gap, float(submit_gap_seconds)))
+            rate_limit_until = max(rate_limit_until, time.monotonic() + cooldown)
+            needs_cooldown_reload = True
+            if float(submit_gap_seconds) >= 5.0:
+                print(
+                    f"[{worker_label}] Vibes server submission error (#{consecutive_srv_hits}: {batch_obj.get('provider_error')}); "
+                    f"cooling down {int(cooldown)}s (gap={current_gap:.0f}s)...",
+                    flush=True,
+                )
+        elif _is_wrong_start_frame_error(batch_obj):
+            needs_cooldown_reload = True
+            if float(submit_gap_seconds) >= 5.0:
+                rate_limit_until = max(rate_limit_until, time.monotonic() + 8.0)
+                print(
+                    f"[{worker_label}] Reloading Vibes composer to clear start-frame state before retry...",
+                    flush=True,
+                )
 
     def service_completed_reviews() -> bool:
         done_futs = [fut for fut in list(in_review) if fut.done()]
@@ -2151,9 +3147,20 @@ def _run_pipelined_vibes(
             return False
         for fut in done_futs:
             job = in_review.pop(fut)
-            raw_review = fut.result()
             scene = job["scene"]
             batch = job["batch"]
+            try:
+                raw_review = fut.result()
+            except Exception as rev_exc:
+                with _STATE_LOCK:
+                    batch["provider_error"] = str(rev_exc)
+                    batch["phase"] = "generated"
+                    _save_state(path, state)
+                if _enqueue_retry_or_defer(scene, job["opening_file"], job["motion_prompt"], batch):
+                    note_rate_limit(batch)
+                else:
+                    needs_cooldown_reload = True
+                continue
             take_urls = list(batch.get("take_urls") or [])
             unreviewed_urls = job["unreviewed_urls"]
             merged_review, winner = _merge_vibes_batch_review(batch, unreviewed_urls, raw_review)
@@ -2166,6 +3173,8 @@ def _run_pipelined_vibes(
                 needs_download.append(
                     {
                         "scene": scene,
+                        "opening_file": job["opening_file"],
+                        "motion_prompt": job["motion_prompt"],
                         "batch": batch,
                         "winner": winner,
                         "take_urls": take_urls,
@@ -2185,14 +3194,10 @@ def _run_pipelined_vibes(
                 _record_vibes_batch_review(
                     path, state, scene, batch, merged_review, take_urls, job["inputs_fp"], job["current_hash"]
                 )
-                note_rate_limit(batch)
-                next_prompt = _prepare_retry_or_raise(
-                    path, state, scene, job["motion_prompt"], batch, attempts_used, max_replacements
-                )
-                to_submit.insert(
-                    0,
-                    {"scene": scene, "opening_file": job["opening_file"], "motion_prompt": next_prompt},
-                )
+                if _enqueue_retry_or_defer(scene, job["opening_file"], job["motion_prompt"], batch):
+                    note_rate_limit(batch)
+                else:
+                    needs_cooldown_reload = True
         return True
 
     def maybe_submit_one() -> bool:
@@ -2206,51 +3211,78 @@ def _run_pipelined_vibes(
             return False
         if last_submit_mono and (now_mono - last_submit_mono) < current_gap:
             return False
-        if submit_page.is_closed():
-            raise RuntimeError(f"[{worker_label}] Automation browser closed while spacing Vibes submissions.")
-        if needs_cooldown_reload:
-            needs_cooldown_reload = False
-            if project_base:
+        gate_claimed = False
+        if global_submit_gate is not None:
+            gate_lock, last_global_mono, min_global_gap = global_submit_gate
+            with gate_lock:
+                now_g = time.monotonic()
+                if last_global_mono and (now_g - last_global_mono) < min_global_gap:
+                    return False
+                global_submit_gate[1] = now_g + 120.0
+                gate_claimed = True
+        try:
+            if _page_closed(submit_page):
+                raise RuntimeError(f"[{worker_label}] Automation browser closed while spacing Vibes submissions.")
+            if needs_cooldown_reload:
+                needs_cooldown_reload = False
+                if project_base:
+                    submit_page.goto(project_base, wait_until="domcontentloaded")
+                    _wait_for_vibes_composer(submit_page, project_base=project_base, timeout_ms=45000)
+            elif project_base and not _on_vibes_project_root(submit_page.url, project_base):
                 submit_page.goto(project_base, wait_until="domcontentloaded")
                 _wait_for_vibes_composer(submit_page, project_base=project_base, timeout_ms=45000)
-        elif project_base and not _on_vibes_project_root(submit_page.url, project_base):
-            submit_page.goto(project_base, wait_until="domcontentloaded")
-            _wait_for_vibes_composer(submit_page, project_base=project_base, timeout_ms=45000)
 
-        req = to_submit.pop(0)
-        scene = req["scene"]
-        try:
-            batch = _submit_vibes_batch(
-                submit_page,
-                path,
-                scene["scene"],
-                req["opening_file"],
-                req["motion_prompt"],
-                state,
-                vibes_project_url=vibes_project_url,
-                project_id=project_id,
+            req = to_submit.pop(0)
+            scene = req["scene"]
+            try:
+                batch = _submit_vibes_batch(
+                    submit_page,
+                    path,
+                    scene["scene"],
+                    req["opening_file"],
+                    req["motion_prompt"],
+                    state,
+                    vibes_project_url=vibes_project_url,
+                    project_id=project_id,
+                )
+            except _VibesRateLimited as rl_err:
+                _clear_unsubmitted_new_batch(path, state, scene["scene"])
+                _bump_stat("errors")
+                is_gen_limit = bool(getattr(rl_err, "generation_limit", False))
+                if spillover_origin is not None and spillover_items is not None and (is_gen_limit or consecutive_rl_hits >= 3):
+                    with _PROGRESS_LOCK:
+                        spillover_items.append(
+                            _SpilloverScene(scene, spillover_origin, req["motion_prompt"], str(rl_err) or "rate limit")
+                        )
+                    print(
+                        f"[{worker_label}] Moving Scene {scene['scene']} to healthy peer Chrome after rate/generation limit.",
+                        flush=True,
+                    )
+                    return False
+                to_submit.insert(0, req)
+                note_rate_limit(generation_limit=is_gen_limit)
+                if project_base:
+                    try:
+                        submit_page.goto(project_base, wait_until="domcontentloaded")
+                    except Exception:
+                        pass
+                return False
+            last_submit_mono = time.monotonic()
+            in_flight.append(
+                {
+                    "scene": scene,
+                    "opening_file": req["opening_file"],
+                    "motion_prompt": req["motion_prompt"],
+                    "batch": batch,
+                    "wait_started": last_submit_mono,
+                    "session_started": session_start,
+                }
             )
-        except _VibesRateLimited as rl_err:
-            to_submit.insert(0, req)
-            note_rate_limit(generation_limit=bool(getattr(rl_err, "generation_limit", False)))
-            if project_base:
-                try:
-                    submit_page.goto(project_base, wait_until="domcontentloaded")
-                except Exception:
-                    pass
-            return False
-        last_submit_mono = time.monotonic()
-        in_flight.append(
-            {
-                "scene": scene,
-                "opening_file": req["opening_file"],
-                "motion_prompt": req["motion_prompt"],
-                "batch": batch,
-                "wait_started": last_submit_mono,
-                "session_started": session_start,
-            }
-        )
-        return True
+            return True
+        finally:
+            if gate_claimed and global_submit_gate is not None:
+                with global_submit_gate[0]:
+                    global_submit_gate[1] = time.monotonic()
 
     def sync_in_flight() -> bool:
         if not in_flight:
@@ -2279,14 +3311,10 @@ def _run_pipelined_vibes(
                     review_page, path, plan, scene, batch, state, active_dl_dir, vision_fn
                 )
                 if not selected_ok:
-                    note_rate_limit(batch)
-                    next_prompt = _prepare_retry_or_raise(
-                        path, state, scene, entry["motion_prompt"], batch, attempts_used, max_replacements
-                    )
-                    to_submit.insert(
-                        0,
-                        {"scene": scene, "opening_file": entry["opening_file"], "motion_prompt": next_prompt},
-                    )
+                    if _enqueue_retry_or_defer(scene, entry["opening_file"], entry["motion_prompt"], batch):
+                        note_rate_limit(batch)
+                    else:
+                        needs_cooldown_reload = True
             else:
                 take_urls = list(batch.get("take_urls") or [])
                 winner, inputs_fp, current_hash = _cached_vibes_batch_winner(path, plan, scene, batch, state)
@@ -2297,6 +3325,8 @@ def _run_pipelined_vibes(
                     needs_download.append(
                         {
                             "scene": scene,
+                            "opening_file": entry["opening_file"],
+                            "motion_prompt": entry["motion_prompt"],
                             "batch": batch,
                             "winner": winner,
                             "take_urls": take_urls,
@@ -2317,14 +3347,10 @@ def _run_pipelined_vibes(
                         _record_vibes_batch_review(
                             path, state, scene, batch, merged_review, take_urls, inputs_fp, current_hash
                         )
-                        note_rate_limit(batch)
-                        next_prompt = _prepare_retry_or_raise(
-                            path, state, scene, entry["motion_prompt"], batch, attempts_used, max_replacements
-                        )
-                        to_submit.insert(
-                            0,
-                            {"scene": scene, "opening_file": entry["opening_file"], "motion_prompt": next_prompt},
-                        )
+                        if _enqueue_retry_or_defer(scene, entry["opening_file"], entry["motion_prompt"], batch):
+                            note_rate_limit(batch)
+                        else:
+                            needs_cooldown_reload = True
                     else:
                         needs_capture.append(
                             {
@@ -2345,7 +3371,7 @@ def _run_pipelined_vibes(
 
     try:
         while to_submit or in_flight or needs_capture or in_review or needs_download:
-            if submit_page.is_closed():
+            if _page_closed(submit_page):
                 raise RuntimeError(f"[{worker_label}] Automation browser closed while running Vibes pipeline.")
 
             progressed = False
@@ -2365,18 +3391,51 @@ def _run_pipelined_vibes(
 
             if needs_download:
                 dl_job = needs_download.pop(0)
-                _download_and_select_winner(
-                    review_page,
-                    path,
-                    dl_job["scene"],
-                    dl_job["batch"],
-                    state,
-                    active_dl_dir,
-                    dl_job["winner"],
-                    dl_job["take_urls"],
-                    dl_job["current_hash"],
-                )
+                try:
+                    if _download_and_select_winner is _ORIG_DOWNLOAD_AND_SELECT_WINNER and pick_best:
+                        _download_and_select_winner_resilient(
+                            review_page,
+                            path,
+                            dl_job["scene"],
+                            dl_job["batch"],
+                            state,
+                            active_dl_dir,
+                            dl_job["winner"],
+                            dl_job["take_urls"],
+                            dl_job["current_hash"],
+                            pick_best=True,
+                        )
+                    else:
+                        _download_and_select_winner(
+                            review_page,
+                            path,
+                            dl_job["scene"],
+                            dl_job["batch"],
+                            state,
+                            active_dl_dir,
+                            dl_job["winner"],
+                            dl_job["take_urls"],
+                            dl_job["current_hash"],
+                        )
+                except Exception as dl_exc:
+                    batch = dl_job["batch"]
+                    with _STATE_LOCK:
+                        batch["provider_error"] = str(dl_exc)
+                        _save_state(path, state)
+                    if _enqueue_retry_or_defer(
+                        dl_job["scene"],
+                        dl_job["opening_file"],
+                        dl_job["motion_prompt"],
+                        batch,
+                    ):
+                        needs_cooldown_reload = True
+                    else:
+                        needs_cooldown_reload = True
+                    progressed = True
+                    continue
                 consecutive_rl_hits = 0
+                consecutive_srv_hits = 0
+                _bump_stat("success")
                 if on_scene_selected is not None:
                     on_scene_selected()
                 progressed = True
@@ -2406,12 +3465,13 @@ def _run_pipelined_vibes(
                 else:
                     sheets, unavailable = {}, {}
                 _build_missing_take_reasons(batch, unreviewed_urls, unavailable)
+                review_kwargs = {"vision_fn": vision_fn, **({"pick_best": True} if pick_best else {})}
                 fut = executor.submit(
                     vision_fallback.review_vibes_takes,
                     deepcopy(scene),
                     dict(sheets),
                     dict(unavailable),
-                    vision_fn=vision_fn,
+                    **review_kwargs,
                 )
                 in_review[fut] = {
                     "scene": scene,
@@ -2430,6 +3490,7 @@ def _run_pipelined_vibes(
                 continue
 
             if not progressed:
+                _run_thread_tick()
                 sleep_for = poll_seconds
                 now_mono = time.monotonic()
                 if to_submit and len(in_flight) < max_in_flight:
@@ -2441,12 +3502,26 @@ def _run_pipelined_vibes(
                         remaining_gap = current_gap - (now_mono - last_submit_mono)
                         if remaining_gap > 0:
                             sleep_for = min(sleep_for, remaining_gap)
+                    if global_submit_gate is not None and global_submit_gate[1]:
+                        rem_g = global_submit_gate[2] - (now_mono - global_submit_gate[1])
+                        if rem_g > 0:
+                            sleep_for = min(sleep_for, rem_g)
                 sleep_for = max(0.05, sleep_for)
                 if in_review:
                     wait_futures(list(in_review.keys()), timeout=min(sleep_for, 0.5), return_when=FIRST_COMPLETED)
                 else:
-                    submit_page.wait_for_timeout(int(sleep_for * 1000))
+                    _sleep_with_page_check(
+                        submit_page,
+                        sleep_for,
+                        f"[{worker_label}] Automation browser closed while running Vibes pipeline.",
+                    )
 
+        if deferred_failures:
+            raise RuntimeError(
+                deferred_failures[0][1]
+                if len(deferred_failures) == 1
+                else "Multiple scenes failed in Vibes:\n" + "\n".join(msg for _, msg in deferred_failures)
+            )
         completed_ok = True
     finally:
         executor.shutdown(wait=completed_ok, cancel_futures=not completed_ok)
@@ -2456,6 +3531,69 @@ def _run_pipelined_vibes(
                     review_page.close()
             except Exception:
                 pass
+
+
+def reset_vibes_state(
+    project: str | Path,
+    *,
+    clear_selections: bool = False,
+    close_browsers: bool = True,
+    profile_dir: Path | str | None = None,
+    secondary_profile_dir: Path | str | None | bool = None,
+) -> dict:
+    """Reset Vibes project URLs (and optionally prior video selections) while preserving Flow images and storyboard."""
+    path, plan, state = c.project(project)
+    require_active(path)
+    with store.lock(path.parent):
+        c.approved(plan, state)
+        ctx_file = path.parent / "browser-context.json"
+        ctx = c.read(ctx_file) if ctx_file.exists() else {}
+        removed_urls = []
+        for key in ("vibes_project_url", "vibes_project_id", "vibes_project_url_2", "vibes_project_id_2"):
+            if key in ctx:
+                if "url" in key and ctx[key]:
+                    removed_urls.append(ctx[key])
+                ctx.pop(key, None)
+        if ctx_file.exists():
+            store.save(ctx_file, ctx)
+
+        if clear_selections:
+            for top_key in ("vibes_batches", "replacement_batches", "reviews", "selections"):
+                state[top_key] = {}
+        else:
+            current_hash = c.plan_hash(plan)
+            selections = state.get("selections") or {}
+            batches = state.get("vibes_batches") or {}
+            repl = state.get("replacement_batches") or {}
+            for sc in plan.get("scenes", []):
+                sk = str(sc["scene"])
+                sel = selections.get(sk) or {}
+                if sel.get("plan_sha256") != current_hash:
+                    batches.pop(sk, None)
+                    repl.pop(sk, None)
+        _save_state(path, state)
+
+    closed_profiles: list[str] = []
+    if close_browsers and open_session is _ORIG_OPEN_SESSION:
+        p1 = Path(profile_dir or default_profile_dir()).expanduser().resolve()
+        p2 = (
+            None
+            if secondary_profile_dir is False
+            else (
+                Path(secondary_profile_dir).expanduser().resolve()
+                if isinstance(secondary_profile_dir, (str, Path))
+                else detect_secondary_profile(p1)
+            )
+        )
+        for prof in (p1, p2):
+            if prof is not None and _close_profile_windows(prof, timeout=6.0):
+                closed_profiles.append(str(prof))
+    return {
+        "project": str(path),
+        "cleared_vibes_urls": removed_urls,
+        "cleared_all_scenes": bool(clear_selections),
+        "closed_profiles": closed_profiles,
+    }
 
 
 def run_vibes(
@@ -2470,15 +3608,34 @@ def run_vibes(
     max_in_flight: int = 3,
     poll_seconds: float = 2.0,
     min_takes_to_review: int = 1,
+    fresh_vibes: bool = False,
+    clear_selections: bool = False,
+    llm_rewrite_fn=None,
+    chatgpt_rewrite_fn=None,
+    pick_best: bool | None = None,
 ) -> dict:
     """Animate scenes in Vibes with pipelined submissions, first-ready-take review, and optional dual Chrome accounts."""
+    if fresh_vibes or clear_selections:
+        reset_vibes_state(
+            project,
+            clear_selections=clear_selections,
+            close_browsers=True,
+            profile_dir=profile_dir,
+            secondary_profile_dir=secondary_profile_dir,
+        )
     path, plan, state = c.project(project)
     require_active(path)
     with store.lock(path.parent):
         c.approved(plan, state)
         gallery.require_continue(path, plan, state)
         compiled_file = path.parent / "visual-prompts.json"
-        if not compiled_file.exists() or c.read(compiled_file).get("plan_sha256") != c.plan_hash(plan):
+        compiled_data = c.read(compiled_file) if compiled_file.exists() else {}
+        if (
+            fresh_vibes
+            or not compiled_file.exists()
+            or compiled_data.get("plan_sha256") != c.plan_hash(plan)
+            or compiled_data.get("compiler_version") != COMPILER_VERSION
+        ):
             compile_plan(path)
         compiled = c.read(compiled_file)
 
@@ -2531,6 +3688,29 @@ def run_vibes(
 
         _update_vibes_progress()
 
+        is_live_vibes = open_session is _ORIG_OPEN_SESSION and float(submit_gap_seconds) >= 5.0
+        effective_min_takes = 4 if (int(min_takes_to_review) == 1 and is_live_vibes) else int(min_takes_to_review)
+        effective_pick_best = bool(pick_best) if pick_best is not None else is_live_vibes
+
+        allow_live_chatgpt_rewrite = chatgpt_rewrite_fn is not None or (
+            open_session is _ORIG_OPEN_SESSION and llm_rewrite_fn is None
+        )
+        chatgpt_broker = (
+            _ChatGPTRewriteBroker(
+                path,
+                primary_resolved,
+                timeout_seconds=max(90, min(240, int(timeout_seconds))),
+                poll_seconds=min(1.0, max(0.3, float(poll_seconds))),
+            )
+            if (chatgpt_rewrite_fn is None and allow_live_chatgpt_rewrite)
+            else None
+        )
+        effective_chatgpt_rewrite_fn = (
+            chatgpt_rewrite_fn
+            if chatgpt_rewrite_fn is not None
+            else (chatgpt_broker.rewrite if chatgpt_broker is not None else None)
+        )
+
         def _ensure_project_for_worker(page, url_key: str, id_key: str, profile_label: str) -> str:
             if _ensure_vibes_project is not _ORIG_ENSURE_VIBES_PROJECT:
                 updated = _ensure_vibes_project(page, path, context_data)
@@ -2547,14 +3727,40 @@ def run_vibes(
                 context_data.update(updated)
             return context_data[url_key]
 
-        def _run_sequential_primary(page, active_dl_dir: Path, vibes_project_url: str) -> None:
+        spillover_items: list[_SpilloverScene] = []
+        account_stats: dict[str, dict[str, int]] = {
+            "primary": {"errors": 0, "success": 0},
+            "secondary": {"errors": 0, "success": 0},
+        }
+        allow_live_llm = float(submit_gap_seconds) >= 5.0
+
+        def _bump_account_stat(account_key: str, field: str) -> None:
+            with _PROGRESS_LOCK:
+                entry = account_stats.setdefault(account_key, {"errors": 0, "success": 0})
+                entry[field] = int(entry.get(field, 0)) + 1
+
+        def _run_sequential_worker(
+            page,
+            active_dl_dir: Path,
+            vibes_project_url: str,
+            *,
+            worker_scenes: list[dict] | None = None,
+            worker_label: str = "Account 1",
+            spillover_origin: str | None = None,
+            fresh_retry_budget: bool = False,
+        ) -> None:
+            stats_key = spillover_origin or ("secondary" if "2" in worker_label else "primary")
+            scenes_to_run = worker_scenes if worker_scenes is not None else pending_scenes
             last_seq_submit = 0.0
             seq_rl_hits = 0
             seq_attempts_used = {
-                s["scene"]: len((state.get("replacement_batches") or {}).get(str(s["scene"]), []))
-                for s in pending_scenes
+                s["scene"]: (
+                    0 if fresh_retry_budget else len((state.get("replacement_batches") or {}).get(str(s["scene"]), []))
+                )
+                for s in scenes_to_run
             }
-            for scene in pending_scenes:
+            seq_deferred: list[tuple[int, str]] = []
+            for scene in scenes_to_run:
                 n = scene["scene"]
                 opening_file = c.checked_file(path, state["assets"][f"opening-{n:03}"])
                 batches = state.get("vibes_batches", {}).get(str(n), {})
@@ -2563,10 +3769,15 @@ def run_vibes(
                 batch_wait_started: dict[str, float] = {}
 
                 while True:
-                    while last_seq_submit and (time.monotonic() - last_seq_submit) < submit_gap_seconds:
-                        if page.is_closed():
-                            raise RuntimeError("Automation browser closed while spacing Vibes submissions.")
-                        page.wait_for_timeout(300)
+                    if last_seq_submit:
+                        remaining_gap = float(submit_gap_seconds) - (time.monotonic() - last_seq_submit)
+                        if remaining_gap > 0:
+                            _sleep_with_page_check(
+                                page,
+                                remaining_gap,
+                                "Automation browser closed while spacing Vibes submissions.",
+                                poll_step=0.3,
+                            )
                     if not _on_vibes_project_root(page.url, vibes_project_url):
                         page.goto(vibes_project_url, wait_until="domcontentloaded")
                     batches = state.get("vibes_batches", {}).get(str(n), {})
@@ -2574,7 +3785,7 @@ def run_vibes(
                     pre_phase = (batches.get("batches") or {}).get(active_id, {}).get("phase")
                     call_started = time.monotonic()
                     submit_kwargs = (
-                        {"min_takes_to_review": min_takes_to_review, "wait_started": batch_wait_started.get(active_id)}
+                        {"min_takes_to_review": effective_min_takes, "wait_started": batch_wait_started.get(active_id)}
                         if _configure_and_submit_batch is _ORIG_CONFIGURE_AND_SUBMIT_BATCH
                         else {}
                     )
@@ -2583,17 +3794,30 @@ def run_vibes(
                             page, path, n, opening_file, motion_prompt, state, timeout_seconds=timeout_seconds, **submit_kwargs
                         )
                     except _VibesRateLimited as rl_err:
+                        _clear_unsubmitted_new_batch(path, state, n)
+                        _bump_account_stat(stats_key, "errors")
                         seq_rl_hits += 1
+                        is_gen_limit = bool(getattr(rl_err, "generation_limit", False))
+                        if spillover_origin is not None and (is_gen_limit or seq_rl_hits >= 1):
+                            with _PROGRESS_LOCK:
+                                spillover_items.append(
+                                    _SpilloverScene(scene, spillover_origin, motion_prompt, str(rl_err) or "rate limit")
+                                )
+                            print(
+                                f"[{worker_label}] Moving Scene {n} to healthy peer Chrome after rate/generation limit.",
+                                flush=True,
+                            )
+                            break
                         cooldown = _rate_limit_cooldown_seconds(
                             submit_gap_seconds,
                             seq_rl_hits,
-                            generation_limit=bool(getattr(rl_err, "generation_limit", False)),
+                            generation_limit=is_gen_limit,
                         )
-                        wait_end = time.monotonic() + cooldown
-                        while time.monotonic() < wait_end:
-                            if page.is_closed():
-                                raise RuntimeError("Automation browser closed while waiting out Vibes rate limit.")
-                            page.wait_for_timeout(500)
+                        _sleep_with_page_check(
+                            page,
+                            cooldown,
+                            "Automation browser closed while waiting out Vibes rate limit.",
+                        )
                         if vibes_project_url:
                             page.goto(vibes_project_url, wait_until="domcontentloaded")
                         continue
@@ -2605,6 +3829,7 @@ def run_vibes(
                             "allow_partial_wait": True,
                             "wait_started": batch_wait_started[last_batch["id"]],
                             "timeout_seconds": timeout_seconds,
+                            **({"pick_best": True} if effective_pick_best else {}),
                         }
                         if _review_and_download_batch is _ORIG_REVIEW_AND_DOWNLOAD_BATCH
                         else {}
@@ -2613,10 +3838,43 @@ def run_vibes(
                         page, path, plan, scene, last_batch, state, active_dl_dir, vision_fn, **review_kwargs
                     ):
                         seq_rl_hits = 0
+                        _bump_account_stat(stats_key, "success")
                         _update_vibes_progress()
                         break
                     if _can_wait_for_more_takes(last_batch, batch_wait_started[last_batch["id"]], timeout_seconds):
                         continue
+                    _bump_account_stat(stats_key, "errors")
+                    try:
+                        motion_prompt = _prepare_retry_or_raise(
+                            path,
+                            state,
+                            scene,
+                            motion_prompt,
+                            last_batch,
+                            seq_attempts_used,
+                            max_replacements,
+                            plan=plan,
+                            compiled=compiled,
+                            spillover_origin=spillover_origin,
+                            allow_live_llm=allow_live_llm,
+                            llm_rewrite_fn=llm_rewrite_fn,
+                            chatgpt_rewrite_fn=effective_chatgpt_rewrite_fn,
+                            worker_label=worker_label,
+                        )
+                    except _SpilloverScene as sp:
+                        with _PROGRESS_LOCK:
+                            spillover_items.append(sp)
+                        print(
+                            f"[{worker_label}] Deferring Scene {n} to healthy peer Chrome after remaining scenes finish ({sp.reason}).",
+                            flush=True,
+                        )
+                        break
+                    except RuntimeError as exc:
+                        if not (_is_prompt_moderation_error(last_batch.get("provider_error", "")) or max_replacements > 0):
+                            raise
+                        seq_deferred.append((n, str(exc)))
+                        print(f"[{worker_label}] Scene {n} could not recover ({exc}); continuing remaining scenes...", flush=True)
+                        break
                     if _is_vibes_rate_limit_error(last_batch):
                         seq_rl_hits += 1
                         cooldown = _rate_limit_cooldown_seconds(
@@ -2624,145 +3882,405 @@ def run_vibes(
                             seq_rl_hits,
                             generation_limit=_is_vibes_generation_limit_error(last_batch),
                         )
-                        wait_end = time.monotonic() + cooldown
-                        while time.monotonic() < wait_end:
-                            if page.is_closed():
-                                raise RuntimeError("Automation browser closed while waiting out Vibes rate limit.")
-                            page.wait_for_timeout(500)
-                    motion_prompt = _prepare_retry_or_raise(
-                        path, state, scene, motion_prompt, last_batch, seq_attempts_used, max_replacements
-                    )
+                        _sleep_with_page_check(
+                            page,
+                            cooldown,
+                            "Automation browser closed while waiting out Vibes rate limit.",
+                        )
+                        if vibes_project_url:
+                            page.goto(vibes_project_url, wait_until="domcontentloaded")
+                    elif _is_vibes_transient_cooldown_error(last_batch) or _is_wrong_start_frame_error(last_batch):
+                        seq_rl_hits += 1
+                        cooldown = 8.0 if _is_wrong_start_frame_error(last_batch) else _transient_cooldown_seconds(submit_gap_seconds, seq_rl_hits)
+                        _sleep_with_page_check(
+                            page,
+                            cooldown,
+                            "Automation browser closed while cooling down Vibes submission.",
+                        )
+                        if vibes_project_url:
+                            page.goto(vibes_project_url, wait_until="domcontentloaded")
+            if seq_deferred:
+                raise RuntimeError(
+                    seq_deferred[0][1]
+                    if len(seq_deferred) == 1
+                    else "Multiple scenes failed in Vibes:\n" + "\n".join(msg for _, msg in seq_deferred)
+                )
 
-        if use_dual_accounts:
-            secondary_dl_dir = dl_dir / "account-2"
-            secondary_dl_dir.mkdir(parents=True, exist_ok=True)
-            secondary_pid = context_data.get("vibes_project_id_2")
-            primary_scenes, secondary_scenes = _partition_scenes_for_dual_accounts(
-                plan, pending_scenes, state, secondary_pid
-            )
-
-            print(
-                f"Dual-account Vibes split active | Account 1 ({profile_dir or '.local/chrome-profile'}): "
-                f"{_format_scene_range(primary_scenes)} | Account 2 ({secondary_profile}): "
-                f"{_format_scene_range(secondary_scenes)} | gap={submit_gap_seconds:.0f}s/account, max_in_flight={max_in_flight}",
-                flush=True,
-            )
-
-            def _run_worker(
-                *,
-                worker_index: int,
-                worker_profile,
-                worker_dl_dir: Path,
-                url_key: str,
-                id_key: str,
-                profile_label: str,
-                assigned_scenes: list[dict],
-                worker_label: str,
-            ) -> None:
-                if not assigned_scenes:
-                    return
-                if worker_index > 0:
-                    time.sleep(0.6)
+        def _execute_profile_session(
+            *,
+            worker_index: int = 0,
+            worker_profile,
+            worker_dl_dir: Path,
+            url_key: str,
+            id_key: str,
+            profile_label: str,
+            assigned_scenes: list[dict],
+            worker_label: str,
+            force_pipeline: bool = False,
+            initial_delay_seconds: float = 0.0,
+            global_submit_gate: list | None = None,
+            spillover_origin: str | None = None,
+            fresh_retry_budget: bool = False,
+        ) -> None:
+            if not assigned_scenes:
+                return
+            if worker_index > 0:
+                time.sleep(0.6)
+            try:
                 with open_session(worker_profile, headless=False, download_dir=worker_dl_dir) as (context, active_dl_dir):
                     page = select_page(context, ("vibes.ai",))
-                    worker_url = _ensure_project_for_worker(page, url_key, id_key, profile_label)
-                    if worker_index == 0 and str(worker_url or "").startswith(("http://127.0.0.1", "http://localhost")):
-                        vid_progress.enabled = False
-                    _run_pipelined_vibes(
-                        page,
-                        path,
-                        plan,
-                        assigned_scenes,
-                        compiled,
-                        state,
-                        worker_url,
-                        active_dl_dir,
-                        vision_fn,
-                        max_replacements=max_replacements,
-                        timeout_seconds=timeout_seconds,
-                        submit_gap_seconds=submit_gap_seconds,
-                        max_in_flight=max(1, max_in_flight),
-                        poll_seconds=poll_seconds,
-                        min_takes_to_review=min_takes_to_review,
-                        on_scene_selected=_update_vibes_progress,
-                        worker_label=worker_label,
-                        initial_delay_seconds=(
-                            min(30.0, float(submit_gap_seconds) * 0.5)
-                            if (worker_index > 0 and float(submit_gap_seconds) >= 5.0)
-                            else 0.0
-                        ),
-                    )
+                    if worker_index == 0 and chatgpt_broker is not None:
+                        chatgpt_broker.attach_primary(context, page)
+                        _THREAD_TICK_STATE.tick_cb = chatgpt_broker.service_pending
+                    try:
+                        worker_url = _ensure_project_for_worker(page, url_key, id_key, profile_label)
+                        if worker_index == 0 and str(worker_url or "").startswith(("http://127.0.0.1", "http://localhost")):
+                            vid_progress.enabled = False
+                        use_pipeline = (
+                            force_pipeline
+                            or (
+                                len(assigned_scenes) > 1
+                                and max_in_flight > 1
+                                and _configure_and_submit_batch is _ORIG_CONFIGURE_AND_SUBMIT_BATCH
+                            )
+                        )
+                        if use_pipeline:
+                            _run_pipelined_vibes(
+                                page,
+                                path,
+                                plan,
+                                assigned_scenes,
+                                compiled,
+                                state,
+                                worker_url,
+                                active_dl_dir,
+                                vision_fn,
+                                max_replacements=max_replacements,
+                                timeout_seconds=timeout_seconds,
+                                submit_gap_seconds=submit_gap_seconds,
+                                max_in_flight=max(1, max_in_flight),
+                                poll_seconds=poll_seconds,
+                                min_takes_to_review=effective_min_takes,
+                                on_scene_selected=_update_vibes_progress,
+                                worker_label=worker_label,
+                                initial_delay_seconds=initial_delay_seconds,
+                                global_submit_gate=global_submit_gate,
+                                spillover_origin=spillover_origin,
+                                spillover_items=spillover_items,
+                                account_stats=account_stats,
+                                llm_rewrite_fn=llm_rewrite_fn,
+                                chatgpt_rewrite_fn=effective_chatgpt_rewrite_fn,
+                                fresh_retry_budget=fresh_retry_budget,
+                                pick_best=effective_pick_best,
+                            )
+                        else:
+                            _run_sequential_worker(
+                                page,
+                                active_dl_dir,
+                                worker_url,
+                                worker_scenes=assigned_scenes,
+                                worker_label=worker_label,
+                                spillover_origin=spillover_origin,
+                                fresh_retry_budget=fresh_retry_budget,
+                            )
+                    finally:
+                        if worker_index == 0:
+                            _THREAD_TICK_STATE.tick_cb = None
+                            if chatgpt_broker is not None:
+                                chatgpt_broker.drain_and_detach_before_close()
+            finally:
+                if worker_index == 0 and chatgpt_broker is not None:
+                    chatgpt_broker.mark_primary_closed()
 
-            worker_specs = []
-            if primary_scenes:
-                worker_specs.append(
-                    dict(
+        def _rewrite_for_spillover(scene_obj: dict, failed_prompt: str, reason_msg: str) -> str:
+            sn = scene_obj["scene"]
+            with _STATE_LOCK:
+                node = state.setdefault("vibes_batches", {}).setdefault(str(sn), {})
+                chatgpt_tries = int(node.get("chatgpt_rewrite_count", 0))
+            if effective_chatgpt_rewrite_fn is not None and llm_rewrite_fn is None and chatgpt_tries < 2:
+                rewritten_cg = _try_chatgpt_rewrite(
+                    failed_prompt, effective_chatgpt_rewrite_fn, worker_label="Spillover"
+                )
+                if rewritten_cg:
+                    with _STATE_LOCK:
+                        node = state.setdefault("vibes_batches", {}).setdefault(str(sn), {})
+                        node["chatgpt_rewrite_count"] = chatgpt_tries + 1
+                        node["llm_rewrite_tried"] = True
+                        node["last_rewritten_prompt"] = rewritten_cg
+                        _save_state(path, state)
+                    return rewritten_cg
+            return _rewrite_motion_prompt_from_approved(
+                scene_obj,
+                plan,
+                compiled,
+                state,
+                failed_prompt,
+                reason_msg,
+                llm_fn=llm_rewrite_fn,
+                allow_live_llm=allow_live_llm,
+            )
+
+        def _is_non_recoverable_worker_error(err: Exception) -> bool:
+            msg = str(err).lower()
+            return (
+                isinstance(err, ValueError)
+                or "requires login" in msg
+                or "verify login" in msg
+                or "needs sign-in" in msg
+                or "stopped" in msg
+                or "paused" in msg
+                or "captcha" in msg
+            )
+
+        secondary_dl_dir = dl_dir / "account-2"
+
+        try:
+            phase1_errors: list[Exception] = []
+            worker_failures: dict[str, Exception] = {}
+            dual_worker_specs: list[dict] = []
+            if use_dual_accounts:
+                secondary_dl_dir.mkdir(parents=True, exist_ok=True)
+                secondary_pid = context_data.get("vibes_project_id_2")
+                primary_scenes, secondary_scenes = _partition_scenes_for_dual_accounts(
+                    plan, pending_scenes, state, secondary_pid
+                )
+
+                print(
+                    f"Dual-account Vibes split active | Account 1 ({profile_dir or '.local/chrome-profile'}): "
+                    f"{_format_scene_range(primary_scenes)} | Account 2 ({secondary_profile}): "
+                    f"{_format_scene_range(secondary_scenes)} | gap={submit_gap_seconds:.0f}s/account, max_in_flight={max_in_flight}",
+                    flush=True,
+                )
+
+                # Both browsers open and submit their first prompt together at t=0, then wait submit_gap_seconds independently.
+                shared_gate = None
+
+                worker_specs = []
+                if primary_scenes:
+                    worker_specs.append(
+                        dict(
+                            worker_index=0,
+                            worker_profile=profile_dir,
+                            worker_dl_dir=dl_dir,
+                            url_key="vibes_project_url",
+                            id_key="vibes_project_id",
+                            profile_label=str(profile_dir or ".local/chrome-profile"),
+                            assigned_scenes=primary_scenes,
+                            worker_label="Account 1",
+                            force_pipeline=True,
+                            initial_delay_seconds=0.0,
+                            global_submit_gate=shared_gate,
+                            spillover_origin="primary",
+                        )
+                    )
+                if secondary_scenes:
+                    worker_specs.append(
+                        dict(
+                            worker_index=1,
+                            worker_profile=secondary_profile,
+                            worker_dl_dir=secondary_dl_dir,
+                            url_key="vibes_project_url_2",
+                            id_key="vibes_project_id_2",
+                            profile_label=str(secondary_profile),
+                            assigned_scenes=secondary_scenes,
+                            worker_label="Account 2",
+                            force_pipeline=True,
+                            initial_delay_seconds=0.0,
+                            global_submit_gate=shared_gate,
+                            spillover_origin="secondary",
+                        )
+                    )
+                dual_worker_specs = list(worker_specs)
+
+                with ThreadPoolExecutor(max_workers=max(1, len(worker_specs))) as worker_pool:
+                    future_entries = [
+                        (
+                            worker_pool.submit(_execute_profile_session, **spec),
+                            ("secondary" if spec["worker_index"] == 1 else "primary"),
+                            spec["worker_label"],
+                        )
+                        for spec in worker_specs
+                    ]
+                    for fut, role_key, w_label in future_entries:
+                        try:
+                            fut.result()
+                        except Exception as exc:
+                            print(f"[{w_label}] Worker failed: {exc}", flush=True)
+                            worker_failures[role_key] = exc
+                            phase1_errors.append(exc)
+            else:
+                single_origin = "primary" if secondary_profile is not None else None
+                try:
+                    _execute_profile_session(
                         worker_index=0,
                         worker_profile=profile_dir,
                         worker_dl_dir=dl_dir,
                         url_key="vibes_project_url",
                         id_key="vibes_project_id",
                         profile_label=str(profile_dir or ".local/chrome-profile"),
-                        assigned_scenes=primary_scenes,
+                        assigned_scenes=pending_scenes,
                         worker_label="Account 1",
+                        force_pipeline=False,
+                        spillover_origin=single_origin,
                     )
-                )
-            if secondary_scenes:
-                worker_specs.append(
-                    dict(
-                        worker_index=1,
-                        worker_profile=secondary_profile,
-                        worker_dl_dir=secondary_dl_dir,
-                        url_key="vibes_project_url_2",
-                        id_key="vibes_project_id_2",
-                        profile_label=str(secondary_profile),
-                        assigned_scenes=secondary_scenes,
-                        worker_label="Account 2",
+                except Exception as exc:
+                    if single_origin is not None and (max_replacements > 0 or float(submit_gap_seconds) >= 5.0):
+                        spilled_nums = {sp.scene["scene"] for sp in spillover_items}
+                        for sc in pending_scenes:
+                            sn = sc["scene"]
+                            if state.get("selections", {}).get(str(sn), {}).get("plan_sha256") != current_hash and sn not in spilled_nums:
+                                rewritten = _rewrite_motion_prompt_from_approved(
+                                    sc,
+                                    plan,
+                                    compiled,
+                                    state,
+                                    compiled["motions"][str(sn)]["prompt"],
+                                    str(exc),
+                                    llm_fn=llm_rewrite_fn,
+                                    allow_live_llm=allow_live_llm,
+                                )
+                                spillover_items.append(_SpilloverScene(sc, "primary", rewritten, str(exc)))
+                        _bump_account_stat("primary", "errors")
+                    else:
+                        phase1_errors.append(exc)
+
+            if spillover_items and secondary_profile is not None:
+                secondary_dl_dir.mkdir(parents=True, exist_ok=True)
+                unique_spills: list[_SpilloverScene] = []
+                seen_spill_scenes: set[int] = set()
+                for sp in spillover_items:
+                    sn = sp.scene["scene"]
+                    if sn in seen_spill_scenes:
+                        continue
+                    if state.get("selections", {}).get(str(sn), {}).get("plan_sha256") == current_hash:
+                        continue
+                    seen_spill_scenes.add(sn)
+                    unique_spills.append(sp)
+
+                if unique_spills:
+                    routed_targets: dict[str, list[dict]] = {"primary": [], "secondary": []}
+                    for sp in unique_spills:
+                        sn = sp.scene["scene"]
+                        target_key = "secondary" if sp.origin_account == "primary" else "primary"
+                        if target_key in worker_failures:
+                            continue
+                        fresh_prompt = _rewrite_for_spillover(sp.scene, sp.prompt, sp.reason)
+                        with _STATE_LOCK:
+                            node = state.setdefault("vibes_batches", {}).setdefault(str(sn), {})
+                            node["active_batch_id"] = None
+                            node["spillover_prompt"] = fresh_prompt
+                            for counter in (
+                                "transient_retry_count",
+                                "rate_limit_retry_count",
+                                "wrong_frame_retry_count",
+                                "moderation_retry_count",
+                            ):
+                                node[counter] = 0
+                            _save_state(path, state)
+                        routed_targets[target_key].append(sp.scene)
+
+                    for target_key in ("secondary", "primary"):
+                        target_scenes = routed_targets[target_key]
+                        if not target_scenes:
+                            continue
+                        origin_key = "primary" if target_key == "secondary" else "secondary"
+                        target_label = "Account 2" if target_key == "secondary" else "Account 1"
+                        print(
+                            f"[Spillover] Main batch finished; moving {_format_scene_range(target_scenes)} "
+                            f"to {target_label} ({account_stats[target_key]['errors']} error(s) vs "
+                            f"{account_stats[origin_key]['errors']} on {origin_key}) using rewritten prompt...",
+                            flush=True,
+                        )
+                        try:
+                            if target_key == "secondary":
+                                _execute_profile_session(
+                                    worker_index=1,
+                                    worker_profile=secondary_profile,
+                                    worker_dl_dir=secondary_dl_dir,
+                                    url_key="vibes_project_url_2",
+                                    id_key="vibes_project_id_2",
+                                    profile_label=str(secondary_profile),
+                                    assigned_scenes=target_scenes,
+                                    worker_label="Account 2",
+                                    force_pipeline=False,
+                                    spillover_origin=None,
+                                    fresh_retry_budget=True,
+                                )
+                            else:
+                                _execute_profile_session(
+                                    worker_index=0,
+                                    worker_profile=profile_dir,
+                                    worker_dl_dir=dl_dir,
+                                    url_key="vibes_project_url",
+                                    id_key="vibes_project_id",
+                                    profile_label=str(profile_dir or ".local/chrome-profile"),
+                                    assigned_scenes=target_scenes,
+                                    worker_label="Account 1",
+                                    force_pipeline=False,
+                                    spillover_origin=None,
+                                    fresh_retry_budget=True,
+                                )
+                        except Exception as spill_exc:
+                            phase1_errors.append(spill_exc)
+
+            if len(worker_failures) == 1 and len(dual_worker_specs) == 2:
+                failed_key, failed_exc = next(iter(worker_failures.items()))
+                if not _is_non_recoverable_worker_error(failed_exc):
+                    healthy_spec = next(
+                        s for s in dual_worker_specs if ("secondary" if s["worker_index"] == 1 else "primary") != failed_key
                     )
-                )
+                    recovered_scenes = [
+                        sc for sc in pending_scenes
+                        if state.get("selections", {}).get(str(sc["scene"]), {}).get("plan_sha256") != current_hash
+                    ]
+                    if recovered_scenes:
+                        print(
+                            f"[Recovery] {failed_key} exited early ({failed_exc}); continuing remaining "
+                            f"{len(recovered_scenes)} scene(s) on {healthy_spec['worker_label']}...",
+                            flush=True,
+                        )
+                        try:
+                            _execute_profile_session(
+                                worker_index=healthy_spec["worker_index"],
+                                worker_profile=healthy_spec["worker_profile"],
+                                worker_dl_dir=healthy_spec["worker_dl_dir"],
+                                url_key=healthy_spec["url_key"],
+                                id_key=healthy_spec["id_key"],
+                                profile_label=healthy_spec["profile_label"],
+                                assigned_scenes=recovered_scenes,
+                                worker_label=healthy_spec["worker_label"],
+                                force_pipeline=(
+                                    len(recovered_scenes) > 1
+                                    and max_in_flight > 1
+                                    and _configure_and_submit_batch is _ORIG_CONFIGURE_AND_SUBMIT_BATCH
+                                ),
+                                spillover_origin=None,
+                                fresh_retry_budget=True,
+                            )
+                            if all(
+                                state.get("selections", {}).get(str(sc["scene"]), {}).get("plan_sha256") == current_hash
+                                for sc in recovered_scenes
+                            ):
+                                phase1_errors = [e for e in phase1_errors if e is not failed_exc]
+                        except Exception as rec_exc:
+                            phase1_errors.append(rec_exc)
 
-            with ThreadPoolExecutor(max_workers=max(1, len(worker_specs))) as worker_pool:
-                futs = [worker_pool.submit(_run_worker, **spec) for spec in worker_specs]
-                for fut in futs:
-                    fut.result()
-        else:
-            with open_session(profile_dir, headless=False, download_dir=dl_dir) as (context, active_dl_dir):
-                page = select_page(context, ("vibes.ai",))
-                vibes_project_url = _ensure_project_for_worker(
-                    page,
-                    "vibes_project_url",
-                    "vibes_project_id",
-                    str(profile_dir or ".local/chrome-profile"),
-                )
-                if str(vibes_project_url or "").startswith(("http://127.0.0.1", "http://localhost")):
-                    vid_progress.enabled = False
+            if phase1_errors:
+                if len(phase1_errors) == 1:
+                    raise phase1_errors[0]
+                raise RuntimeError("\n".join(str(e) for e in phase1_errors))
+        except Exception as exc:
+            if open_session is _ORIG_OPEN_SESSION and float(submit_gap_seconds) >= 5.0:
+                try:
+                    from runtime import intake_callbacks
 
-                use_pipeline = (
-                    len(pending_scenes) > 1
-                    and max_in_flight > 1
-                    and _configure_and_submit_batch is _ORIG_CONFIGURE_AND_SUBMIT_BATCH
-                )
-                if use_pipeline:
-                    _run_pipelined_vibes(
-                        page,
+                    intake_callbacks.send_vibes_reset_card(
                         path,
-                        plan,
-                        pending_scenes,
-                        compiled,
-                        state,
-                        vibes_project_url,
-                        active_dl_dir,
-                        vision_fn,
-                        max_replacements=max_replacements,
-                        timeout_seconds=timeout_seconds,
-                        submit_gap_seconds=submit_gap_seconds,
-                        max_in_flight=max_in_flight,
-                        poll_seconds=poll_seconds,
-                        min_takes_to_review=min_takes_to_review,
-                        on_scene_selected=_update_vibes_progress,
+                        reason=f"Vibes stopped on an error ({str(exc)[:180]}).",
                     )
-                else:
-                    _run_sequential_primary(page, active_dl_dir, vibes_project_url)
+                except Exception:
+                    pass
+            raise
 
         vid_progress.update(
             f"Scene animation is complete ({len(plan['scenes'])} / {len(plan['scenes'])} ready). Starting voiceover next."

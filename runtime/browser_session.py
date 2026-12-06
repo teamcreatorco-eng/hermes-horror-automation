@@ -112,13 +112,14 @@ def _cdp_is_alive(port: int) -> bool:
     if not port or port <= 0:
         return False
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=0.8) as resp:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1.5) as resp:
             return resp.status == 200
     except Exception:
         return False
 
 
 _PORT_LOCK = threading.Lock()
+_CHROME_LAUNCH_LOCK = threading.Lock()
 
 
 def _free_local_port() -> int:
@@ -148,8 +149,106 @@ def _configure_download_preference(profile: Path, downloads: Path) -> None:
         pass
 
 
-def _close_cdp_browser(context, cdp_file: Path, pid: int | None) -> None:
-    """Close CDP-managed Chrome cleanly on stage completion and remove its session marker."""
+def _profile_chrome_processes(profile: Path) -> list[dict]:
+    """Return running Chrome processes for this exact profile with browser/debug-port metadata."""
+    try:
+        import psutil
+    except ImportError:
+        return []
+    target = str(profile.resolve()).casefold()
+    profile_pat = re.compile(
+        rf'--user-data-dir=(?:"{re.escape(target)}"|{re.escape(target)})(?=\s|$)',
+        re.I,
+    )
+    port_pat = re.compile(r"--remote-debugging-port=(\d+)", re.I)
+    items: list[dict] = []
+    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+        try:
+            name = (proc.info.get("name") or "").casefold()
+            if "chrome" not in name:
+                continue
+            cmdline = " ".join(proc.info.get("cmdline") or [])
+            if not profile_pat.search(cmdline):
+                continue
+            pm = port_pat.search(cmdline)
+            items.append(
+                {
+                    "pid": int(proc.info["pid"]),
+                    "cmdline": cmdline,
+                    "is_main": "--type=" not in cmdline.casefold(),
+                    "debug_port": int(pm.group(1)) if pm else None,
+                }
+            )
+        except (psutil.NoSuchProcess, psutil.AccessDenied, TypeError, ValueError):
+            continue
+    return items
+
+
+def _recover_cdp_from_processes(profile: Path) -> tuple[int, int | None]:
+    """Recover an already-alive automation Chrome CDP port for profile even if .cdp.json was removed."""
+    for item in _profile_chrome_processes(profile):
+        port = item.get("debug_port")
+        if port and item.get("is_main") and _cdp_is_alive(int(port)):
+            return int(port), int(item["pid"])
+    return 0, None
+
+
+def _cleanup_orphan_chrome_helpers(profile: Path | None, wait_seconds: float = 4.0) -> None:
+    """Wait briefly for shutting-down Chrome processes, then clean orphan helper/crashpad PIDs when no browser remains."""
+    if profile is None:
+        return
+    try:
+        import psutil
+    except ImportError:
+        return
+    deadline = time.monotonic() + max(0.3, float(wait_seconds))
+    orphan_since: float | None = None
+    while time.monotonic() < deadline:
+        live_pids = _profile_chrome_pids(profile)
+        if not live_pids:
+            return
+        procs = [row for row in _profile_chrome_processes(profile) if row["pid"] in live_pids]
+        if procs and any(row["is_main"] for row in procs):
+            orphan_since = None
+            time.sleep(0.2)
+            continue
+        if not procs:
+            # _profile_chrome_pids was mocked or returned PIDs outside _profile_chrome_processes
+            time.sleep(0.2)
+            continue
+        if orphan_since is None:
+            orphan_since = time.monotonic()
+        if time.monotonic() - orphan_since >= 0.6:
+            for row in procs:
+                try:
+                    psutil.Process(row["pid"]).terminate()
+                except Exception:
+                    pass
+            time.sleep(0.25)
+            continue
+        time.sleep(0.2)
+
+
+def _close_cdp_port(port: int) -> bool:
+    """Ask a CDP-managed Chrome instance to close cleanly over Browser.close without relying on Desktop HWNDs."""
+    if not _cdp_is_alive(port):
+        return False
+    try:
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+            ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+            if ctx.pages:
+                ctx.new_cdp_session(ctx.pages[0]).send("Browser.close")
+                return True
+    except Exception:
+        return False
+    return False
+
+
+def _close_cdp_browser(context, cdp_file: Path, pid: int | None, profile: Path | None = None) -> None:
+    """Close CDP-managed Chrome cleanly on stage completion and wait for all profile processes to release locks."""
     closed = False
     try:
         pages = list(context.pages)
@@ -159,20 +258,45 @@ def _close_cdp_browser(context, cdp_file: Path, pid: int | None) -> None:
             closed = True
     except Exception:
         pass
-    if pid:
-        deadline = time.monotonic() + 4.0
+    if pid or profile is not None:
+        deadline = time.monotonic() + (8.0 if closed else 2.5)
         while time.monotonic() < deadline:
             try:
                 import psutil
-                if not psutil.pid_exists(pid):
-                    break
+
+                pid_alive = psutil.pid_exists(pid) if pid else False
             except Exception:
+                pid_alive = False
+            prof_alive = bool(_profile_chrome_pids(profile)) if profile is not None else False
+            if not pid_alive and not prof_alive:
                 break
             time.sleep(0.15)
-        if not closed:
+        try:
+            import psutil
+
+            if pid and psutil.pid_exists(pid):
+                proc = psutil.Process(pid)
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    _cleanup_orphan_chrome_helpers(profile, wait_seconds=2.5)
+    if profile is not None:
+        leftover = _profile_chrome_pids(profile)
+        if leftover:
             try:
                 import psutil
-                psutil.Process(pid).terminate()
+
+                for lpid in leftover:
+                    try:
+                        p = psutil.Process(lpid)
+                        p.terminate()
+                        p.wait(timeout=1.5)
+                    except Exception:
+                        pass
             except Exception:
                 pass
     try:
@@ -241,7 +365,7 @@ def _enum_profile_chrome_windows(profile: Path) -> list[int]:
 
 
 def _close_profile_windows(profile: Path, timeout: float = 8.0) -> bool:
-    """Politely ask Chrome windows for profile to close via WM_CLOSE so cookies flush cleanly."""
+    """Politely ask Chrome windows for profile to close (WM_CLOSE or CDP) so cookies flush cleanly."""
     if not _profile_chrome_pids(profile):
         return True
     if os.name != "nt":
@@ -251,17 +375,25 @@ def _close_profile_windows(profile: Path, timeout: float = 8.0) -> bool:
 
         user32 = ctypes.windll.user32
         sent: set[int] = set()
+        cdp_sent = False
         deadline = time.monotonic() + max(0.5, float(timeout))
         while time.monotonic() < deadline:
             if not _profile_chrome_pids(profile):
                 return True
-            for hwnd in _enum_profile_chrome_windows(profile):
+            hwnds = _enum_profile_chrome_windows(profile)
+            for hwnd in hwnds:
                 if hwnd not in sent:
                     user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
                     sent.add(hwnd)
+            if not hwnds and not cdp_sent:
+                cdp_sent = True
+                rec_port, _ = _recover_cdp_from_processes(profile)
+                if rec_port:
+                    _close_cdp_port(rec_port)
             time.sleep(0.25)
     except Exception:
         return not _profile_chrome_pids(profile)
+    _cleanup_orphan_chrome_helpers(profile, wait_seconds=1.5)
     return not _profile_chrome_pids(profile)
 
 
@@ -315,66 +447,88 @@ def open_session(
         cdp_file = _cdp_state_path(profile)
         port = 0
         pid: int | None = None
-        if cdp_file.exists():
-            try:
-                saved = json.loads(cdp_file.read_text(encoding="utf-8"))
-                saved_port = int(saved.get("port") or 0)
-                if _cdp_is_alive(saved_port):
-                    port = saved_port
-                    pid = saved.get("pid")
-            except Exception:
-                pass
-            if not port:
-                cdp_file.unlink(missing_ok=True)
-
-        if not port:
-            if _profile_chrome_pids(profile):
-                raise RuntimeError(
-                    f"Chrome is already using the automation profile {profile}. "
-                    "Close only that profile's windows, then resume the same project. "
-                    "Your ordinary Chrome profile does not need to be closed."
-                )
-            _configure_download_preference(profile, downloads)
-            port = _free_local_port()
-            cmd = [
-                chrome_exe,
-                f"--user-data-dir={profile}",
-                f"--remote-debugging-port={port}",
-                "--no-first-run",
-                "--no-default-browser-check",
-            ]
-            if headless:
-                cmd.append("--headless=new")
-            else:
-                cmd.append("--new-window")
-            cmd.append("about:blank")
-            popen_kwargs = (
-                _windows_visible_popen_kwargs(new_group=True)
-                if not headless
-                else (
-                    {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
-                    if os.name == "nt"
-                    else {"start_new_session": True}
-                )
-            )
-            proc = subprocess.Popen(cmd, **popen_kwargs)
-            pid = proc.pid
-            cdp_file.write_text(json.dumps({"port": port, "pid": pid}), encoding="utf-8")
-            deadline = time.monotonic() + 15.0
-            while time.monotonic() < deadline:
-                if _cdp_is_alive(port):
-                    break
-                if proc.poll() is not None:
-                    cdp_file.unlink(missing_ok=True)
-                    break
-                time.sleep(0.2)
-            if not _cdp_is_alive(port):
+        with _CHROME_LAUNCH_LOCK:
+            if cdp_file.exists():
                 try:
-                    proc.terminate()
+                    saved = json.loads(cdp_file.read_text(encoding="utf-8"))
+                    saved_port = int(saved.get("port") or 0)
+                    alive = _cdp_is_alive(saved_port)
+                    if not alive and saved_port > 0:
+                        time.sleep(0.25)
+                        alive = _cdp_is_alive(saved_port)
+                    if alive:
+                        port = saved_port
+                        pid = saved.get("pid")
                 except Exception:
                     pass
-                cdp_file.unlink(missing_ok=True)
-                port = 0
+                if not port:
+                    cdp_file.unlink(missing_ok=True)
+
+            if not port and _profile_chrome_pids(profile):
+                rec_port, rec_pid = _recover_cdp_from_processes(profile)
+                if rec_port:
+                    port = rec_port
+                    pid = rec_pid
+                    try:
+                        cdp_file.write_text(json.dumps({"port": port, "pid": pid}), encoding="utf-8")
+                    except Exception:
+                        pass
+                else:
+                    _cleanup_orphan_chrome_helpers(profile, wait_seconds=5.0)
+                    if _profile_chrome_pids(profile):
+                        rec_port, rec_pid = _recover_cdp_from_processes(profile)
+                        if rec_port:
+                            port = rec_port
+                            pid = rec_pid
+                        else:
+                            raise RuntimeError(
+                                f"Chrome is already using the automation profile {profile}. "
+                                "Close only that profile's windows, then resume the same project. "
+                                "Your ordinary Chrome profile does not need to be closed."
+                            )
+
+            if not port:
+                _configure_download_preference(profile, downloads)
+                port = _free_local_port()
+                cmd = [
+                    chrome_exe,
+                    f"--user-data-dir={profile}",
+                    f"--remote-debugging-port={port}",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                ]
+                if headless:
+                    cmd.append("--headless=new")
+                else:
+                    cmd.append("--new-window")
+                cmd.append("about:blank")
+                popen_kwargs = (
+                    _windows_visible_popen_kwargs(new_group=True)
+                    if not headless
+                    else (
+                        {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+                        if os.name == "nt"
+                        else {"start_new_session": True}
+                    )
+                )
+                proc = subprocess.Popen(cmd, **popen_kwargs)
+                pid = proc.pid
+                cdp_file.write_text(json.dumps({"port": port, "pid": pid}), encoding="utf-8")
+                deadline = time.monotonic() + 15.0
+                while time.monotonic() < deadline:
+                    if _cdp_is_alive(port):
+                        break
+                    if proc.poll() is not None:
+                        cdp_file.unlink(missing_ok=True)
+                        break
+                    time.sleep(0.2)
+                if not _cdp_is_alive(port):
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                    cdp_file.unlink(missing_ok=True)
+                    port = 0
 
         if port:
             with sync_playwright() as pw:
@@ -388,7 +542,7 @@ def open_session(
                     succeeded = True
                 except BaseException:
                     if not keep_open:
-                        _close_cdp_browser(context, cdp_file, pid)
+                        _close_cdp_browser(context, cdp_file, pid, profile=profile)
                     else:
                         urls = []
                         try:
@@ -403,7 +557,7 @@ def open_session(
                     raise
                 finally:
                     if succeeded:
-                        _close_cdp_browser(context, cdp_file, pid)
+                        _close_cdp_browser(context, cdp_file, pid, profile=profile)
             return
 
     with sync_playwright() as pw:
@@ -468,14 +622,18 @@ def _profile_chrome_pids(profile: Path) -> list[int]:
     except ImportError:
         return []
     target = str(profile.resolve()).casefold()
+    profile_pat = re.compile(
+        rf'--user-data-dir=(?:"{re.escape(target)}"|{re.escape(target)})(?=\s|$)',
+        re.I,
+    )
     pids: list[int] = []
     for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
             name = (proc.info.get("name") or "").casefold()
             if "chrome" not in name:
                 continue
-            cmdline = " ".join(proc.info.get("cmdline") or []).casefold()
-            if f"--user-data-dir={target}" in cmdline or f'--user-data-dir="{target}"' in cmdline:
+            cmdline = " ".join(proc.info.get("cmdline") or [])
+            if profile_pat.search(cmdline):
                 pids.append(int(proc.info["pid"]))
         except (psutil.NoSuchProcess, psutil.AccessDenied, TypeError, ValueError):
             continue
@@ -488,33 +646,53 @@ def login_targets(
     count: int = 1,
     profile_dir: Path | str | None = None,
     vibes_only: bool = False,
+    chatgpt_only: bool = False,
+    pavo_only: bool = False,
 ) -> list[dict]:
-    """Build primary (and optional 2nd Vibes) login profile specs without duplicating config logic."""
+    """Build primary (and optional 2nd Vibes/Pavo) login profile specs without duplicating config logic."""
     if count not in (1, 2):
         raise ValueError("Chrome login count must be 1 or 2.")
     primary = Path(profile_dir or default_profile_dir()).expanduser().resolve()
     primary_is_secondary = primary != default_profile_dir().expanduser().resolve()
-    use_vibes_only = bool(vibes_only or primary_is_secondary)
-    primary_urls = urls or ([selectors.VIBES_URL] if use_vibes_only else [selectors.FLOW_URL, selectors.VIBES_URL, selectors.AI_STUDIO_SPEECH_URL])
+    use_vibes_only = bool(vibes_only or (primary_is_secondary and not chatgpt_only and not pavo_only))
+    if urls:
+        primary_urls = list(urls)
+    elif pavo_only:
+        primary_urls = [selectors.PAVO_URL]
+    elif chatgpt_only:
+        primary_urls = [selectors.CHATGPT_URL]
+    elif use_vibes_only:
+        primary_urls = [selectors.VIBES_URL]
+    else:
+        primary_urls = [selectors.CHATGPT_URL, selectors.FLOW_URL, selectors.VIBES_URL, selectors.AI_STUDIO_SPEECH_URL]
     specs = [
         {
             "role": "secondary" if primary_is_secondary else "primary",
             "profile": primary,
-            "urls": list(primary_urls),
+            "urls": primary_urls,
             "is_secondary": primary_is_secondary,
             "vibes_only": use_vibes_only,
+            "chatgpt_only": bool(chatgpt_only),
+            "pavo_only": bool(pavo_only),
             "window_pos": "40,40",
         }
     ]
-    if count == 2 and not primary_is_secondary and not vibes_only:
+    if count == 2 and not primary_is_secondary and not chatgpt_only and not vibes_only:
         secondary = default_secondary_profile_dir().expanduser().resolve()
+        if urls:
+            secondary_urls = list(urls)
+        elif pavo_only:
+            secondary_urls = [selectors.PAVO_URL]
+        else:
+            secondary_urls = [selectors.VIBES_URL]
         specs.append(
             {
                 "role": "secondary",
                 "profile": secondary,
-                "urls": [selectors.VIBES_URL],
+                "urls": secondary_urls,
                 "is_secondary": True,
-                "vibes_only": True,
+                "vibes_only": not (bool(urls) or bool(pavo_only)),
+                "pavo_only": bool(pavo_only),
                 "window_pos": "180,90",
             }
         )
@@ -541,10 +719,19 @@ def launch_login_sessions(
     count: int = 1,
     profile_dir: Path | str | None = None,
     vibes_only: bool = False,
+    chatgpt_only: bool = False,
+    pavo_only: bool = False,
     detach: bool = False,
 ) -> dict:
     """Open 1 or 2 visible stock Chrome profiles simultaneously (blocking or detached)."""
-    specs = login_targets(urls, count=count, profile_dir=profile_dir, vibes_only=vibes_only)
+    specs = login_targets(
+        urls,
+        count=count,
+        profile_dir=profile_dir,
+        vibes_only=vibes_only,
+        chatgpt_only=chatgpt_only,
+        pavo_only=pavo_only,
+    )
     for spec in specs:
         spec["profile"].mkdir(parents=True, exist_ok=True)
         if _profile_chrome_pids(spec["profile"]):
@@ -573,15 +760,21 @@ def launch_login_sessions(
                 *spec["urls"],
             ]
             procs.append(subprocess.Popen(cmd, **popen_kwargs))
-        if len(specs) == 2:
+        if len(specs) == 2 and specs[0].get("pavo_only"):
+            instructions = "Sign in to Pavo AI (https://app.pavo-ai.work/chat) in both Browser 1 and Browser 2."
+        elif len(specs) == 2:
             instructions = (
                 "Sign in to Google Flow, Vibes, and Google AI Studio (or ElevenLabs) in Browser 1, "
                 "and your 2nd Vibes account in Browser 2."
             )
+        elif specs[0].get("pavo_only"):
+            instructions = f"Sign in to Pavo AI at {selectors.PAVO_URL}."
         elif specs[0]["vibes_only"]:
             instructions = "Sign in to your secondary Google/Vibes account at https://vibes.ai/."
+        elif specs[0].get("chatgpt_only"):
+            instructions = "Sign in to ChatGPT at https://chatgpt.com/ inside .local/chrome-profile."
         else:
-            instructions = "Sign in to Google Flow, Vibes, and Google AI Studio (or ElevenLabs)."
+            instructions = "Sign in to ChatGPT (chatgpt.com), Google Flow, Vibes, and Google AI Studio (or ElevenLabs)."
 
         if detach:
             visible = _wait_for_visible_profile_windows(specs, procs, timeout=6.0)
@@ -671,14 +864,22 @@ def finish_login_sessions(
     count: int | None = None,
     profile_dir: Path | str | None = None,
     vibes_only: bool = False,
+    chatgpt_only: bool = False,
+    pavo_only: bool = False,
 ) -> dict:
     """Gracefully close open login Chrome windows so cookies flush cleanly, then report profiles for config saving."""
     primary = Path(profile_dir or default_profile_dir()).expanduser().resolve()
     secondary_dir = default_secondary_profile_dir().expanduser().resolve()
     effective_count = count if count is not None else (
-        2 if (profile_dir is None and not vibes_only and (detect_secondary_profile(primary) is not None or bool(_profile_chrome_pids(secondary_dir)))) else 1
+        2 if (profile_dir is None and not vibes_only and not chatgpt_only and (detect_secondary_profile(primary) is not None or bool(_profile_chrome_pids(secondary_dir)))) else 1
     )
-    specs = login_targets(count=effective_count, profile_dir=profile_dir, vibes_only=vibes_only)
+    specs = login_targets(
+        count=effective_count,
+        profile_dir=profile_dir,
+        vibes_only=vibes_only,
+        chatgpt_only=chatgpt_only,
+        pavo_only=pavo_only,
+    )
     closed_profiles: list[str] = []
     still_open: list[str] = []
     for spec in specs:
@@ -710,6 +911,7 @@ def run_login_session(
     *,
     profile_dir: Path | str | None = None,
     vibes_only: bool = False,
+    chatgpt_only: bool = False,
 ) -> dict:
     """Open the persistent automation profile in stock Chrome so Google Sign-In succeeds cleanly."""
-    return launch_login_sessions(urls, count=1, profile_dir=profile_dir, vibes_only=vibes_only, detach=False)
+    return launch_login_sessions(urls, count=1, profile_dir=profile_dir, vibes_only=vibes_only, chatgpt_only=chatgpt_only, detach=False)

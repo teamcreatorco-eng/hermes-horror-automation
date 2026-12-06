@@ -35,16 +35,22 @@ STUDIO = {
     "validate",
     "preflight",
     "new",
+    "chatgpt-ideas",
+    "chatgpt-build",
     "draft-options",
     "build-storyboard",
     "append-scenes",
     "resume",
     "accept-script",
     "flow",
+    "flow-agent",
     "gallery-prepare",
     "gallery-send",
     "gallery-decision",
     "vibes",
+    "pavo",
+    "upscale",
+    "video",
     "tts",
     "replacement-batch",
     "choose-voice",
@@ -55,12 +61,13 @@ STUDIO = {
     "onboarding-status",
     "browser-check",
     "intro",
+    "logo",
 }
 SCRIPTS = {
     "studio.py": STUDIO,
     "runtime/visual_prompts.py": None,
     "runtime/plan_checks.py": None,
-    "runtime/notifications.py": {"milestone", "error", "stage", "options"},
+    "runtime/notifications.py": {"milestone", "error", "stage", "options", "ideas", "vibes-reset"},
 }
 
 
@@ -204,7 +211,7 @@ def safe_terminal(arguments):
     if any(x in ("-c", "--install-tools") for x in parts):
         return _error()
     try:
-        stage_timeout = 1800 if script == "studio.py" and parts and parts[0] in ("flow", "vibes", "tts", "edit") else 900
+        stage_timeout = 7200 if script == "studio.py" and parts and parts[0] in ("chatgpt-ideas", "chatgpt-build", "flow", "flow-agent", "video", "vibes", "pavo", "upscale", "tts", "edit") else 900
         cmd = [str(python), str(c.ROOT / script), *parts]
         if subprocess.run is not _ORIG_SUBPROCESS_RUN:
             result = subprocess.run(

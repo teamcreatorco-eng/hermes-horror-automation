@@ -21,8 +21,11 @@ from runtime.run_lifecycle import require_active
 from runtime.settings import credentials
 from runtime.telegram_api import Telegram
 from runtime.ui_actions import click_control, fill_control, find_first
+from runtime import vision_fallback
 from runtime.vision_fallback import SelectorNotFoundError
 from runtime.visual_prompts import compile_plan, tag as asset_tag
+
+_ORIG_OPEN_SESSION = open_session
 
 FLOW_PROJECT_RE = re.compile(r"/project/([A-Za-z0-9_-]+)")
 FLOW_EDIT_RE = re.compile(r"/edit/([A-Za-z0-9_-]+)")
@@ -1762,6 +1765,59 @@ def _image_progress_text(char_keys: list[str], bg_keys: list[str], opening_keys:
     )
 
 
+def _verify_and_collect_bad_openings(
+    path: Path,
+    plan: dict,
+    state: dict,
+    compiled: dict,
+    compiled_file: Path,
+    checked_keys: list[str],
+    *,
+    vision_fn=vision_fallback.call_vision_json,
+) -> list[str]:
+    """Audit generated Wave 3 opening stills against expected setting & cast; mark mismatched ones for 1x repair."""
+    bgs_by_id = {b["id"]: b for b in plan.get("backgrounds", [])}
+    scenes_by_id = {f"opening-{s['scene']:03}": s for s in plan.get("scenes", [])}
+    bad_keys: list[str] = []
+    prompt_updated = False
+    for key in checked_keys:
+        sc = scenes_by_id.get(key)
+        item = (state.get("assets") or {}).get(key) or {}
+        if not sc or not item.get("file"):
+            continue
+        img_file = Path(path.parent) / item["file"]
+        if not img_file.is_file():
+            continue
+        bg_asset = bgs_by_id.get(sc.get("background"), {})
+        try:
+            verdict = vision_fallback.review_flow_opening_image(
+                img_file,
+                sc,
+                bg_asset,
+                plan.get("characters", []),
+                vision_fn=vision_fn,
+            )
+        except Exception:
+            continue
+        if verdict.get("pass") is False:
+            reason = verdict.get("reason") or "setting or cast mismatch"
+            pkt = (compiled.get("images") or {}).get(key)
+            if isinstance(pkt, dict) and "STRICT SETTING FIX:" not in pkt.get("prompt", ""):
+                bg_name = bg_asset.get("name") or sc.get("background", "")
+                pkt["prompt"] = (
+                    pkt["prompt"]
+                    + f"\nSTRICT SETTING FIX: Previous attempt failed ({reason}). Render ONLY inside {bg_name}; no unrequested doorways or vehicles."
+                )
+                prompt_updated = True
+            state.get("assets", {}).pop(key, None)
+            bad_keys.append(key)
+    if prompt_updated:
+        store.save(compiled_file, compiled)
+    if bad_keys:
+        c.update(path, state)
+    return bad_keys
+
+
 def run_flow(
     project: str | Path,
     *,
@@ -1773,6 +1829,8 @@ def run_flow(
     submit_gap_seconds: float = 6.0,
     max_in_flight: int = 3,
     poll_seconds: float = 1.5,
+    verify_openings: bool | None = None,
+    vision_fn=vision_fallback.call_vision_json,
 ) -> dict:
     """Run deterministic Wave 1 (characters) -> Wave 2 (backgrounds) -> Wave 3 (openings) in one browser session."""
     path, plan, state = c.project(project)
@@ -1832,6 +1890,18 @@ def run_flow(
                 _run_wave(page, path, missing_chars, **common, collect_mode="reference")
                 _run_wave(page, path, missing_bgs, **common, collect_mode="reference")
                 _run_wave(page, path, missing_openings, **common, collect_mode="download_1k")
+                should_verify = (
+                    bool(verify_openings)
+                    if verify_openings is not None
+                    else (open_session is _ORIG_OPEN_SESSION and bool((credentials() or {}).get("NVIDIA_API_KEY")))
+                )
+                if should_verify and missing_openings:
+                    bad_openings = _verify_and_collect_bad_openings(
+                        path, plan, state, compiled, compiled_file, missing_openings, vision_fn=vision_fn
+                    )
+                    if bad_openings:
+                        img_progress.update(_image_progress_text(char_keys, bg_keys, opening_keys, state))
+                        _run_wave(page, path, bad_openings, **common, collect_mode="download_1k")
             img_progress.update(_image_progress_text(char_keys, bg_keys, opening_keys, state))
 
         # Refresh latest state and deliver Telegram scene gallery checkpoint if requested.
