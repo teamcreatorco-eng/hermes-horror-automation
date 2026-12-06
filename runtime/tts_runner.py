@@ -596,9 +596,9 @@ def _compact_excess_pauses(audio_file: Path, clip_budget: float) -> bool:
     if clip_budget <= 0 or not audio_file.is_file():
         return False
 
-    def _run_pass(min_sil: float, pad: float) -> bool:
+    def _run_pass(min_sil: float, pad: float, noise_db: int = -36) -> bool:
         try:
-            dur, gaps = _detect_silence_gaps(audio_file, noise_db=-36, min_silence=min_sil)
+            dur, gaps = _detect_silence_gaps(audio_file, noise_db=noise_db, min_silence=min_sil)
         except Exception:
             return False
         if not gaps or dur <= _MIN_SPEECH_DURATION_SECONDS:
@@ -622,7 +622,7 @@ def _compact_excess_pauses(audio_file: Path, clip_budget: float) -> bool:
         if cur < dur - 0.01:
             kept.append((cur, dur))
         active = sum(en - st for st, en in kept)
-        if not kept or active < _MIN_SPEECH_DURATION_SECONDS or active >= dur - 0.08:
+        if not kept or active < _MIN_SPEECH_DURATION_SECONDS or active >= dur - 0.04:
             return False
         tmp = audio_file.with_suffix(".compact.wav")
         try:
@@ -637,7 +637,7 @@ def _compact_excess_pauses(audio_file: Path, clip_budget: float) -> bool:
             graph.append("".join(f"[p{i}]" for i in range(len(kept))) + f"concat=n={len(kept)}:v=0:a=1[out]")
             editor.ff(["-v", "error", "-i", str(audio_file), "-filter_complex", ";".join(graph), "-map", "[out]", "-ar", "24000", "-ac", "1", "-c:a", "pcm_s16le", str(tmp)])
             _, _, new_dur = c.media(tmp, "audio")
-            if new_dur >= _MIN_SPEECH_DURATION_SECONDS and new_dur < dur - 0.08:
+            if new_dur >= _MIN_SPEECH_DURATION_SECONDS and new_dur < dur - 0.04:
                 tmp.replace(audio_file)
                 return True
         except Exception:
@@ -648,13 +648,23 @@ def _compact_excess_pauses(audio_file: Path, clip_budget: float) -> bool:
 
     # Pass 1: preserve natural <0.30s breathing pauses, trimming only long dead gaps & edges.
     target_cap = max(0.2, clip_budget - 0.03)
-    changed = _run_pass(0.30, 0.06)
+    changed = _run_pass(0.30, 0.06, noise_db=-36)
     _, _, now_dur = c.media(audio_file, "audio")
     if now_dur <= target_cap:
         return changed
     # Pass 2: tighten shorter >=0.11s silences if still slightly over clip_budget at 1.0x.
-    if _run_pass(0.11, 0.015):
+    if _run_pass(0.11, 0.015, noise_db=-36):
         changed = True
+        _, _, now_dur = c.media(audio_file, "audio")
+        if now_dur <= target_cap:
+            return changed
+    # Pass 3 & 4: trim AI Studio ambient/breath room-tone pauses (-31dB / -28dB) when still just over budget.
+    for min_sil, pad, ndb in ((0.10, 0.012, -31), (0.06, 0.004, -28)):
+        if _run_pass(min_sil, pad, noise_db=ndb):
+            changed = True
+            _, _, now_dur = c.media(audio_file, "audio")
+            if now_dur <= target_cap:
+                return changed
     return changed
 
 
@@ -995,6 +1005,12 @@ def run_tts(
             split_block_wav_to_scenes(block_wav, speech_rows, out_files, clip_budgets=budgets)
             for (line, scene), out_wav in zip(speech_rows, out_files):
                 n = scene["scene"]
+                ferr, vd = _speech_exceeds_video_budget(out_wav, path, state, n)
+                if ferr and _compact_excess_pauses(out_wav, vd):
+                    ferr, _ = _speech_exceeds_video_budget(out_wav, path, state, n)
+                if ferr:
+                    _archive_stale_narration(out_wav)
+                    continue
                 save_narration_identity(out_wav, narration_identity(line["text"], identity_direction, chosen_voice))
                 existing[n] = out_wav
 
@@ -1097,10 +1113,11 @@ def run_tts(
                                 )
                             )
                             if tight_pace:
+                                tight_target = max(4.0, (total_budget * 0.80) if total_budget > 0 else block_target)
                                 block_dir_hint = (
                                     f"Calm, suspenseful, deep conversational North Indian Hinglish horror storyteller, "
-                                    f"crisp connected delivery pacing naturally over roughly {max(4.0, block_target):.0f} seconds "
-                                    f"across {len(block)} lines with brief line transitions"
+                                    f"crisp connected delivery pacing naturally over roughly {tight_target:.0f} seconds "
+                                    f"across {len(block)} lines with brief 0.2s line transitions"
                                 )
                             else:
                                 block_dir_hint = (
