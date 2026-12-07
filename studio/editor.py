@@ -77,7 +77,7 @@ def _trim_scene_clip(src, dest, kept_frames, fps, enc_args, sig):
 
 def clean_speech(source, output, seconds, *, trim_to_speech: bool = False, fps: Fraction | None = None, min_trim_excess: float = 0.10):
     raw = output.with_name(output.stem + '-raw.wav')
-    ff(['-v', 'error', '-i', source, '-vn', '-af', 'aresample=48000,loudnorm=I=-14:TP=-2:LRA=7', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le', raw])
+    ff(['-v', 'error', '-i', source, '-vn', '-af', 'aresample=48000,loudnorm=I=-14:TP=-2:LRA=7,aresample=48000', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le', raw])
     _, _, duration = c.media(raw, 'audio')
     scan = ff(['-i', raw, '-af', 'silencedetect=noise=-40dB:d=0.15', '-f', 'null', '-']).stderr
     starts = [float(x) for x in re.findall(r'silence_start: ([\d.]+)', scan)]
@@ -115,17 +115,21 @@ def clean_speech(source, output, seconds, *, trim_to_speech: bool = False, fps: 
     )
 
     kept_frames = None
-    lead_delay_ms = 15
+    lead_delay_ms = 100 if (seconds - active_seconds) >= 0.25 else 15
+    lead_sec = lead_delay_ms / 1000.0
     if trim_to_speech:
-        # Keep natural visual action/reaction breathing room on ~5s story clips so movement never chops off at ~2.0s.
+        # Keep voiceover completely unbroken and cap total dead air cleanly at <= 1.0s (no forced 3.6s silent floor).
+        max_dead_air = 0.85
+        tail_pad = min(0.70, max(0.12, max_dead_air - lead_sec))
         if seconds >= 4.0:
-            natural = min(seconds, max(3.60, active_seconds + 0.58))
-            if active_seconds + 0.25 <= natural:
-                lead_delay_ms = 120
+            natural = min(seconds, max(min(seconds, 1.25), active_seconds + lead_sec + tail_pad))
         else:
+            lead_delay_ms = 15
+            lead_sec = 0.015
             natural = min(seconds, active_seconds + .12)
         excess = max(0.0, seconds - natural)
-        should_trim = excess >= max(0.0, float(min_trim_excess))
+        untrimmed_dead = max(0.0, seconds - (active_seconds + lead_sec))
+        should_trim = excess >= max(0.0, float(min_trim_excess)) or (untrimmed_dead > 1.0 and excess > 0.04)
         if fps is not None:
             orig_frames = max(1, round(seconds * float(fps)))
             min_cut_frames = max(3, round(.10 * float(fps)))
@@ -133,8 +137,9 @@ def clean_speech(source, output, seconds, *, trim_to_speech: bool = False, fps: 
             kept_frames = want_frames if (should_trim and (orig_frames - want_frames) >= min_cut_frames) else orig_frames
             out_seconds = kept_frames / float(fps)
         else:
-            out_seconds = max(.25, natural) if (should_trim and excess >= .10) else seconds
+            out_seconds = max(.25, natural) if (should_trim and excess >= .04) else seconds
     else:
+        lead_delay_ms = 15
         out_seconds = seconds
     graph = [f'[0:a]asplit={len(kept)}' + ''.join(f'[s{i}]' for i in range(len(kept)))]
     for i, (start, end) in enumerate(kept):
@@ -189,7 +194,7 @@ def _allocate_block_video_frames(orig_frames_list: list[int], weights: list[int]
     goal = max(k, min(total_orig, int(target_total_frames)))
     if goal >= total_orig:
         return list(orig_frames_list)
-    floors = [min(orig, max(6, round(min(3.50, orig / float(fps)) * float(fps)))) for orig in orig_frames_list]
+    floors = [min(orig, max(6, round(min(1.50, orig / float(fps)) * float(fps)))) for orig in orig_frames_list]
     if sum(floors) > goal:
         scale = float(goal) / float(max(1, sum(floors)))
         floors = [max(1, min(orig, int(f * scale))) for f, orig in zip(floors, orig_frames_list)]
@@ -262,7 +267,7 @@ def _render_continuous_audio_block(
     should_trim = bool(trim_to_speech and not keep_full_scenes)
     total_orig_frames = sum(orig_frames_list)
     if should_trim:
-        natural = min(block_raw_video, active_span + 0.35) if (active_span + 0.35 <= block_raw_video) else min(block_raw_video, active_span + 0.12)
+        natural = min(block_raw_video, active_span + 0.65) if (active_span + 0.65 <= block_raw_video) else min(block_raw_video, active_span + 0.15)
         excess = max(0.0, block_raw_video - natural)
         min_cut_frames = max(3, round(max(0.0, float(min_trim_excess)) * float(fps)))
         want_total_frames = min(total_orig_frames, max(len(group_indices) * 6, math.ceil(natural * float(fps))))
@@ -288,11 +293,16 @@ def _render_continuous_audio_block(
         '-v', 'error', '-i', str(blk_src), '-vn',
         '-af', (
             f'atrim=start={head_cut:.6f}:end={tail_cut:.6f},asetpts=PTS-STARTPTS,'
-            f'aresample=48000,loudnorm=I=-14:TP=-2:LRA=7,'
+            f'aresample=48000,loudnorm=I=-14:TP=-2:LRA=7,aresample=48000,'
             f'adelay={lead_delay_ms}:all=1,apad,atrim=end_sample={samples_out}'
         ),
         '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le', str(blk_out),
     ])
+    _, _, blk_out_dur = c.media(blk_out, 'audio')
+    c.need(
+        abs(blk_out_dur - block_used_dur) <= 0.12,
+        f'Continuous block audio {blk_out.name} length mismatch ({blk_out_dur:.2f}s != {block_used_dur:.2f}s).',
+    )
 
     # Preserve subtle Vibes ambient bed continuously under block if any source clip carries audio.
     if plan.get('workflow_mode') == 'chatgpt' and any(
@@ -544,6 +554,12 @@ def render(path, plan, state, *, trim_to_speech: bool = True, keep_full_scenes: 
     c.need(full_hashes[intro_actual:] == expected, 'Decoded output story frames differ from originals; render not delivered')
     decoded = ff(['-v', 'error', '-i', temporary, '-f', 'null', '-'])
     c.need(not decoded.stderr.strip(), f'Output decode warnings/errors: {decoded.stderr[-1500:]}')
+    expected_total_dur = intro_length + sum(used_durations)
+    _, out_aud_stream, out_aud_dur = c.media(temporary, 'audio')
+    c.need(
+        abs(out_aud_dur - expected_total_dur) <= 0.25,
+        f'Rendered audio stream ({out_aud_dur:.2f}s) truncated vs video ({expected_total_dur:.2f}s); render aborted.',
+    )
 
     logo_report = False
     logo_cfg = cfg.get('logo')

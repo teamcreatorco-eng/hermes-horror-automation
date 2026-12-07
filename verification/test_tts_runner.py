@@ -617,7 +617,7 @@ class TTSRunnerTests(unittest.TestCase):
              patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
              patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
              patch("runtime.tts_runner.generate_narration", side_effect=fake_generate):
-            res = tts_runner.run_tts(proj, voice_name="Riko", target_seconds=15.0)
+            res = tts_runner.run_tts(proj, voice_name="Riko", chunk_mode="full", target_seconds=15.0)
 
         self.assertEqual(3, res["narrated_scenes"])
         self.assertEqual(1, len(seen_calls))  # Whole 3-line script generated in ONE AI Studio call.
@@ -642,7 +642,7 @@ class TTSRunnerTests(unittest.TestCase):
              patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
              patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
              patch("runtime.tts_runner.generate_narration", side_effect=fake_generate):
-            tts_runner.run_tts(proj, voice_name="Riko", target_seconds=15.0, force=True)
+            tts_runner.run_tts(proj, voice_name="Riko", chunk_mode="full", target_seconds=15.0, force=True)
         self.assertEqual(2, len(seen_calls))
         self.assertGreaterEqual(len(list((proj.parent / "narration/_backups").glob("*.wav"))), 3)
 
@@ -897,7 +897,7 @@ class TTSRunnerTests(unittest.TestCase):
              patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
              patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
              patch("runtime.tts_runner.generate_narration", side_effect=fake_generate):
-            res = tts_runner.run_tts(proj, voice_name="Riko")
+            res = tts_runner.run_tts(proj, voice_name="Riko", chunk_mode="full")
 
         self.assertEqual(3, res["narrated_scenes"])
         self.assertEqual(1, len(seen_calls))
@@ -957,9 +957,9 @@ class TTSRunnerTests(unittest.TestCase):
              patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
              patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
              patch("runtime.tts_runner.generate_narration", side_effect=fake_gap_gen):
-            res_gap = tts_runner.run_tts(proj_gap, voice_name="Riko")
+            res_gap = tts_runner.run_tts(proj_gap, voice_name="Riko", chunk_mode="full")
             # Changing target_seconds on subsequent check must NOT invalidate cached identities or re-download.
-            res_cached = tts_runner.run_tts(proj_gap, voice_name="Riko", target_seconds=20.0)
+            res_cached = tts_runner.run_tts(proj_gap, voice_name="Riko", chunk_mode="full", target_seconds=20.0)
 
         self.assertEqual(2, res_gap["narrated_scenes"])
         self.assertEqual(2, res_cached["narrated_scenes"])
@@ -1008,9 +1008,9 @@ class TTSRunnerTests(unittest.TestCase):
              patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
              patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
              patch("runtime.tts_runner.generate_narration", side_effect=fake_generate_fit):
-            res_fit = tts_runner.run_tts(proj, voice_name="Riko")
+            res_fit = tts_runner.run_tts(proj, voice_name="Riko", chunk_mode="full")
             # Re-running cached must NOT open Chrome again even though Scene 1 alone was 3.50s > 3.0s clip 1!
-            res_fit_2 = tts_runner.run_tts(proj, voice_name="Riko")
+            res_fit_2 = tts_runner.run_tts(proj, voice_name="Riko", chunk_mode="full")
 
         self.assertEqual(2, res_fit["narrated_scenes"])
         self.assertEqual(2, res_fit_2["narrated_scenes"])
@@ -1042,7 +1042,7 @@ class TTSRunnerTests(unittest.TestCase):
              patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
              patch("runtime.tts_runner.generate_narration", side_effect=fake_generate_over):
             with self.assertRaisesRegex(RuntimeError, r"1 download.*exceeded total selected clip duration"):
-                tts_runner.run_tts(proj, voice_name="Riko", force=True)
+                tts_runner.run_tts(proj, voice_name="Riko", chunk_mode="full", force=True)
 
         self.assertEqual(1, len(seen_calls))  # Strictly 1 go, 1 download — zero retries!
 
@@ -1058,6 +1058,57 @@ class TTSRunnerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, r"Scene 1 script text \(65 words\).*cannot fit"):
                 tts_runner.run_tts(proj, voice_name="Riko")
         open_mock.assert_not_called()
+
+    def test_default_scene_chunk_mode_generates_paced_per_scene_audio_and_clears_blocks(self):
+        proj = self.root / "projects/default-scene-tts/plan.json"
+        (proj.parent / "videos").mkdir(parents=True)
+        (proj.parent / "narration").mkdir(parents=True)
+        p = plan(shots=2)
+        state = {}
+        c.accept_plan(p, state, "option-a")
+        p_hash = c.plan_hash(p)
+        state["selections"] = {}
+        for idx in (1, 2):
+            vid = proj.parent / f"videos/scene-{idx:03}.mp4"
+            editor.ff(["-v", "error", "-f", "lavfi", "-i", "color=c=black:s=640x360:r=24:d=5.2", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vid)])
+            item = c.import_file(proj, vid, "videos", f"scene-{idx:03}-take-1")
+            item.update(batch="b1", take=1, provider="vibes", source_url=f"https://vibes.ai/u/{idx}", plan_sha256=p_hash)
+            state["selections"][str(idx)] = item
+        state["audio_blocks"] = [{"scenes": [1, 2], "file": "audio/stale.wav", "plan_sha256": p_hash}]
+        c.save(proj, p)
+        c.save(proj.with_name("state.json"), state)
+        c.save(proj.with_name("narrator-voice.json"), {"voice_name": "Riko"})
+
+        seen = []
+
+        def fake_scene_gen(_page, text, direction, target):
+            seen.append((text, direction))
+            editor.ff(["-v", "error", "-f", "lavfi", "-i", "sine=frequency=400:sample_rate=24000:duration=2.1", "-c:a", "pcm_s16le", str(target)])
+            return Path(target)
+
+        fake_page = unittest.mock.MagicMock()
+        fake_page.url = "https://aistudio.google.com/generate-speech"
+        cm = unittest.mock.MagicMock()
+        cm.__enter__.return_value = (unittest.mock.MagicMock(), self.root / "dl")
+        cm.__exit__.return_value = False
+
+        with patch("runtime.tts_runner.open_session", return_value=cm), \
+             patch("runtime.tts_runner.select_page", return_value=fake_page), \
+             patch("runtime.tts_runner._open_aistudio_composer"), \
+             patch("runtime.tts_runner._wait_for_ready_input"), \
+             patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
+             patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
+             patch("runtime.tts_runner.generate_narration", side_effect=fake_scene_gen):
+            res = tts_runner.run_tts(proj, voice_name="Riko")
+
+        self.assertEqual(2, res["narrated_scenes"])
+        self.assertEqual(2, len(seen))
+        self.assertRegex(seen[0][1], r"inside 4\.[56] seconds")
+        self.assertRegex(seen[1][1], r"inside 4\.[56] seconds")
+        saved = c.read(proj.with_name("state.json"))
+        self.assertEqual([], saved.get("audio_blocks"))
+        self.assertIn("1", saved["audio"])
+        self.assertIn("2", saved["audio"])
 
     def test_compact_excess_pauses_preserves_short_breaths_when_trimming_long_gaps_suffices(self):
         wav = self.root / "breath-plus-tail.wav"

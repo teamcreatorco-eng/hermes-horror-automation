@@ -132,10 +132,11 @@ class SkipIntroTests(unittest.TestCase):
                 result = editor.render(project / 'plan.json', plan, state)
             report = c.read(result['edit_report'])
             sc_rep = report['scenes'][0]
-            # Preserves the 0.30s natural internal pause AND never chops a 5s action shot below 3.60s.
+            # Preserves the 0.30s natural internal pause uncut AND trims dead tail so dead space stays <= 1.0s without speeding/slowing video.
             self.assertEqual(1, len(sc_rep['kept_intervals']))
             self.assertGreaterEqual(sc_rep['speech_seconds'], 2.2)
-            self.assertGreaterEqual(result['duration_seconds'], 3.55)
+            self.assertGreaterEqual(result['duration_seconds'], 2.60)
+            self.assertLessEqual(result['duration_seconds'] - sc_rep['speech_seconds'], 1.05)
 
     def test_clean_speech_leaves_internal_pauses_uncut_when_span_fits_clip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -290,6 +291,92 @@ class SkipIntroTests(unittest.TestCase):
             speech_ffconcat = (Path(res['edit_report']).parent / 'speech.ffconcat').read_text(encoding='utf-8')
             self.assertEqual(1, speech_ffconcat.count('file '))
             self.assertEqual(rep['story_frames'], len(editor.frame_hashes(res['video_path'])))
+            _, _, vid_dur = c.media(res['video_path'], 'video')
+            _, _, aud_dur = c.media(res['video_path'], 'audio')
+            self.assertAlmostEqual(vid_dur, aud_dur, delta=0.20)
+
+    def test_short_voiceover_on_five_second_clip_caps_dead_space_under_one_second_without_cutting_speech(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / 'clip-5s.mp4'
+            speech = root / 'short-vo.wav'
+            editor.ff([
+                '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=24',
+                '-t', '5.0', '-c:v', 'libx264', '-profile:v', 'high', '-level:v', '3.1',
+                '-pix_fmt', 'yuv420p', '-an', source,
+            ])
+            # 1.60s unbroken voiceover on a 5.0s clip: must NEVER get a forced 3.6s tail leaving >1.0s dead silence.
+            editor.ff([
+                '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1.60',
+                '-c:a', 'pcm_s16le', speech,
+            ])
+            plan = {'title': 'Dead Space Cap Test', 'scenes': [{'scene': 1, 'audio_mode': 'narration'}]}
+            project = root / 'proj-dead'
+            project.mkdir()
+            cfg = {'preferences': {'skip_intro': True}}
+            state = {'selections': {'1': {'file': str(source)}}, 'audio': {'1': {'file': str(speech)}}}
+            with patch.object(c, 'LOCAL', root), patch.object(c, 'config', return_value=cfg), \
+                 patch.object(c, 'ready'), patch.object(c, 'update'), \
+                 patch.object(c, 'checked_file', side_effect=lambda _p, item: Path(item['file'])):
+                res = editor.render(project / 'plan.json', plan, state)
+            rep = c.read(res['edit_report'])
+            sc = rep['scenes'][0]
+            self.assertEqual(1, len(sc['kept_intervals']))
+            self.assertEqual(1.0, sc['tempo_multiplier'])
+            dead_air = res['duration_seconds'] - sc['speech_seconds']
+            self.assertGreaterEqual(dead_air, 0.25)
+            self.assertLessEqual(dead_air, 1.0)
+            _, _, aud_dur = c.media(res['video_path'], 'audio')
+            self.assertAlmostEqual(res['duration_seconds'], aud_dur, delta=0.18)
+
+    def test_continuous_long_block_never_mutes_at_quarter_duration_after_loudnorm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sources = []
+            for idx in range(1, 5):
+                src = root / f'long-{idx}.mp4'
+                editor.ff([
+                    '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=24',
+                    '-t', '5.0', '-c:v', 'libx264', '-profile:v', 'high', '-level:v', '3.1',
+                    '-pix_fmt', 'yuv420p', '-an', src,
+                ])
+                sources.append(src)
+            # 16.0s unbroken voiceover block (>12s!): regression guard against loudnorm 192kHz 1/4-length audio cutoff.
+            blk_wav = root / 'block-16s.wav'
+            editor.ff([
+                '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=360:sample_rate=24000:duration=16.0',
+                '-c:a', 'pcm_s16le', blk_wav,
+            ])
+            plan = {
+                'title': 'Full Duration Continuity Test',
+                'scenes': [{'scene': i, 'audio_mode': 'narration'} for i in range(1, 5)],
+                'script': [{'scene': i, 'speaker': 'NARRATOR', 'text': f'Scene {i} ki kahani line'} for i in range(1, 5)],
+            }
+            p_hash = c.plan_hash(plan)
+            voice = {'provider': 'google-ai-studio', 'id': 'Riko', 'name': 'Riko', 'plan_sha256': p_hash}
+            project = root / 'proj-16s'
+            project.mkdir()
+            cfg = {'preferences': {'skip_intro': True}}
+            state = {
+                'selections': {str(i): {'file': str(sources[i - 1])} for i in range(1, 5)},
+                'voices': {'NARRATOR': voice},
+                'audio_blocks': [{
+                    'scenes': [1, 2, 3, 4],
+                    'file': str(blk_wav),
+                    'sha256': c.digest(blk_wav),
+                    'plan_sha256': p_hash,
+                    'speech_sha256': c.plan_hash([row['text'] for row in plan['script']]),
+                    'voice': voice,
+                }],
+            }
+            with patch.object(c, 'LOCAL', root), patch.object(c, 'config', return_value=cfg), \
+                 patch.object(c, 'ready'), patch.object(c, 'update'), \
+                 patch.object(c, 'checked_file', side_effect=lambda _p, item: Path(item['file'])):
+                res = editor.render(project / 'plan.json', plan, state)
+            _, _, vid_dur = c.media(res['video_path'], 'video')
+            _, _, aud_dur = c.media(res['video_path'], 'audio')
+            self.assertGreaterEqual(aud_dur, 15.8)
+            self.assertAlmostEqual(vid_dur, aud_dur, delta=0.25)
 
 
 if __name__ == '__main__':

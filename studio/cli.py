@@ -81,7 +81,7 @@ def parser():
             sp.add_argument('--provider', choices=c.PROVIDERS)
             sp.add_argument('--voice')
             sp.add_argument('--direction')
-            sp.add_argument('--chunk-mode', choices=('full', 'scene'), default='full', help='Generate contiguous narrative blocks at once (full, default) or one clip per scene (scene)')
+            sp.add_argument('--chunk-mode', choices=('full', 'scene'), default='scene', help='Generate one paced clip per scene aligned to its exact video (scene, default) or contiguous narrative blocks (full)')
             sp.add_argument('--target-seconds', type=float, help='Optional target spoken duration in seconds (default fits naturally inside selected video clips)')
             sp.add_argument('--from-audio', help='Split and align a single full-script WAV file across all non-native scenes without opening Chrome')
             sp.add_argument('--force', action='store_true', help='Archive existing narration files to _backups and regenerate cleanly')

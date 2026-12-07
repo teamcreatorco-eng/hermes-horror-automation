@@ -22,7 +22,7 @@ from runtime.vision_fallback import SelectorNotFoundError
 _MIN_SPEECH_DURATION_SECONDS = 0.25
 DEFAULT_VOICE_DIRECTION = (
     "Calm, suspenseful, deep conversational North Indian Hinglish horror storyteller, "
-    "deliberate unhurried natural pacing, clear pauses between lines, never rushed"
+    "steady crisp natural phrasing, minimal brief breaths with no long pauses"
 )
 _FULL_BLOCK_MAX_SCENES = 120
 
@@ -640,7 +640,12 @@ def _generate_aistudio_with_pace_fit(
     scene_num: int,
 ) -> Path:
     """Generate AI Studio WAV, compact dead pauses, and retry brisker up to 2x if speech exceeds 1.0x clip duration."""
-    generate_narration(page, text, voice_direction, out_wav)
+    vdur_hint = _clip_budget_seconds(project_path, state, scene_num)
+    initial_direction = voice_direction
+    if voice_direction == DEFAULT_VOICE_DIRECTION and vdur_hint >= 3.5:
+        comfort_sec = max(2.0, vdur_hint - 0.65)
+        initial_direction = f"{voice_direction}, finishing comfortably inside {comfort_sec:.1f} seconds"
+    generate_narration(page, text, initial_direction, out_wav)
     fit_err, vdur = _speech_exceeds_video_budget(out_wav, project_path, state, scene_num)
     if not fit_err:
         return out_wav
@@ -1020,7 +1025,7 @@ def run_tts(
     voice_direction: str = DEFAULT_VOICE_DIRECTION,
     profile_dir: Path | str | None = None,
     download_dir: Path | str | None = None,
-    chunk_mode: str = "full",
+    chunk_mode: str = "scene",
     target_seconds: float | None = None,
     from_audio: str | Path | None = None,
     force: bool = False,
@@ -1069,33 +1074,34 @@ def run_tts(
         existing: dict[int, Path] = {}
         pending_block_records: list[dict] = []
         valid_cached_block_scenes: set[int] = set()
-        for blk in (state.get("audio_blocks") or []):
-            if not isinstance(blk, dict) or blk.get("plan_sha256") != current_hash:
-                continue
-            sc_list = blk.get("scenes") or []
-            if len(sc_list) < 2:
-                continue
-            try:
-                blk_wav = c.checked_file(path, blk)
-                buds = [_clip_budget_seconds(path, state, sn) for sn in sc_list]
-                if all(b > 0 for b in buds):
-                    _, _, _, active_span = editor._measure_continuous_span(blk_wav)
-                    if active_span <= max(0.10, sum(buds) - 0.025):
+        if chunk_mode == "full":
+            for blk in (state.get("audio_blocks") or []):
+                if not isinstance(blk, dict) or blk.get("plan_sha256") != current_hash:
+                    continue
+                sc_list = blk.get("scenes") or []
+                if len(sc_list) < 2:
+                    continue
+                try:
+                    blk_wav = c.checked_file(path, blk)
+                    buds = [_clip_budget_seconds(path, state, sn) for sn in sc_list]
+                    if all(b > 0 for b in buds):
+                        _, _, _, active_span = editor._measure_continuous_span(blk_wav)
+                        if active_span <= max(0.10, sum(buds) - 0.025):
+                            valid_cached_block_scenes.update(sc_list)
+                            pending_block_records.append({
+                                "scenes": list(sc_list),
+                                "wav": blk_wav,
+                                "speech_sha256": blk.get("speech_sha256"),
+                            })
+                    else:
                         valid_cached_block_scenes.update(sc_list)
                         pending_block_records.append({
                             "scenes": list(sc_list),
                             "wav": blk_wav,
                             "speech_sha256": blk.get("speech_sha256"),
                         })
-                else:
-                    valid_cached_block_scenes.update(sc_list)
-                    pending_block_records.append({
-                        "scenes": list(sc_list),
-                        "wav": blk_wav,
-                        "speech_sha256": blk.get("speech_sha256"),
-                    })
-            except Exception:
-                continue
+                except Exception:
+                    continue
 
         if from_audio is not None:
             src_audio = Path(from_audio).expanduser().resolve()
@@ -1163,10 +1169,10 @@ def run_tts(
                 vdur = _clip_budget_seconds(path, state, n)
                 if vdur > 0:
                     words = len((line.get("text") or "").split())
-                    if words > max(20, int(vdur * 4.5)):
+                    if words > max(15, int(round(vdur * 3.1))):
                         raise RuntimeError(
                             f"Scene {n} script text ({words} words) cannot fit at 1.0x speed inside its {vdur:.2f}s video clip; "
-                            "fix that scene's text cleanly instead of generating voices repeatedly."
+                            "shorten that scene's line to <= 12 words cleanly instead of generating voices repeatedly."
                         )
             aud_progress = notifications.LiveProgress(path, "audio")
             aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")

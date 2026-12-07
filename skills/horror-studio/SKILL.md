@@ -37,11 +37,11 @@ Run each stage sequentially without asking per-shot permissions:
    - Pastes ChatGPT's simplified `ANIMATION + AUDIO PROMPT` for each scene alongside that scene's opening image; keeps native dialogue / lip-sync when a character `@CHAR-*` speaks (`audio_mode="native"`).
 3. **Narrator Voiceover (`studio.py tts`):**
    `python studio.py tts --project PROJECT/plan.json`
-   - Generates the entire narrator script **in one go (1 AI Studio text paste, 1 generation, 1 download, 1 pause-aligned split)** in Google AI Studio using the locked single voice `Riko` (never speeding up audio), skipping `"native"` character-dialogue clips and `"ambient"` SFX-only beats so native lip-sync speech stays intact. Never loop/re-run `studio.py tts` repeatedly with varying `--target-seconds`, `--chunk-mode scene`, or `--provider elevenlabs` if a scene text exceeds clip budget — inspect/fix the script line or report once.
+   - Generates crisp **one-scene-at-a-time (`--chunk-mode scene`, default)** narration in Google AI Studio using locked single voice `Riko`, paced to fit each selected video clip cleanly at `1.0x` natural velocity so audio attaches strictly per scene with zero cross-scene drift (`--chunk-mode full` or `--from-audio` remains supported for continuous single-go audio). Skips real `"native"` character-dialogue clips and `"ambient"` beats. Never loop/re-run `studio.py tts` repeatedly with `--target-seconds` or `--provider elevenlabs` if a line is too wordy — trim that line to `<= 12` words cleanly or report once.
 4. **Final Edit & Delivery (`studio.py edit`):**
    - `python studio.py ready --project PROJECT/plan.json`
    - `python studio.py edit --project PROJECT/plan.json`
-   - Never speeds up voiceover (`1.0x`) or video (`fps` untouched), NEVER makes any internal cut/slice/pause-chop anywhere inside the voiceover (keeps contiguous multi-scene voiceovers as 1 unbroken track, trimming **only** excess video clip tails to align visuals), and composites any onboarded intro (`studio.py intro`) and proportional bottom-right channel logo (`studio.py logo`: `h=76`, `right=72`, `bottom=75` at `1280x720`). Deliver final MP4 from `delivery.json` to Telegram.
+   - Never slices, speeds up, or slows down voiceover (`1.0x`, zero internal audio cuts), never speeds up or slows down video clips (`fps` untouched, zero holds), trims ONLY excess silent video tail frames so **dead space never exceeds `1.0s`**, verifies final MP4 decoded audio duration matches video duration cleanly, and composites any onboarded intro (`studio.py intro`) and proportional bottom-right channel logo (`studio.py logo`: `h=76`, `right=72`, `bottom=75` at `1280x720`). Deliver final MP4 from `delivery.json` to Telegram.
 
 ## 3. Onboarding, login & blockers
 
