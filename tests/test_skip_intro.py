@@ -378,6 +378,65 @@ class SkipIntroTests(unittest.TestCase):
             self.assertGreaterEqual(aud_dur, 15.8)
             self.assertAlmostEqual(vid_dur, aud_dur, delta=0.25)
 
+    def test_continuous_audio_block_with_channel_logo_never_shadows_video_dimensions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sources = []
+            for idx in (1, 2):
+                src = root / f'blk-logo-{idx}.mp4'
+                editor.ff([
+                    '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=1280x720:r=24:d=2.0',
+                    '-c:v', 'libx264', '-profile:v', 'high', '-level:v', '3.1',
+                    '-pix_fmt', 'yuv420p', '-an', src,
+                ])
+                sources.append(src)
+            blk_wav = root / 'blk-logo.wav'
+            editor.ff([
+                '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=400:sample_rate=24000:duration=3.2',
+                '-c:a', 'pcm_s16le', blk_wav,
+            ])
+            logo_png = root / 'logo/logo.png'
+            logo_png.parent.mkdir(parents=True)
+            editor.ff(['-v', 'error', '-f', 'lavfi', '-i', 'color=c=white:s=350x350:d=0.1', '-frames:v', '1', str(logo_png)])
+
+            plan = {
+                'title': 'Continuous Block + Logo Overlay Test',
+                'scenes': [{'scene': 1, 'audio_mode': 'narration'}, {'scene': 2, 'audio_mode': 'narration'}],
+                'script': [
+                    {'scene': 1, 'speaker': 'NARRATOR', 'text': 'Peepal ke neeche hawa thi.'},
+                    {'scene': 2, 'speaker': 'NARRATOR', 'text': 'Aman wahan ruk gaya.'},
+                ],
+            }
+            p_hash = c.plan_hash(plan)
+            voice = {'provider': 'google-ai-studio', 'id': 'Riko', 'name': 'Riko', 'plan_sha256': p_hash}
+            project = root / 'proj-blk-logo'
+            project.mkdir()
+            cfg = {
+                'preferences': {'skip_intro': True, 'skip_logo': False},
+                'logo': {'file': 'logo/logo.png', 'sha256': c.digest(logo_png), 'width': 350, 'height': 350},
+            }
+            state = {
+                'selections': {'1': {'file': str(sources[0])}, '2': {'file': str(sources[1])}},
+                'voices': {'NARRATOR': voice},
+                'audio_blocks': [{
+                    'scenes': [1, 2],
+                    'file': str(blk_wav),
+                    'sha256': c.digest(blk_wav),
+                    'plan_sha256': p_hash,
+                    'speech_sha256': c.plan_hash([row['text'] for row in plan['script']]),
+                    'voice': voice,
+                }],
+            }
+            with patch.object(c, 'LOCAL', root), patch.object(c, 'config', return_value=cfg), \
+                 patch.object(c, 'ready'), patch.object(c, 'update'), \
+                 patch.object(c, 'checked_file', side_effect=lambda _p, item: Path(item['file'])):
+                res = editor.render(project / 'plan.json', plan, state)
+            rep = c.read(res['edit_report'])
+            self.assertEqual(1132, rep['logo']['x'])
+            self.assertEqual(569, rep['logo']['y'])
+            self.assertEqual(76, rep['logo']['width'])
+            self.assertEqual(76, rep['logo']['height'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -382,15 +382,15 @@ def render(path, plan, state, *, trim_to_speech: bool = True, keep_full_scenes: 
     videos = [c.media(f, 'video')[1] for f in sources]
 
     sig = signature(videos[0])
-    c.need(all(signature(v) == sig for v in videos), 'Selected video formats differ. Obtain matching 720p/native-fps takes; source motion will not be silently converted.')
-    v = videos[0]
-    c.need(v['codec_name'] == 'h264' and v.get('pix_fmt') == 'yuv420p', 'Source-preserving editor currently supports H.264/yuv420p clips')
-    fps = Fraction(v['r_frame_rate'])
+    c.need(all(signature(vid_s) == sig for vid_s in videos), 'Selected video formats differ. Obtain matching 720p/native-fps takes; source motion will not be silently converted.')
+    video_stream = videos[0]
+    c.need(video_stream['codec_name'] == 'h264' and video_stream.get('pix_fmt') == 'yuv420p', 'Source-preserving editor currently supports H.264/yuv420p clips')
+    fps = Fraction(video_stream['r_frame_rate'])
     c.need(fps > 0 and fps <= 120, 'Invalid source frame rate')
     # A fixed native frame cadence is required for source-copy assembly.
     for stream in videos:
         c.need(stream.get('avg_frame_rate') == stream.get('r_frame_rate'), 'Variable-frame-rate source requires a separately reviewed edit')
-    enc_args = _encode_profile_args(v)
+    enc_args = _encode_profile_args(video_stream)
     original_hashes = [frame_hashes(f) for f in sources]
     durations = [len(h) / float(fps) for h in original_hashes]
     c.need(all(d > 0 for d in durations), 'A selected source has no decoded frames')
@@ -404,7 +404,7 @@ def render(path, plan, state, *, trim_to_speech: bool = True, keep_full_scenes: 
         intro_frames = round(intro_duration * float(fps))
         timescale, profile, level = enc_args
         # Only the intro is normalized. Un-trimmed story frames remain stream-copied.
-        ff(['-v', 'error', '-i', intro_file, '-map', '0:v:0', '-an', '-vf', f'scale={v["width"]}:{v["height"]}:force_original_aspect_ratio=decrease,pad={v["width"]}:{v["height"]}:(ow-iw)/2:(oh-ih)/2,setsar=1', '-r', str(fps), '-frames:v', str(intro_frames), '-c:v', 'libx264', '-profile:v', profile, '-level:v', level, '-pix_fmt', 'yuv420p', '-video_track_timescale', str(timescale), '-crf', '18', intro_video])
+        ff(['-v', 'error', '-i', intro_file, '-map', '0:v:0', '-an', '-vf', f'scale={video_stream["width"]}:{video_stream["height"]}:force_original_aspect_ratio=decrease,pad={video_stream["width"]}:{video_stream["height"]}:(ow-iw)/2:(oh-ih)/2,setsar=1', '-r', str(fps), '-frames:v', str(intro_frames), '-c:v', 'libx264', '-profile:v', profile, '-level:v', level, '-pix_fmt', 'yuv420p', '-video_track_timescale', str(timescale), '-crf', '18', intro_video])
         _, intro_stream, _ = c.media(intro_video, 'video')
         c.need(signature(intro_stream) == sig, 'Intro encoder cannot match the selected source format')
         intro_length = intro_frames / float(fps)
@@ -448,10 +448,10 @@ def render(path, plan, state, *, trim_to_speech: bool = True, keep_full_scenes: 
         blk_voice_key = (blk_voice.get('provider'), blk_voice.get('id'), blk_voice.get('name'), blk_voice.get('plan_sha256'))
         if any(
             (
-                (v := state.get('voices', {}).get(plan['script'][idx]['speaker']) or {}).get('provider'),
-                v.get('id'),
-                v.get('name'),
-                v.get('plan_sha256'),
+                (sc_voice := state.get('voices', {}).get(plan['script'][idx]['speaker']) or {}).get('provider'),
+                sc_voice.get('id'),
+                sc_voice.get('name'),
+                sc_voice.get('plan_sha256'),
             ) != blk_voice_key
             for idx in idxs
         ):
@@ -567,7 +567,7 @@ def render(path, plan, state, *, trim_to_speech: bool = True, keep_full_scenes: 
         logo_file = c.LOCAL / logo_cfg['file']
         c.need(logo_file.resolve().is_relative_to(c.LOCAL.resolve()) and logo_file.is_file(), 'Channel logo missing/changed')
         logo_stream = c.probe_image(logo_file)
-        layout = logo_layout(int(v['width']), int(v['height']), int(logo_stream['width']), int(logo_stream['height']))
+        layout = logo_layout(int(video_stream['width']), int(video_stream['height']), int(logo_stream['width']), int(logo_stream['height']))
         timescale, profile, level = enc_args
         overlaid = work / 'final-logo.mp4'
         ff([
