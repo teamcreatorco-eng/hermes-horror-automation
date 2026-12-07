@@ -923,6 +923,7 @@ def run_pavo(
                         sleep_fn=sleep_fn,
                     )
 
+    c.touch_session("pavo", url=selectors.PAVO_URL)
     if upscale:
         from runtime.upscaler_runner import run_upscale
 

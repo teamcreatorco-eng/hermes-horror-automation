@@ -645,6 +645,7 @@ def run_flow_agent(
         if owner.isdigit() and ":" in token:
             gallery_result = gallery.send(path, plan, state, Telegram(token), owner)
 
+    c.touch_session("flow", url=selectors.FLOW_URL)
     return {
         "project": str(path),
         "flow_mode": "agent",

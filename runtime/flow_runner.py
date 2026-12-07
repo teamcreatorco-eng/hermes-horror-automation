@@ -1913,6 +1913,7 @@ def run_flow(
             token = secrets.get("TELEGRAM_BOT_TOKEN", "")
             if owner.isdigit() and token:
                 gallery_result = gallery._send(path, plan, state, Telegram(token), owner)
+        c.touch_session("flow", url=selectors.FLOW_URL)
         return {
             "project": str(path),
             "flow_project_url": (c.read(path.parent / "browser-context.json").get("flow_project_url") if (path.parent / "browser-context.json").exists() else None),

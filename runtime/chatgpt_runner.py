@@ -996,6 +996,7 @@ def generate_ideas(
             },
         )
 
+    c.touch_session("chatgpt", url=selectors.CHATGPT_URL)
     out = {
         "project": str(path),
         "category": chosen_cat,
@@ -1289,6 +1290,7 @@ def build_from_chatgpt(
             },
         )
 
+    c.touch_session("chatgpt", url=selectors.CHATGPT_URL)
     return {
         "project": str(path),
         "workflow_mode": "chatgpt",

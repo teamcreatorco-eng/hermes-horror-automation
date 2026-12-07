@@ -654,6 +654,141 @@ class BrowserSessionTests(unittest.TestCase):
                 self.assertTrue(f1.result(timeout=5.0))
                 self.assertTrue(f2.result(timeout=5.0))
 
+    def test_student_allow_user_id_sync_check_telegram_skip_override_and_touch_session(self):
+        import io
+        import json
+        import sys
+        from contextlib import redirect_stdout
+        from datetime import datetime, timedelta, timezone
+        from setup import onboard
+        from studio import cli
+
+        home = self.root / ".local/hermes-home"
+        source = self.root / ".local/runtime/hermes-agent"
+        venv = source / "venv"
+        (self.root / "skills/horror-studio").mkdir(parents=True)
+        (self.root / "skills/horror-studio/SKILL.md").write_text("# Skill\n", encoding="utf-8")
+        (self.root / "versions.json").write_text('{"nvidia_model": "nvidia/test-vl"}', encoding="utf-8")
+        (self.root / ".env.example").write_text("NVIDIA_API_KEY=\nTELEGRAM_BOT_TOKEN=\n", encoding="utf-8")
+        (self.root / ".env").write_text(
+            "NVIDIA_API_KEY=nvapi-test\n"
+            "TELEGRAM_BOT_TOKEN=123456:TESTTOKEN\n"
+            "TELEGRAM_ALLOWED_USERS=777888999\n",
+            encoding="utf-8",
+        )
+        with patch.object(manage, "locations", return_value=(source, venv, home)), \
+             patch("runtime.windows_shell.configure", return_value="C:/Git/bin/bash.exe"):
+            manage.configure()
+        home_env = settings.read_env(home / ".env")
+        self.assertEqual("777888999", home_env["TELEGRAM_ALLOWED_USERS"])
+        self.assertEqual("777888999", home_env["TELEGRAM_HOME_CHANNEL"])
+
+        # Updating TELEGRAM_ALLOWED_USERS in .env updates home .env cleanly, and non-numeric IDs fail clearly.
+        (self.root / ".env").write_text(
+            "NVIDIA_API_KEY=nvapi-test\n"
+            "TELEGRAM_BOT_TOKEN=123456:TESTTOKEN\n"
+            "TELEGRAM_ALLOWED_USERS=111222333\n",
+            encoding="utf-8",
+        )
+        with patch.object(manage, "locations", return_value=(source, venv, home)), \
+             patch("runtime.windows_shell.configure", return_value="C:/Git/bin/bash.exe"):
+            manage.configure()
+        home_env2 = settings.read_env(home / ".env")
+        self.assertEqual("111222333", home_env2["TELEGRAM_ALLOWED_USERS"])
+        self.assertEqual("111222333", home_env2["TELEGRAM_HOME_CHANNEL"])
+
+        (self.root / ".env").write_text(
+            "NVIDIA_API_KEY=nvapi-test\n"
+            "TELEGRAM_BOT_TOKEN=123456:TESTTOKEN\n"
+            "TELEGRAM_ALLOWED_USERS=@bad_username\n",
+            encoding="utf-8",
+        )
+        with patch.object(manage, "locations", return_value=(source, venv, home)), \
+             patch("runtime.windows_shell.configure", return_value="C:/Git/bin/bash.exe"), \
+             self.assertRaisesRegex(RuntimeError, "numeric Telegram user ID"):
+            manage.configure()
+
+        # Verify onboard.check_telegram validates bot token + /start reachability without sending chat spam.
+        (self.root / ".env").write_text(
+            "NVIDIA_API_KEY=nvapi-test\n"
+            "TELEGRAM_BOT_TOKEN=123456:TESTTOKEN\n"
+            "TELEGRAM_ALLOWED_USERS=111222333\n",
+            encoding="utf-8",
+        )
+        fake_api = MagicMock()
+        fake_api.call.side_effect = [
+            {"id": 123, "username": "student_horror_bot"},
+            {"url": ""},
+            {"id": 111222333, "type": "private"},
+        ]
+        buf = io.StringIO()
+        with patch.object(onboard, "ROOT", self.root), \
+             patch.object(onboard, "LOCAL", self.root / ".local"), \
+             patch.object(onboard, "paths", return_value=(source, venv / "Scripts/python.exe", home)), \
+             patch("runtime.manage.configure_tls", return_value=None), \
+             patch("runtime.telegram_api.Telegram", return_value=fake_api), \
+             redirect_stdout(buf):
+            onboard.check_telegram()
+        check_out = json.loads(buf.getvalue())
+        self.assertTrue(check_out["ok"])
+        self.assertEqual("student_horror_bot", check_out["bot_username"])
+        self.assertTrue(check_out["telegram_reachable"])
+
+        unstarted_api = MagicMock()
+        unstarted_api.call.side_effect = [
+            {"id": 123, "username": "student_horror_bot"},
+            {"url": ""},
+            RuntimeError("Telegram getChat failed (HTTP 400). Credentials withheld."),
+        ]
+        with patch.object(onboard, "ROOT", self.root), \
+             patch.object(onboard, "LOCAL", self.root / ".local"), \
+             patch.object(onboard, "paths", return_value=(source, venv / "Scripts/python.exe", home)), \
+             patch("runtime.manage.configure_tls", return_value=None), \
+             patch("runtime.telegram_api.Telegram", return_value=unstarted_api), \
+             self.assertRaisesRegex(RuntimeError, "https://t\\.me/student_horror_bot"):
+            onboard.check_telegram()
+
+        # Verify explicit `studio.py setup --skip-logo --skip-intro` overrides prior enabled prefs cleanly.
+        c.save(
+            self.root / ".local/config.json",
+            {
+                "intro": {"file": "intro/intro.mp4", "sha256": "a" * 64},
+                "logo": {"file": "logo/logo.png", "sha256": "b" * 64},
+                "preferences": {"skip_intro": False, "skip_logo": False},
+                "browser": {},
+                "voices": {},
+            },
+        )
+        with patch("studio.cli.doctor", return_value={"tools": {"ffmpeg": "ok", "ffprobe": "ok"}}), \
+             patch.object(sys, "argv", ["studio.py", "setup", "--skip-logo"]), \
+             redirect_stdout(io.StringIO()):
+            cli.main()
+        cfg_after = c.config()
+        self.assertFalse(cfg_after["preferences"]["skip_intro"])
+        self.assertTrue(cfg_after["preferences"]["skip_logo"])
+
+        # Verify c.touch_session refreshes >7d stale browser & voice timestamps so onboarding stays green.
+        stale = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+        c.save(
+            self.root / ".local/config.json",
+            {
+                "preferences": {"skip_intro": True, "skip_logo": True},
+                "browser": {
+                    "flow": {"observed_at": stale},
+                    "vibes": {"observed_at": stale},
+                    "google-ai-studio": {"observed_at": stale},
+                },
+                "voices": {"google-ai-studio": {"provider": "google-ai-studio", "observed_at": stale, "partial": True, "voices": []}},
+            },
+        )
+        self.assertTrue(c.onboarding_errors())
+        c.touch_session("flow", url="https://flow.google.com/")
+        c.touch_session("vibes", url="https://vibes.ai/")
+        c.touch_session("google-ai-studio", url="https://aistudio.google.com/generate-speech", voice_id="Riko")
+        self.assertEqual([], c.onboarding_errors())
+        refreshed = c.config()
+        self.assertEqual([{"id": "Riko", "name": "Riko"}], refreshed["voices"]["google-ai-studio"]["voices"])
+
 
 if __name__ == "__main__":
     unittest.main()

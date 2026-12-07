@@ -437,6 +437,77 @@ class SkipIntroTests(unittest.TestCase):
             self.assertEqual(76, rep['logo']['width'])
             self.assertEqual(76, rep['logo']['height'])
 
+    def test_intro_and_channel_logo_render_together_with_continuous_audio_block(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            intro_mp4 = root / 'intro/intro.mp4'
+            intro_mp4.parent.mkdir(parents=True)
+            editor.ff([
+                '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=1280x720:r=24:d=5.0',
+                '-f', 'lavfi', '-i', 'sine=frequency=520:sample_rate=48000:duration=5.0',
+                '-c:v', 'libx264', '-profile:v', 'high', '-level:v', '3.1',
+                '-pix_fmt', 'yuv420p', '-c:a', 'aac', intro_mp4,
+            ])
+            sources = []
+            for idx in (1, 2):
+                src = root / f'scene-both-{idx}.mp4'
+                editor.ff([
+                    '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=1280x720:r=24:d=2.0',
+                    '-c:v', 'libx264', '-profile:v', 'high', '-level:v', '3.1',
+                    '-pix_fmt', 'yuv420p', '-an', src,
+                ])
+                sources.append(src)
+            blk_wav = root / 'blk.wav'
+            editor.ff([
+                '-v', 'error', '-f', 'lavfi', '-i', 'sine=frequency=400:sample_rate=24000:duration=3.2',
+                '-c:a', 'pcm_s16le', blk_wav,
+            ])
+            logo_png = root / 'logo/logo.png'
+            logo_png.parent.mkdir(parents=True)
+            editor.ff(['-v', 'error', '-f', 'lavfi', '-i', 'color=c=white:s=350x350:d=0.1', '-frames:v', '1', str(logo_png)])
+
+            plan = {
+                'title': 'Intro + Logo + Block Test',
+                'scenes': [{'scene': 1, 'audio_mode': 'narration'}, {'scene': 2, 'audio_mode': 'narration'}],
+                'script': [
+                    {'scene': 1, 'speaker': 'NARRATOR', 'text': 'Yeh raat khatarnak thi.'},
+                    {'scene': 2, 'speaker': 'NARRATOR', 'text': 'Aman wahan ruk gaya.'},
+                ],
+            }
+            p_hash = c.plan_hash(plan)
+            voice = {'provider': 'google-ai-studio', 'id': 'Riko', 'name': 'Riko', 'plan_sha256': p_hash}
+            project = root / 'proj-both'
+            project.mkdir()
+            cfg = {
+                'preferences': {'skip_intro': False, 'skip_logo': False},
+                'intro': {'file': 'intro/intro.mp4', 'sha256': c.digest(intro_mp4), 'duration_seconds': 5.0},
+                'logo': {'file': 'logo/logo.png', 'sha256': c.digest(logo_png), 'width': 350, 'height': 350},
+            }
+            state = {
+                'selections': {'1': {'file': str(sources[0])}, '2': {'file': str(sources[1])}},
+                'voices': {'NARRATOR': voice},
+                'audio_blocks': [{
+                    'scenes': [1, 2],
+                    'file': str(blk_wav),
+                    'sha256': c.digest(blk_wav),
+                    'plan_sha256': p_hash,
+                    'speech_sha256': c.plan_hash([row['text'] for row in plan['script']]),
+                    'voice': voice,
+                }],
+            }
+            with patch.object(c, 'LOCAL', root), patch.object(c, 'config', return_value=cfg), \
+                 patch.object(c, 'ready'), patch.object(c, 'update'), \
+                 patch.object(c, 'checked_file', side_effect=lambda _p, item: Path(item['file'])):
+                res = editor.render(project / 'plan.json', plan, state)
+            rep = c.read(res['edit_report'])
+            self.assertAlmostEqual(5.0, rep['intro_seconds'], delta=0.1)
+            self.assertEqual(1132, rep['logo']['x'])
+            self.assertEqual(569, rep['logo']['y'])
+            _, _, vid_dur = c.media(res['video_path'], 'video')
+            _, _, aud_dur = c.media(res['video_path'], 'audio')
+            self.assertAlmostEqual(vid_dur, aud_dur, delta=0.25)
+            self.assertGreaterEqual(vid_dur, 8.2)
+
 
 if __name__ == '__main__':
     unittest.main()

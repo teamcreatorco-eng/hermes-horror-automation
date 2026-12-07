@@ -1336,6 +1336,9 @@ def run_tts(
             imported_blocks.append(blk_item)
         state["audio_blocks"] = imported_blocks
         c.update(path, state)
+        if from_audio is None:
+            provider_url = selectors.AI_STUDIO_SPEECH_URL if selected_provider == "google-ai-studio" else selectors.ELEVENLABS_URL
+            c.touch_session(selected_provider, url=provider_url, voice_id=final_voice_name)
 
         return {
             "project": str(path),

@@ -193,14 +193,18 @@ DEFAULT_AI_STUDIO_VOICES = [
 ]
 
 
-def _seed_default_config(cfg, *, skip_intro=False, skip_logo=False, refresh_voices=False):
-    """Populate safe first-run audio/intro/logo defaults on .local/config.json without clobbering user choices."""
+def _seed_default_config(cfg, *, skip_intro=False, skip_logo=False, refresh_voices=False, explicit_skip_intro=False, explicit_skip_logo=False):
+    """Populate safe first-run audio/intro/logo defaults on .local/config.json without clobbering user choices unless explicitly requested."""
     prefs = cfg.setdefault('preferences', {})
     prefs.setdefault('audio_provider', 'google-ai-studio')
     prefs.setdefault('voices', {}).setdefault('NARRATOR', {'provider': 'google-ai-studio', 'id': 'Riko', 'name': 'Riko'})
-    if skip_intro and not cfg.get('intro') and 'skip_intro' not in prefs:
+    if explicit_skip_intro:
         prefs['skip_intro'] = True
-    if (skip_logo or skip_intro) and not cfg.get('logo') and 'skip_logo' not in prefs:
+    elif skip_intro and not cfg.get('intro') and 'skip_intro' not in prefs:
+        prefs['skip_intro'] = True
+    if explicit_skip_logo:
+        prefs['skip_logo'] = True
+    elif (skip_logo or skip_intro) and not cfg.get('logo') and 'skip_logo' not in prefs:
         prefs['skip_logo'] = True
     if refresh_voices:
         voices = cfg.setdefault('voices', {})
@@ -221,6 +225,8 @@ def doctor():
     from runtime.settings import credentials
 
     creds = credentials()
+    cfg = c.config()
+    prefs = cfg.get('preferences', {})
     versions = {}
     for name in ('ffmpeg', 'ffprobe'):
         tool = c.binary(name)
@@ -243,6 +249,10 @@ def doctor():
         'gemini_key_configured': bool((creds.get('GEMINI_API_KEY') or '').strip()),
         'telegram_token_configured': bool((creds.get('TELEGRAM_BOT_TOKEN') or '').strip()),
         'telegram_owner_paired': str(creds.get('TELEGRAM_ALLOWED_USERS', '')).strip().isdigit(),
+        'intro_configured': bool(cfg.get('intro')),
+        'skip_intro': prefs.get('skip_intro'),
+        'logo_configured': bool(cfg.get('logo')),
+        'skip_logo': prefs.get('skip_logo'),
         'hermes_configured': (c.LOCAL / 'hermes-home/config.yaml').is_file(),
         'onboarding_blockers': c.onboarding_errors(),
         'required_keys': ['NVIDIA_API_KEY', 'TELEGRAM_BOT_TOKEN'],
@@ -258,7 +268,13 @@ def main():
             if command == 'setup':
                 c.LOCAL.mkdir(exist_ok=True); c.PROJECTS.mkdir(exist_ok=True)
                 cfg = c.config()
-                _seed_default_config(cfg, skip_intro=bool(getattr(args, 'skip_intro', False)), skip_logo=bool(getattr(args, 'skip_logo', False)))
+                _seed_default_config(
+                    cfg,
+                    skip_intro=bool(getattr(args, 'skip_intro', False)),
+                    skip_logo=bool(getattr(args, 'skip_logo', False)),
+                    explicit_skip_intro=bool(getattr(args, 'skip_intro', False)),
+                    explicit_skip_logo=bool(getattr(args, 'skip_logo', False)),
+                )
                 if not (c.LOCAL/'config.json').exists() or getattr(args, 'skip_intro', False) or getattr(args, 'skip_logo', False):
                     c.save(c.LOCAL/'config.json', cfg)
                 if args.install_tools and not all(c.binary(n) for n in ('ffmpeg', 'ffprobe')):

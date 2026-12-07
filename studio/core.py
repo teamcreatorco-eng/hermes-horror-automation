@@ -114,6 +114,37 @@ def recent(timestamp):
         return False
 
 
+def touch_session(service, *, url=None, evidence=None, voice_id=None):
+    """Best-effort refresh of live-verified Chrome/voice timestamps in .local/config.json after authenticated execution."""
+    cfg_file = LOCAL / 'config.json'
+    if not cfg_file.exists():
+        return
+    try:
+        cfg = config()
+        ts = now()
+        entry = cfg.setdefault('browser', {}).setdefault(service, {})
+        if url:
+            entry.setdefault('url', url)
+        entry['evidence'] = evidence or entry.get('evidence') or f'Verified live {service} session in persistent Chrome profile'
+        entry['observed_at'] = ts
+        if service in PROVIDERS:
+            voices_entry = cfg.setdefault('voices', {}).setdefault(
+                service,
+                {
+                    'provider': service,
+                    'account_scope': 'selected-chrome-profile',
+                    'partial': True,
+                    'voices': [],
+                },
+            )
+            voices_entry['observed_at'] = ts
+            if voice_id and not any(item.get('id') == voice_id for item in voices_entry.get('voices', [])):
+                voices_entry.setdefault('voices', []).append({'id': voice_id, 'name': voice_id})
+        save(cfg_file, cfg)
+    except Exception:
+        pass
+
+
 def valid_url(url, service):
     parsed = urlparse(url)
     need(parsed.scheme == 'https' and not parsed.username and not parsed.password, 'Use an HTTPS provider URL without credentials')

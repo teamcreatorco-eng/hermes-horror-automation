@@ -104,7 +104,7 @@ def install():
         + shortcut_note
         + "Next steps:\n"
         + f'  1. Optional 5-6s intro & channel logo: cd /d "{ROOT}" && {py_rel} studio.py intro --file "PATH_TO_INTRO.mp4" && {py_rel} studio.py logo --file "PATH_TO_LOGO.png"\n'
-        + f'  2. Pair Telegram owner once:          cd /d "{ROOT}" && {py_rel} setup\\onboard.py pair\n'
+        + f'  2. Telegram access & Allow User ID:  either set TELEGRAM_ALLOWED_USERS in .env (already configured if set), or run `cd /d "{ROOT}" && {py_rel} setup\\onboard.py pair` — then tap Start in your bot chat and run `{py_rel} setup\\onboard.py check-telegram`\n'
         + f'  3. Open 1 or 2 Chrome browsers for sign-in (run in your OWN terminal if an agent sandbox hides Chrome):\n'
         + f'       1 Chrome:  cd /d "{ROOT}" && {py_rel} studio.py login --count 1 --detach\n'
         + f'       2 Chromes: cd /d "{ROOT}" && {py_rel} studio.py login --count 2 --detach\n'
@@ -214,7 +214,9 @@ def pair():
     _, _, home = paths()
     values = credentials()
     configure_tls(home)
-    if values.get("TELEGRAM_ALLOWED_USERS", "").isdigit():
+    owner_existing = (values.get("TELEGRAM_ALLOWED_USERS") or "").strip()
+    if owner_existing.isdigit():
+        write_env(home / ".env", {"TELEGRAM_ALLOWED_USERS": owner_existing, "TELEGRAM_HOME_CHANNEL": owner_existing})
         print("Telegram owner is already bound. No new account access granted.")
         return
     if live_process(home):
@@ -245,15 +247,60 @@ def pair():
     raise RuntimeError("Owner binding expired. Run pair again and use the newly printed link.")
 
 
+def check_telegram():
+    """Verify Telegram bot token, absence of conflicting webhooks, and that the owner can receive messages."""
+    from runtime.telegram_api import Telegram
+    from runtime.settings import credentials
+    from runtime.manage import configure_tls
+
+    _, _, home = paths()
+    values = credentials()
+    configure_tls(home)
+    owner = (values.get("TELEGRAM_ALLOWED_USERS") or "").strip()
+    if not owner.isdigit():
+        raise RuntimeError(
+            "TELEGRAM_ALLOWED_USERS is missing or not numeric. Set your Allow User ID in .env or run `setup/onboard.py pair`."
+        )
+    api = Telegram((values.get("TELEGRAM_BOT_TOKEN") or "").strip())
+    identity = api.call("getMe")
+    bot_username = str(identity.get("username") or "").strip()
+    bot_url = f"https://t.me/{bot_username}" if bot_username else None
+    if api.call("getWebhookInfo").get("url"):
+        raise RuntimeError(
+            "This bot has an active webhook. Clear it or use a dedicated bot token; polling requires no webhook."
+        )
+    try:
+        api.call("getChat", {"chat_id": owner})
+    except RuntimeError as exc:
+        target_hint = f"Open {bot_url} in Telegram and tap Start once, then rerun check-telegram." if bot_url else "Open your bot in Telegram and tap Start once."
+        raise RuntimeError(
+            f"Telegram bot verified (@{bot_username}), but cannot reach user ID {owner} yet. {target_hint}"
+        ) from exc
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "bot_username": bot_username,
+                "bot_url": bot_url,
+                "owner_bound": True,
+                "telegram_reachable": True,
+            },
+            indent=2,
+        )
+    )
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["install", "check", "pair"])
+    parser.add_argument("command", choices=["install", "check", "pair", "check-telegram"])
     try:
         command = parser.parse_args().command
         if command == "install":
             install()
         elif command == "pair":
             pair()
+        elif command == "check-telegram":
+            check_telegram()
         else:
             print(json.dumps(prerequisites(), indent=2))
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:

@@ -75,9 +75,18 @@ def configure():
 
     copied = {k: v for k, v in secrets.items() if v and k in (ALLOWED_PROFILE_ENV - {"TELEGRAM_ALLOWED_USERS"})}
     old_env = read_env(home / ".env")
-    for key in ("TELEGRAM_ALLOWED_USERS",):
-        if not old_env.get(key) and secrets.get(key):
-            copied[key] = secrets[key]
+    root_owner = (secrets.get("TELEGRAM_ALLOWED_USERS") or "").strip()
+    old_owner = (old_env.get("TELEGRAM_ALLOWED_USERS") or "").strip()
+    if root_owner:
+        if not root_owner.isdigit():
+            raise RuntimeError(
+                "TELEGRAM_ALLOWED_USERS in .env must be a numeric Telegram user ID (or leave it blank to bind via setup/onboard.py pair)."
+            )
+        copied["TELEGRAM_ALLOWED_USERS"] = root_owner
+        copied["TELEGRAM_HOME_CHANNEL"] = root_owner
+    elif old_owner.isdigit():
+        copied["TELEGRAM_ALLOWED_USERS"] = old_owner
+        copied["TELEGRAM_HOME_CHANNEL"] = old_owner
     copied["GATEWAY_ALLOW_ALL_USERS"] = "false"
     write_env(home / ".env", copied)
 
@@ -117,7 +126,8 @@ def configure():
         "python studio.py video (Vibes.ai), python studio.py tts, and python studio.py edit "
         "using the persistent .local/chrome-profile.\n"
         "Only Idea selection (3 ChatGPT ideas) and the numbered Telegram scene gallery are creative checkpoints. "
-        "studio.py tts runs the full narrator script in one go (1 download, never loop retries or switch providers on fit error). "
+        "studio.py video routes automatically to Vibes.ai or Pavo AI, and studio.py tts generates per-scene narration by default "
+        "(--chunk-mode scene, or --chunk-mode full when continuous mode is requested; never loop retries or switch providers on fit error). "
         "Never print .env or secrets. Resume saved projects without duplicating queued jobs.\n"
         + telegram_policy
         + "\n"
