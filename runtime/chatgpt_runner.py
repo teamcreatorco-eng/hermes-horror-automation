@@ -563,19 +563,44 @@ def _extract_rewritten_prompt(reply_text: str) -> str:
     return cleaned or raw
 
 
-def _build_rewrite_thread_message(prompt_text: str) -> str:
-    """Format failing prompt with moderation-safe guidance and the owner's direct thread rewrite cue."""
+def _build_rewrite_thread_message(
+    prompt_text: str,
+    *,
+    winning_examples: list[str] | tuple[str, ...] | None = None,
+    failure_reason: str = "",
+) -> str:
+    """Format failing prompt + winning examples with moderation-safe guidance and direct thread rewrite cue."""
     cleaned = (prompt_text or "").strip()
+    clean_examples = [
+        " ".join(str(ex or "").split()).strip()[:420]
+        for ex in (winning_examples or ())
+        if str(ex or "").strip()
+    ][:3]
+    examples_block = ""
+    if clean_examples:
+        numbered = "\n".join(f"{idx}. {ex}" for idx, ex in enumerate(clean_examples, 1))
+        examples_block = (
+            "\n\nWINNING PROMPTS THAT ALREADY SUCCEEDED IN THIS VIDEO "
+            "(match their exact format, calm simplicity, and length):\n"
+            f"{numbered}"
+        )
+    reason_note = f" ({failure_reason.strip()})" if (failure_reason or "").strip() else ""
     guidance = (
-        "The AI video generator rejected that prompt under content moderation. Shorten and rewrite it under 500 characters "
-        "using calm, observable physical micro-motion (subtle gaze shift, gentle lamp raise, curtain sway) and 1 atmospheric detail "
-        "(warm lamp flicker, drifting mist, breeze) plus smooth CAMERA MOVEMENT. Remove fear/distress words "
-        "(frozen, stiff, nervous, worried, frightened), bed/sleeping/sitting-motionless poses, emerging-from-darkness verbs, "
-        "and 'No dialogue / No lip movement' lines; use 'All characters keep relaxed closed mouths in quiet silence.' "
-        "unless native Hindi dialogue is required. Preserve all @CHAR tags and return ONLY the rewritten prompt.\n\n"
+        f"The AI video generator rejected that prompt under content moderation{reason_note}. "
+        "Do NOT just swap 2 synonyms — substantially simplify and rewrite it under 500 characters "
+        "(aim for 240-380 chars matching the winning examples from this project) using 1 calm, observable physical micro-motion "
+        "(subtle gaze shift, gentle lamp raise, slow head tilt) and 1 atmospheric detail "
+        "(warm lamp flicker, drifting ground mist, swaying leaves, loose hair strands in breeze) plus smooth CAMERA MOVEMENT. "
+        "Remove ALL moderation triggers: tears/crying, saree pallu/dupatta/torn-blouse/clothing sway, 'exposed' roots or skin, "
+        "fear/distress/grief words (frozen, stiff, nervous, worried, frightened, sorrowful), bed/sleeping/sitting-motionless poses, "
+        "emerging-from-darkness verbs, tight \"'s face\" grief crops, and 'No dialogue / No lip movement' lines; "
+        "use 'All characters keep relaxed closed mouths in quiet silence.' unless native Hindi dialogue is required. "
+        "Preserve all @CHAR tags and return ONLY the rewritten prompt.\n\n"
         "Rewrite this prompt."
     )
-    return f"{cleaned}\n\n{guidance}" if cleaned else "Rewrite this prompt."
+    if not cleaned:
+        return f"{examples_block.lstrip()}\n\n{guidance}".strip() if examples_block else "Rewrite this prompt."
+    return f"{cleaned}{examples_block}\n\n{guidance}"
 
 
 _SIMPLIFY_FIRST_LINE = (
@@ -600,8 +625,9 @@ def _build_simplify_prompt_message(row: dict, *, is_first: bool) -> str:
     if is_first:
         return (
             f"{block}\n\n{_SIMPLIFY_FIRST_LINE} "
-            "Return only the simplified prompt under 500 characters (keep SCENE title, CLIP LENGTH, calm SCENE ACTION "
-            "with @CHAR tags and no fear/frozen/bed/emergence words, quiet closed-mouth rule unless native Hindi dialogue, and smooth CAMERA MOVEMENT)."
+            "Return only the simplified prompt under 450 characters (keep SCENE title, CLIP LENGTH, calm SCENE ACTION "
+            "with @CHAR tags and no tears/crying, saree pallu/clothing sway, exposed roots, fear/frozen/bed/emergence words, "
+            "quiet closed-mouth rule unless native Hindi dialogue, and smooth CAMERA MOVEMENT)."
         )
     return f"{_SIMPLIFY_NEXT_LINE}\n\n{block}"
 
@@ -762,14 +788,19 @@ def _apply_simplified_prompts(parsed_scenes: list[dict], simplified_map: dict[st
                 row["camera"] = cam_eng
 
 
-def _build_fresh_rewrite_message(prompt_text: str) -> str:
+def _build_fresh_rewrite_message(
+    prompt_text: str,
+    *,
+    winning_examples: list[str] | tuple[str, ...] | None = None,
+    failure_reason: str = "",
+) -> str:
     """Build a self-contained prompt when opening a fresh ChatGPT thread after context exhaustion."""
     cleaned = (prompt_text or "").strip()
     return (
         "Rewrite and simplify this image-to-video animation prompt for AI video generation so it is clear, calm, and policy-safe. "
         "Keep the exact SCENE header, CLIP LENGTH, SCENE ACTION (keeping all @CHAR tags), MOUTH / DIALOGUE RULE, and CAMERA MOVEMENT, "
         "and return ONLY the rewritten prompt without extra commentary:\n\n"
-        f"{_build_rewrite_thread_message(cleaned)}"
+        f"{_build_rewrite_thread_message(cleaned, winning_examples=winning_examples, failure_reason=failure_reason)}"
     )
 
 
@@ -782,6 +813,8 @@ def rewrite_prompt_in_thread(
     profile_dir: Path | str | None = None,
     timeout_seconds: int = 180,
     poll_seconds: float = 0.8,
+    winning_examples: list[str] | tuple[str, ...] | None = None,
+    failure_reason: str = "",
 ) -> str:
     """Open this project's ChatGPT thread (or a fresh one if context-full), ask 'Rewrite this prompt.', and verify scene match."""
     proj_path = Path(project)
@@ -789,7 +822,11 @@ def rewrite_prompt_in_thread(
     thread_url = _resolve_thread_url(proj_dir)
     if not thread_url:
         return ""
-    message = _build_rewrite_thread_message(prompt_text)
+    message = _build_rewrite_thread_message(
+        prompt_text,
+        winning_examples=winning_examples,
+        failure_reason=failure_reason,
+    )
     expected_scene = _extract_scene_number(prompt_text)
 
     def _matches_expected_scene(cleaned: str) -> bool:
@@ -830,7 +867,11 @@ def rewrite_prompt_in_thread(
                 chat_page.wait_for_timeout(500)
             fresh_reply, fresh_url = _send_and_wait_reply(
                 chat_page,
-                _build_fresh_rewrite_message(prompt_text),
+                _build_fresh_rewrite_message(
+                    prompt_text,
+                    winning_examples=winning_examples,
+                    failure_reason=failure_reason,
+                ),
                 timeout_seconds=timeout_seconds,
                 poll_seconds=poll_seconds,
             )

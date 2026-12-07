@@ -364,3 +364,66 @@ class VisualPromptsTests(unittest.TestCase):
         self.assertIn("@CHAR-02-CHUDAIL", still)
         self.assertNotIn("tight with fear", still.lower())
         self.assertNotIn("blood", still.lower())
+
+    def test_8edb06b0_triggers_tears_saree_pallu_exposed_roots_cleaned_and_step6_hardened(self):
+        from pathlib import Path
+        from runtime.visual_prompts import diagnose_vibes_prompt, sanitize_chatgpt_vibes_motion, sanitize_opening_still_prompt
+
+        tpl = (Path(__file__).resolve().parents[1] / "prompts/chatgpt/6-animation-prompts.txt").read_text(encoding="utf-8")
+        tpl_low = tpl.lower()
+        self.assertIn("saree pallu", tpl_low)
+        self.assertIn("exposed", tpl_low)
+        self.assertIn("tears", tpl_low)
+        self.assertIn("420 characters", tpl_low)
+
+        failing_cases = [
+            (
+                "SCENE 03 — Chhupa Hua Raaz\nCLIP LENGTH: 5 seconds\n"
+                "SCENE ACTION: @CHAR-02-MEERA slowly turns her gaze away from @CHAR-01-RAVI while her saree pallu moves gently in the breeze.\n"
+                "MOUTH / DIALOGUE RULE: All characters keep relaxed closed mouths in quiet silence.\n"
+                "CAMERA MOVEMENT: Slow push-in toward @CHAR-02-MEERA.",
+                ("saree pallu", "pallu"),
+                "loose hair strands sway gently",
+            ),
+            (
+                "SCENE 07 — Wapas Usi Ped Par\nCLIP LENGTH: 5 seconds\n"
+                "SCENE ACTION: @CHAR-01-RAVI slowly turns his head toward the tree as thin fog drifts between its exposed roots and leaves sway gently.\n"
+                "MOUTH / DIALOGUE RULE: All characters keep relaxed closed mouths in quiet silence.\n"
+                "CAMERA MOVEMENT: Slow tracking shot toward @CHAR-01-RAVI.",
+                ("exposed",),
+                "gnarled tree roots",
+            ),
+            (
+                "SCENE 08 — Meera Ke Aansu\nCLIP LENGTH: 5 seconds\n"
+                "SCENE ACTION: @CHAR-02-MEERA gently lowers her gaze as a tear rolls down her cheek and her long hair sways in the breeze.\n"
+                "MOUTH / DIALOGUE RULE: All characters keep relaxed closed mouths in quiet silence.\n"
+                "CAMERA MOVEMENT: Slow push-in toward @CHAR-02-MEERA's face.",
+                ("tear rolls", "tear"),
+                "her long hair sways in the breeze",
+            ),
+            (
+                "SCENE 09 — Adhoora Vaada\nCLIP LENGTH: 5 seconds\n"
+                "SCENE ACTION: @CHAR-02-MEERA gently looks down at the wedding garland in her hands as her saree pallu sways and dry leaves drift across the ground.\n"
+                "MOUTH / DIALOGUE RULE: All characters keep relaxed closed mouths in quiet silence.\n"
+                "CAMERA MOVEMENT: Slow lateral cinematic pan toward @CHAR-02-MEERA.",
+                ("saree pallu", "pallu"),
+                "dry leaves drift across the ground",
+            ),
+        ]
+        for raw, banned_terms, expected_phrase in failing_cases:
+            cleaned = sanitize_chatgpt_vibes_motion(raw, "narration")
+            low = cleaned.lower()
+            for term in banned_terms:
+                self.assertNotIn(term, low, msg=f"{term!r} remained in {cleaned!r}")
+            self.assertIn(expected_phrase, low)
+            diag = diagnose_vibes_prompt(cleaned, audio_mode="narration", apply_fix=False)
+            self.assertTrue(diag["ok"], f"Expected repaired prompt to pass diagnosis, got {diag['issues']} for {cleaned!r}")
+
+        still_cleaned = sanitize_opening_still_prompt(
+            "2D illustration, @CHAR-02-MEERA in tattered cotton blouse with torn sleeve and tears rolling down her cheeks."
+        )
+        self.assertNotIn("torn sleeve", still_cleaned.lower())
+        self.assertNotIn("tears rolling", still_cleaned.lower())
+        self.assertIn("weathered sleeve", still_cleaned.lower())
+        self.assertIn("glistening wistful eyes", still_cleaned.lower())
+

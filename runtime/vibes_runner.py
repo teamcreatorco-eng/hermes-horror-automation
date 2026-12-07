@@ -2,6 +2,7 @@
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait as wait_futures
 from copy import deepcopy
 from datetime import datetime, timezone
+import inspect
 from pathlib import Path
 import re
 import shutil
@@ -2142,7 +2143,7 @@ _MODERATION_REWRITES: list[tuple[re.Pattern[str], str]] = [
 
 _AT_HANDLE_RE = re.compile(r"@[A-Za-z0-9_-]+")
 _CAMERA_ACTION_TAIL_RE = re.compile(
-    r"(?:,|;)?\s*\b(?:following|tracking|chasing|watching|showing|centering\s+on|framing)\b.*$",
+    r"(?:,|;)?\s*\b(?:following|chasing|watching|showing|centering\s+on|framing|tracking(?!\s+(?:shot|camera|move|movement|pan)))\b.*$",
     re.I,
 )
 _CAMERA_ENTITY_TARGET_RE = re.compile(
@@ -2228,13 +2229,13 @@ def _extract_clean_retry_action(scene: dict, current_prompt: str) -> str:
 
 
 def _safe_retry_motion_prompt(scene: dict, current_prompt: str) -> str:
-    """Build a concise policy-safe animation prompt matching winning Vibes prompts without header bloat."""
+    """Build a concise policy-safe animation prompt matching winning Vibes prompts without header bloat or room hallucinations."""
     action = _extract_clean_retry_action(scene, current_prompt) or "subtle natural movement"
     camera = _sanitize_fallback_text(scene.get("camera") or "shot", strip_handles=True) or "shot"
     return (
         "2D flat cel-shaded cartoon illustration, 16:9. "
         f"Gently animate the attached starting image in one continuous {camera}: {action}. "
-        "Preserve exact character appearance, clothing, room, and teal-amber night lighting. "
+        "Preserve exact still scene setting, character appearance, clothing, and lighting. "
         "Subtle atmospheric motion only, calm expression, quiet silent scene."
     )
 
@@ -2260,17 +2261,38 @@ class _SpilloverScene(Exception):
 
 
 def _approved_prompt_examples(plan: dict, compiled: dict | None, state: dict, exclude_scene: int, limit: int = 3) -> list[str]:
-    """Return up to `limit` Vibes motion prompts from already-approved scenes (or sibling plan scenes)."""
+    """Return up to `limit` proven passing Vibes prompts from selected scenes (or non-failing sibling scenes)."""
     motions = (compiled or {}).get("motions") or {}
-    selections = state.get("selections") or {}
+    with _STATE_LOCK:
+        selections = dict(state.get("selections") or {})
+        vibes_batches = deepcopy(state.get("vibes_batches") or {})
+
+    def _winning_submitted(scene_key: str) -> str:
+        batches = (vibes_batches.get(scene_key) or {}).get("batches") or {}
+        for b_obj in reversed(list(batches.values())):
+            if isinstance(b_obj, dict) and b_obj.get("take_urls") and not b_obj.get("provider_error"):
+                sub = str(b_obj.get("submitted_prompt") or "").strip()
+                if sub:
+                    return sub
+        return ""
+
     examples: list[str] = []
     seen: set[int] = set()
     for k in sorted(selections.keys(), key=lambda x: int(x) if str(x).isdigit() else 9999):
         if not str(k).isdigit() or int(k) == exclude_scene:
             continue
-        prompt_text = ((motions.get(str(k)) or {}).get("prompt") or "").strip()
+        prompt_text = _winning_submitted(str(k)) or ((motions.get(str(k)) or {}).get("prompt") or "").strip()
         if prompt_text:
             examples.append(prompt_text)
+            seen.add(int(k))
+        if len(examples) >= limit:
+            return examples
+    for k, node in sorted(vibes_batches.items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 9999):
+        if not str(k).isdigit() or int(k) == exclude_scene or int(k) in seen:
+            continue
+        sub = _winning_submitted(str(k))
+        if sub:
+            examples.append(sub)
             seen.add(int(k))
         if len(examples) >= limit:
             return examples
@@ -2278,9 +2300,13 @@ def _approved_prompt_examples(plan: dict, compiled: dict | None, state: dict, ex
         sn = int(sc["scene"])
         if sn == exclude_scene or sn in seen:
             continue
+        batches = (vibes_batches.get(str(sn)) or {}).get("batches") or {}
+        if any(isinstance(b_obj, dict) and _is_prompt_moderation_error(b_obj.get("provider_error", "")) for b_obj in batches.values()):
+            continue
         prompt_text = ((motions.get(str(sn)) or {}).get("prompt") or "").strip()
         if prompt_text:
             examples.append(prompt_text)
+            seen.add(sn)
         if len(examples) >= limit:
             break
     return examples
@@ -2541,6 +2567,17 @@ def _is_vibes_transient_cooldown_error(batch: dict) -> bool:
     return bool(not batch.get("take_urls") and _TRANSIENT_COOLDOWN_VIBES_ERR_RE.search(batch.get("provider_error") or ""))
 
 
+def _is_prompt_moderation_only(batch: dict | None) -> bool:
+    """Return True when Vibes failed strictly due to prompt/content moderation rather than throttling."""
+    if not isinstance(batch, dict):
+        return False
+    return bool(
+        _is_prompt_moderation_error(batch.get("provider_error") or "")
+        and not _is_vibes_rate_limit_error(batch)
+        and not _is_vibes_transient_cooldown_error(batch)
+    )
+
+
 def _is_wrong_start_frame_error(batch: dict) -> bool:
     """Return True when Vibes bound an unintended image/video frame instead of opening PNG."""
     return bool(not batch.get("take_urls") and _WRONG_START_FRAME_RE.search(batch.get("provider_error") or ""))
@@ -2587,12 +2624,29 @@ def _record_replacement_and_clear(path: Path, state: dict, scene_num: int, batch
         _save_state(path, state)
 
 
-def _try_chatgpt_rewrite(prompt_text: str, chatgpt_rewrite_fn, *, worker_label: str = "Vibes") -> str:
+def _try_chatgpt_rewrite(
+    prompt_text: str,
+    chatgpt_rewrite_fn,
+    *,
+    winning_examples: list[str] | tuple[str, ...] | None = None,
+    failure_reason: str = "",
+    worker_label: str = "Vibes",
+) -> str:
     """Invoke ChatGPT thread rewrite helper safely, returning non-empty changed prompt or empty string."""
     if chatgpt_rewrite_fn is None:
         return ""
+    kwargs: dict[str, object] = {}
     try:
-        rewritten = str(chatgpt_rewrite_fn(prompt_text) or "").strip()
+        params = inspect.signature(chatgpt_rewrite_fn).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if winning_examples and (has_var_kw or "winning_examples" in params):
+            kwargs["winning_examples"] = list(winning_examples)
+        if failure_reason and (has_var_kw or "failure_reason" in params):
+            kwargs["failure_reason"] = failure_reason
+    except (TypeError, ValueError):
+        pass
+    try:
+        rewritten = str(chatgpt_rewrite_fn(prompt_text, **kwargs) or "").strip()
     except Exception as exc:
         print(f"[{worker_label}] ChatGPT thread rewrite skipped ({exc}); using fallback rewrite.", flush=True)
         return ""
@@ -2626,7 +2680,15 @@ class _ChatGPTRewriteBroker:
             self._primary_page = page
             self._cond.notify_all()
 
-    def _run_on_context(self, context, page, prompt_text: str) -> str:
+    def _run_on_context(
+        self,
+        context,
+        page,
+        prompt_text: str,
+        *,
+        winning_examples: list[str] | tuple[str, ...] | None = None,
+        failure_reason: str = "",
+    ) -> str:
         from runtime import chatgpt_runner
 
         return chatgpt_runner.rewrite_prompt_in_thread(
@@ -2637,6 +2699,8 @@ class _ChatGPTRewriteBroker:
             profile_dir=self._primary_profile,
             timeout_seconds=self._timeout_seconds,
             poll_seconds=self._poll_seconds,
+            winning_examples=winning_examples,
+            failure_reason=failure_reason,
         )
 
     def service_pending(self) -> None:
@@ -2654,7 +2718,13 @@ class _ChatGPTRewriteBroker:
             page = self._primary_page
         for prompt_text, result_box, done_ev in jobs:
             try:
-                result_box["text"] = self._run_on_context(context, page, prompt_text)
+                result_box["text"] = self._run_on_context(
+                    context,
+                    page,
+                    prompt_text,
+                    winning_examples=result_box.pop("_winning_examples", None),
+                    failure_reason=str(result_box.pop("_failure_reason", "") or ""),
+                )
             except Exception as exc:
                 result_box["error"] = exc
             finally:
@@ -2680,9 +2750,16 @@ class _ChatGPTRewriteBroker:
             self._primary_page = None
             self._cond.notify_all()
 
-    def rewrite(self, prompt_text: str) -> str:
+    def rewrite(
+        self,
+        prompt_text: str,
+        *,
+        winning_examples: list[str] | tuple[str, ...] | None = None,
+        failure_reason: str = "",
+    ) -> str:
         from runtime import chatgpt_runner
 
+        clean_examples = list(winning_examples or ())
         with self._cond:
             wait_deadline = time.monotonic() + float(self._timeout_seconds) + 30.0
             while self._draining:
@@ -2696,7 +2773,10 @@ class _ChatGPTRewriteBroker:
                     context = self._primary_context
                     page = self._primary_page
                 else:
-                    result_box: dict = {}
+                    result_box: dict = {
+                        "_winning_examples": clean_examples,
+                        "_failure_reason": failure_reason,
+                    }
                     done_ev = threading.Event()
                     job = (prompt_text, result_box, done_ev)
                     self._pending.append(job)
@@ -2720,7 +2800,13 @@ class _ChatGPTRewriteBroker:
                 page = None
 
         if context is not None:
-            return self._run_on_context(context, page, prompt_text)
+            return self._run_on_context(
+                context,
+                page,
+                prompt_text,
+                winning_examples=clean_examples,
+                failure_reason=failure_reason,
+            )
         # Never open a nested sync_playwright() session on an active worker's thread (Account 2 already owns one).
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cgpt-rewrite") as pool:
             return pool.submit(
@@ -2730,6 +2816,8 @@ class _ChatGPTRewriteBroker:
                 profile_dir=self._primary_profile,
                 timeout_seconds=self._timeout_seconds,
                 poll_seconds=self._poll_seconds,
+                winning_examples=clean_examples,
+                failure_reason=failure_reason,
             ).result()
 
 
@@ -2813,7 +2901,14 @@ def _prepare_retry_or_raise(
             rewritten = ""
             used_chatgpt_thread = False
             if chatgpt_rewrite_fn is not None and llm_rewrite_fn is None and chatgpt_tries < 1:
-                rewritten = _try_chatgpt_rewrite(current_prompt, chatgpt_rewrite_fn, worker_label=worker_label)
+                winning_examples = _approved_prompt_examples(plan, compiled, state, n, limit=3)
+                rewritten = _try_chatgpt_rewrite(
+                    current_prompt,
+                    chatgpt_rewrite_fn,
+                    winning_examples=winning_examples,
+                    failure_reason=provider_err,
+                    worker_label=worker_label,
+                )
                 used_chatgpt_thread = bool(rewritten)
                 if rewritten and is_moderation:
                     cleaned_cg = _normalize_chatgpt_moderation_rewrite(rewritten, scene=scene)
@@ -3584,7 +3679,16 @@ def _run_pipelined_vibes(
             )
             _emit_status(f"Sc{n} failed")
             return False
-        to_submit.insert(0, {"scene": scene, "opening_file": opening_file, "motion_prompt": next_prompt})
+        is_prompt_mod = _is_prompt_moderation_only(batch)
+        to_submit.insert(
+            0,
+            {
+                "scene": scene,
+                "opening_file": opening_file,
+                "motion_prompt": next_prompt,
+                "prompt_retry_now": is_prompt_mod,
+            },
+        )
         _emit_status(f"Sc{scene['scene']} retry ({_retry_status_reason(batch)})")
         return True
 
@@ -3651,6 +3755,8 @@ def _run_pipelined_vibes(
 
     def note_rate_limit(batch_obj: dict | None = None, *, generation_limit: bool = False) -> None:
         nonlocal rate_limit_until, needs_cooldown_reload, consecutive_rl_hits, consecutive_srv_hits, clean_successes_since_rl, current_gap
+        if batch_obj is not None and not generation_limit and _is_prompt_moderation_only(batch_obj):
+            return
         is_gen_limit = generation_limit or (batch_obj is not None and _is_vibes_generation_limit_error(batch_obj))
         clean_successes_since_rl = 0
         if batch_obj is None or _is_vibes_rate_limit_error(batch_obj) or (
@@ -3813,18 +3919,20 @@ def _run_pipelined_vibes(
         ):
             return False
         next_req = to_submit[0]
+        if next_req.get("prompt_retry_now") and (not rate_limit_until or time.monotonic() >= rate_limit_until):
+            return False
         req_key = (next_req["scene"]["scene"], str(next_req["opening_file"]), next_req["motion_prompt"])
         if staged_req_key == req_key or prestage_attempted_key == req_key:
             return False
         now_mono = time.monotonic()
         rem_candidates: list[float] = []
-        if initial_ready_at and now_mono < initial_ready_at:
+        if initial_ready_at and now_mono < initial_ready_at and not next_req.get("prompt_retry_now"):
             rem_candidates.append(initial_ready_at - now_mono)
         if rate_limit_until and now_mono < rate_limit_until:
             rem_candidates.append(rate_limit_until - now_mono)
-        if last_submit_mono and (now_mono - last_submit_mono) < current_gap:
+        if not next_req.get("prompt_retry_now") and last_submit_mono and (now_mono - last_submit_mono) < current_gap:
             rem_candidates.append(current_gap - (now_mono - last_submit_mono))
-        if global_submit_gate is not None and global_submit_gate[1]:
+        if not next_req.get("prompt_retry_now") and global_submit_gate is not None and global_submit_gate[1]:
             rem_g = global_submit_gate[2] - (now_mono - global_submit_gate[1])
             if rem_g > 0:
                 rem_candidates.append(rem_g)
@@ -3866,15 +3974,16 @@ def _run_pipelined_vibes(
         nonlocal last_submit_mono, rate_limit_until, needs_cooldown_reload, staged_req_key, prestage_attempted_key
         if not to_submit or len(in_flight) >= max_in_flight:
             return False
+        prompt_retry_now = bool(to_submit[0].get("prompt_retry_now"))
         now_mono = time.monotonic()
-        if initial_ready_at and now_mono < initial_ready_at:
+        if initial_ready_at and now_mono < initial_ready_at and not prompt_retry_now:
             return False
         if rate_limit_until and now_mono < rate_limit_until:
             return False
-        if last_submit_mono and (now_mono - last_submit_mono) < current_gap:
+        if not prompt_retry_now and last_submit_mono and (now_mono - last_submit_mono) < current_gap:
             return False
         gate_claimed = False
-        if global_submit_gate is not None:
+        if global_submit_gate is not None and not prompt_retry_now:
             gate_lock, last_global_mono, min_global_gap = global_submit_gate
             with gate_lock:
                 now_g = time.monotonic()
@@ -3942,6 +4051,7 @@ def _run_pipelined_vibes(
                         flush=True,
                     )
                     return False
+                req["prompt_retry_now"] = False
                 to_submit.insert(0, req)
                 note_rate_limit(generation_limit=is_gen_limit)
                 if project_base:
@@ -3969,6 +4079,7 @@ def _run_pipelined_vibes(
                 ui_tries = submit_ui_retries.get(scene["scene"], 0) + 1
                 submit_ui_retries[scene["scene"]] = ui_tries
                 if ui_tries <= 2:
+                    req["prompt_retry_now"] = False
                     to_submit.insert(0, req)
                     needs_cooldown_reload = True
                     rate_limit_until = max(
@@ -4290,15 +4401,16 @@ def _run_pipelined_vibes(
                 sleep_for = poll_seconds
                 now_mono = time.monotonic()
                 if to_submit and len(in_flight) < max_in_flight:
-                    if initial_ready_at and now_mono < initial_ready_at:
+                    head_prompt_retry = bool(to_submit[0].get("prompt_retry_now"))
+                    if initial_ready_at and now_mono < initial_ready_at and not head_prompt_retry:
                         sleep_for = min(sleep_for, initial_ready_at - now_mono)
                     elif rate_limit_until and now_mono < rate_limit_until:
                         sleep_for = min(sleep_for, rate_limit_until - now_mono)
-                    elif last_submit_mono:
+                    elif not head_prompt_retry and last_submit_mono:
                         remaining_gap = current_gap - (now_mono - last_submit_mono)
                         if remaining_gap > 0:
                             sleep_for = min(sleep_for, remaining_gap)
-                    if global_submit_gate is not None and global_submit_gate[1]:
+                    if not head_prompt_retry and global_submit_gate is not None and global_submit_gate[1]:
                         rem_g = global_submit_gate[2] - (now_mono - global_submit_gate[1])
                         if rem_g > 0:
                             sleep_for = min(sleep_for, rem_g)
@@ -4562,6 +4674,7 @@ def run_vibes(
             scenes_to_run = worker_scenes if worker_scenes is not None else pending_scenes
             last_seq_submit = 0.0
             seq_rl_hits = 0
+            skip_next_seq_gap = False
             seq_attempts_used = {
                 s["scene"]: (
                     0 if fresh_retry_budget else len((state.get("replacement_batches") or {}).get(str(s["scene"]), []))
@@ -4578,7 +4691,7 @@ def run_vibes(
                 batch_wait_started: dict[str, float] = {}
 
                 while True:
-                    if last_seq_submit:
+                    if last_seq_submit and not skip_next_seq_gap:
                         remaining_gap = float(submit_gap_seconds) - (time.monotonic() - last_seq_submit)
                         if remaining_gap > 0:
                             _sleep_with_page_check(
@@ -4587,6 +4700,7 @@ def run_vibes(
                                 "Automation browser closed while spacing Vibes submissions.",
                                 poll_step=0.3,
                             )
+                    skip_next_seq_gap = False
                     if not _on_vibes_project_root(page.url, vibes_project_url):
                         page.goto(vibes_project_url, wait_until="domcontentloaded")
                     batches = state.get("vibes_batches", {}).get(str(n), {})
@@ -4691,7 +4805,9 @@ def run_vibes(
                         _set_worker_status(worker_label, f"Sc{n} failed")
                         break
                     _set_worker_status(worker_label, f"Sc{n} retry ({_retry_status_reason(last_batch)})")
-                    if _is_vibes_rate_limit_error(last_batch):
+                    if _is_prompt_moderation_only(last_batch):
+                        skip_next_seq_gap = True
+                    elif _is_vibes_rate_limit_error(last_batch):
                         seq_rl_hits += 1
                         cooldown = _rate_limit_cooldown_seconds(
                             submit_gap_seconds,

@@ -4527,6 +4527,159 @@ class VibesRunnerIntegrationTests(unittest.TestCase):
         self.assertEqual(1, st["selections"]["1"]["take"])
         self.assertEqual(1, len(st["vibes_batches"]["1"]["batches"]))
 
+    def test_prompt_rejection_retries_immediately_without_gap_with_winning_examples_and_outdoor_safety(self):
+        from runtime import chatgpt_runner
+
+        # 1. Outdoor retry must not hallucinate indoor 'room' or truncate 'Slow tracking shot' -> 'Slow'.
+        sc_tree = {
+            "scene": 7,
+            "action": "@CHAR-01-RAVI turns toward the peepal tree with exposed roots and her saree pallu moves gently.",
+            "camera": "Slow tracking shot toward @CHAR-01-RAVI.",
+            "audio_mode": "narration",
+        }
+        safe_tree = vibes_runner._safe_retry_motion_prompt(sc_tree, "old")
+        self.assertNotIn("room", safe_tree.lower())
+        self.assertNotIn("exposed", safe_tree.lower())
+        self.assertNotIn("saree pallu", safe_tree.lower())
+        self.assertIn("exact still scene setting", safe_tree.lower())
+
+        amb_tree = vibes_runner._minimal_ambient_motion_prompt(sc_tree)
+        self.assertIn("Slow tracking shot", amb_tree)
+        self.assertNotIn("@CHAR", amb_tree)
+
+        # 2. _approved_prompt_examples prefers proven passing submitted_prompt over failed scenes & passes into ChatGPT thread message.
+        proj = self._setup_multi_shot_project("vp-zero-wait", shots=2)
+        plan_obj = c.read(proj)
+        compiled = c.read(proj.with_name("visual-prompts.json"))
+        st = c.read(proj.with_name("state.json"))
+        st["selections"] = {"1": {"take": 1, "plan_sha256": c.plan_hash(plan_obj)}}
+        st["vibes_batches"] = {
+            "1": {
+                "active_batch_id": "b-ok-1",
+                "batches": {
+                    "b-ok-1": {
+                        "id": "b-ok-1",
+                        "phase": "generated",
+                        "take_urls": ["https://vibes.ai/projects/vp-zero-wait/content/1"],
+                        "submitted_prompt": "SCENE 01 — Peepal Night\nSCENE ACTION: Ravi raises his lantern as mist drifts.\nMOUTH / DIALOGUE RULE: All characters keep relaxed closed mouths in quiet silence.\nCAMERA MOVEMENT: Slow push-in.",
+                    }
+                },
+            },
+            "2": {"active_batch_id": "b-mod-2", "batches": {"b-mod-2": {"id": "b-mod-2"}}},
+        }
+        examples = vibes_runner._approved_prompt_examples(plan_obj, compiled, st, exclude_scene=2, limit=3)
+        self.assertTrue(examples and "Ravi raises his lantern as mist drifts." in examples[0])
+
+        cg_msg = chatgpt_runner._build_rewrite_thread_message(
+            "SCENE 02 Action",
+            winning_examples=examples,
+            failure_reason="This content could not be generated. Please try a different prompt.",
+        )
+        self.assertIn("WINNING PROMPTS THAT ALREADY SUCCEEDED IN THIS VIDEO", cg_msg)
+        self.assertIn("Ravi raises his lantern as mist drifts.", cg_msg)
+        self.assertTrue(cg_msg.endswith("Rewrite this prompt."))
+
+        seen_rewrite_kwargs: list[tuple[str, list[str], str]] = []
+
+        def fake_cg_rewrite(prompt_text: str, *, winning_examples=None, failure_reason: str = "") -> str:
+            seen_rewrite_kwargs.append((prompt_text, list(winning_examples or ()), failure_reason))
+            return (
+                "SCENE ACTION: Loose leaves sway softly beside the tree as mist drifts.\n"
+                "MOUTH / DIALOGUE RULE: All characters keep relaxed closed mouths in quiet silence.\n"
+                "CAMERA MOVEMENT: Slow tracking shot."
+            )
+
+        # 3. Prompt moderation rejection bypasses 95s submit_gap_seconds in _run_pipelined_vibes and retries immediately!
+        pg = MagicMock(url="https://vibes.ai/projects/vp-zero-wait")
+        pg.is_closed.return_value = False
+        sub_prompts: list[str] = []
+        clock_now = [1000.0]
+
+        def fake_monotonic():
+            clock_now[0] += 0.01
+            return clock_now[0]
+
+        def fake_submit(pg_arg, pth_arg, sc_num, op_arg, mp_arg, st_arg, **kwargs):
+            sub_prompts.append(mp_arg)
+            bid = f"b-sub-{len(sub_prompts)}"
+            b_obj = {
+                "id": bid,
+                "phase": "generated",
+                "submitted_prompt": mp_arg,
+                "take_urls": [] if len(sub_prompts) == 1 else [f"https://vibes.ai/projects/vp-zero-wait/content/{bid}-1"],
+                "provider_error": "This content could not be generated. Please try a different prompt." if len(sub_prompts) == 1 else "",
+            }
+            sc_node = st_arg.setdefault("vibes_batches", {}).setdefault(str(sc_num), {})
+            sc_node["active_batch_id"] = bid
+            sc_node.setdefault("batches", {})[bid] = b_obj
+            return b_obj
+
+        st_run = c.read(proj.with_name("state.json"))
+        st_run["selections"] = {"1": {"take": 1, "plan_sha256": c.plan_hash(plan_obj)}}
+        st_run["vibes_batches"] = {
+            "1": st["vibes_batches"]["1"],
+        }
+        sleep_calls: list[float] = []
+
+        with patch("runtime.vibes_runner.time.monotonic", side_effect=fake_monotonic), \
+             patch("runtime.vibes_runner._sleep_with_page_check", side_effect=lambda _p, secs, _r, **kw: sleep_calls.append(float(secs))), \
+             patch("runtime.vibes_runner._on_vibes_project_root", return_value=True), \
+             patch("runtime.vibes_runner._wait_for_vibes_composer", return_value=None), \
+             patch("runtime.vibes_runner._submit_vibes_batch", side_effect=fake_submit), \
+             patch("runtime.vibes_runner._sync_batch_takes", side_effect=lambda *a, **k: list(a[3])), \
+             patch("runtime.vibes_runner._review_and_download_batch", side_effect=lambda pg_a, pth_a, pl_a, sc_a, b_a, *r, **kw: bool(b_a.get("take_urls"))):
+            vibes_runner._run_pipelined_vibes(
+                pg,
+                proj,
+                plan_obj,
+                [plan_obj["scenes"][1]],
+                compiled,
+                st_run,
+                "https://vibes.ai/projects/vp-zero-wait",
+                self.root / "dl-zero-wait",
+                lambda *a, **k: {},
+                timeout_seconds=30,
+                submit_gap_seconds=95.0,
+                max_in_flight=1,
+                poll_seconds=0.1,
+                chatgpt_rewrite_fn=fake_cg_rewrite,
+                max_replacements=1,
+                worker_label="Account 1",
+            )
+
+        self.assertEqual(2, len(sub_prompts))
+        self.assertEqual(1, len(seen_rewrite_kwargs))
+        self.assertIn("Ravi raises his lantern as mist drifts.", "\n".join(seen_rewrite_kwargs[0][1]))
+        self.assertEqual("This content could not be generated. Please try a different prompt.", seen_rewrite_kwargs[0][2])
+        # Crucial check: ZERO 95s gap sleeps or cooldown delays waited before retrying the rewritten prompt!
+        self.assertFalse(sleep_calls)
+
+        # 4. rewrite_prompt_in_thread forwards winning_examples + failure_reason end-to-end into the ChatGPT message.
+        sent_thread_msgs: list[str] = []
+        c.save(proj.with_name("browser-context.json"), {"chatgpt_thread_url": "https://chatgpt.com/c/6b12d9bd-b160-83ee-a5dd-e93b3b7a56d3"})
+        vibes_tab = MagicMock()
+        chat_tab = MagicMock(url="https://chatgpt.com/c/6b12d9bd-b160-83ee-a5dd-e93b3b7a56d3")
+        fake_ctx = MagicMock()
+        fake_ctx.new_page.return_value = chat_tab
+
+        with patch("runtime.chatgpt_runner._ensure_chatgpt_ready"), \
+             patch(
+                 "runtime.chatgpt_runner._send_and_wait_reply",
+                 side_effect=lambda _pg, txt, **kw: (sent_thread_msgs.append(txt) or ("SCENE ACTION: Leaves sway softly.\nCAMERA MOVEMENT: Slow pan.", _pg.url)),
+             ):
+            rewritten_thread = chatgpt_runner.rewrite_prompt_in_thread(
+                proj,
+                "Flagged prompt",
+                context=fake_ctx,
+                page=vibes_tab,
+                timeout_seconds=15,
+                winning_examples=["SCENE 01 — Peepal Night\nSCENE ACTION: Ravi raises his lantern."],
+                failure_reason="This content could not be generated. Please try a different prompt.",
+            )
+        self.assertIn("WINNING PROMPTS THAT ALREADY SUCCEEDED IN THIS VIDEO", sent_thread_msgs[0])
+        self.assertIn("Ravi raises his lantern.", sent_thread_msgs[0])
+        self.assertIn("Leaves sway softly.", rewritten_thread)
+
 
 if __name__ == "__main__":
     unittest.main()

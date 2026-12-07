@@ -161,6 +161,27 @@ _SHARED_POLICY_REWRITES: tuple[tuple[re.Pattern[str], str], ...] = (
         "",
     ),
     (re.compile(r"\bhanging\s+(?:chain|rope|cord|noose)\b", re.I), "suspended brass fixture"),
+    (
+        re.compile(
+            r",?\s*(?:\bas\b|\bwhile\b|\bwith\b)?\s*(?:a\s+|the\s+|single\s+|silent\s+|warm\s+)?tears?\s+"
+            r"(?:roll(?:s|ing)?|trickl(?:es?|ing)|stream(?:s|ing)?|fall(?:s|ing)?|slid(?:es?|ing))\s+(?:down|along|across)\s+(?:her|his|their|the)?\s*cheeks?\b",
+            re.I,
+        ),
+        "",
+    ),
+    (re.compile(r"\b(?:tearful|crying|weeping|teardrops?)\b", re.I), "glistening eyes"),
+    (re.compile(r"\b(?:sorrowful|grief[- ]stricken|mourning)\b", re.I), "quiet"),
+    (
+        re.compile(
+            r"\b(?:her|his|their|the)?\s*(?:saree\s+pallu|pallu|dupatta|veil)\s+"
+            r"(?:moves?|sways?|flutters?|drifts?|ripples?|lifts?)(?:\s+(?:gently|softly|slowly))?\b",
+            re.I,
+        ),
+        "loose hair strands sway gently",
+    ),
+    (re.compile(r"\b(?:saree\s+pallu|pallu|dupatta|torn\s+blouse|ripped\s+sleeve)\b", re.I), "surrounding mist"),
+    (re.compile(r"\bexposed\s+roots?\b", re.I), "gnarled tree roots"),
+    (re.compile(r"\bexposed\b", re.I), "weathered"),
 )
 _MOTION_SANITIZE_RES = _SHARED_POLICY_REWRITES
 _SILENT_AUDIO_PHRASE_RE = re.compile(
@@ -456,8 +477,20 @@ _STILL_POLICY_REWRITES: tuple[tuple[re.Pattern[str], str], ...] = (
         "mysterious dark figure",
     ),
     (re.compile(r"\bhanging\s+(?:chain|rope|cord|noose)\b", re.I), "suspended brass fixture"),
+    (re.compile(r"\b(?:torn|ripped)\s+(?:blouse\s+)?sleeves?\b", re.I), "weathered sleeve"),
+    (re.compile(r"\b(?:torn|ripped)\s+blouse\b", re.I), "weathered cotton blouse"),
+    (
+        re.compile(
+            r"\b(?:visible\s+)?tears?\s+"
+            r"(?:roll(?:s|ing)?|trickl(?:es?|ing)|stream(?:s|ing)?|fall(?:s|ing)?|slid(?:es?|ing)|on)\s+"
+            r"(?:down|along|across|over)?\s*(?:her|his|their|the)?\s*cheeks?\b",
+            re.I,
+        ),
+        "glistening wistful eyes",
+    ),
+    (re.compile(r"\b(?:tearful|crying|weeping|teardrops?)\b", re.I), "glistening wistful eyes"),
+    (re.compile(r"\bexposed\s+roots?\b", re.I), "gnarled tree roots"),
 )
-
 
 def sanitize_opening_still_prompt(prompt_text: str) -> str:
     """Soften high-risk image moderation terms in opening stills while keeping @CHAR tags and 2D style intact."""

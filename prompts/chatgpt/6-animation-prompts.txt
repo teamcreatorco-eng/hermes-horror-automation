@@ -2,7 +2,7 @@ Break the script into 6–8 second scenes covering the ENTIRE video. State at th
 "Duration: {DURATION} | Minimum Scenes: {MIN_SCENES} | Generating: {TARGET_SCENES}"
 Separate background plates (#BGD-XX-NAME) are intentionally skipped — use ONLY my uploaded character tags (@CHAR-XX-NAME) from the previous step, and describe each scene's 2D environment vividly inline inside STILL IMAGE PROMPT (do NOT wait for #BGD assets or ask clarifying questions). Keep each scene's spoken dialogue or Narrator VO line crisp (9–14 words max, under ~4.5 seconds at natural 1.0x speaking velocity — split longer beats across consecutive scenes so voice never needs to speed up). Copy spoken lines in Devanagari or matching the story script language verbatim.
 
-Keep each scene DIRECT, SIMPLE, and COMPACT so it works straight in image-to-video without bloating context. For each scene output BOTH a STILL IMAGE PROMPT and a SIMPLE ANIMATION + AUDIO PROMPT in this EXACT format:
+Keep each scene DIRECT, SIMPLE, and COMPACT so it matches the proven passing format in the worked examples and works straight in image-to-video on the first try without bloating context or triggering content filters. For each scene output BOTH a STILL IMAGE PROMPT and a SIMPLE ANIMATION + AUDIO PROMPT in this EXACT format:
 
 ---
 ### SCENE [N] — [2–4 word title]
@@ -10,10 +10,10 @@ Keep each scene DIRECT, SIMPLE, and COMPACT so it works straight in image-to-vid
 **ASSETS:** [inline environment] + [@CHAR tags present, or "none"]
 **SPEAKER:** [NARRATOR (layer in edit) / @CHAR-XX-NAME / none]
 **STILL IMAGE PROMPT:**
-2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, [full vivid 2D environment description], [characters by their locked look + position + expression using @CHAR tags], [camera angle], [lighting], flat 2D vector art, no text, no watermark, --ar 16:9.
+2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, [full vivid 2D environment description], [characters by their locked look + position + expression using @CHAR tags; keep clothing modest/intact (no torn sleeves) and eyes calm/wistful (no rolling tears)], [camera angle], [lighting], flat 2D vector art, no text, no watermark, --ar 16:9.
 **ANIMATION + AUDIO PROMPT:**
-CLIP LENGTH: [5/6 seconds]
-SCENE ACTION: [1–2 concise visual-only sentences keeping the entire ANIMATION + AUDIO PROMPT under 500 characters, using calm observable physical micro-motion (gentle gaze shift, lantern raise, curtain or sleeve sway) and 1 atmospheric detail (flickering oil lamp, drifting mist, swaying breeze); never include sound effects (no creaks/echoes/footsteps), panic or stillness-fear adjectives, bed/sleeping poses, dark-emergence verbs, full-body bending, floor pickups, trembling limbs, blood, or negative keyword lists]
+CLIP LENGTH: [5 seconds]
+SCENE ACTION: [1 concise visual-only sentence keeping the entire ANIMATION + AUDIO PROMPT under 420 characters, matching the simple calm style of the worked examples: 1 gentle observable physical micro-motion (subtle gaze shift, lantern raise, calm slow step, head tilt) + 1 subtle atmospheric detail (drifting ground mist, swaying hanging leaves, flickering oil-lamp flame, or loose hair strands moving in the breeze); NEVER mention crying/tears/cheeks, saree pallu/dupatta/torn-blouse/clothing sway, "exposed" roots or skin, sound effects (no creaks/echoes/footsteps), panic or stillness-fear adjectives, bed/sleeping poses, dark-emergence verbs, full-body bending, trembling limbs, blood, or negative keyword lists]
 MOUTH / DIALOGUE RULE: [If SPEAKER is NARRATOR or none: All characters keep relaxed closed mouths in quiet silence. | If SPEAKER is @CHAR-XX-NAME: Only @CHAR-XX-NAME speaks in native Indian Hindi accent: "[exact Hindi dialogue from Step 2]". All other characters remain calmly silent.]
 CAMERA MOVEMENT: [1 concise continuous camera move, e.g. Slow cinematic push-in toward @CHAR-01-NAME]
 **SOUND DESIGN:** [ambient + SFX; if SPEAKER is NARRATOR include: *(Narrator VO "[exact Devanagari line from Step 2]" layered in editing.)*]
