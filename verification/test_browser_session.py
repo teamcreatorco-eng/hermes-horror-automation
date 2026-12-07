@@ -789,6 +789,63 @@ class BrowserSessionTests(unittest.TestCase):
         refreshed = c.config()
         self.assertEqual([{"id": "Riko", "name": "Riko"}], refreshed["voices"]["google-ai-studio"]["voices"])
 
+    def test_open_env_creates_opens_editor_and_login_defaults_to_both_chrome_accounts(self):
+        import io
+        import json
+        import sys
+        from contextlib import redirect_stdout
+        from setup import onboard
+        from studio import cli
+
+        repo_example = Path(manage.__file__).resolve().parents[1] / ".env.example"
+        example_lines = repo_example.read_text(encoding="utf-8").splitlines()
+        top_block = "\n".join(example_lines[:6])
+        self.assertIn("NVIDIA_API_KEY=", top_block)
+        self.assertIn("TELEGRAM_BOT_TOKEN=", top_block)
+        self.assertIn("TELEGRAM_ALLOWED_USERS=", top_block)
+
+        fresh_root = self.root / "fresh-student"
+        fresh_root.mkdir()
+        (fresh_root / ".env.example").write_text(repo_example.read_text(encoding="utf-8"), encoding="utf-8")
+        fake_ag = self.root / "Antigravity.exe"
+        fake_ag.write_text("exe", encoding="utf-8")
+
+        with patch.object(onboard, "ROOT", fresh_root), \
+             patch.dict("os.environ", {"ANTIGRAVITY_AGENT": "1", "ANTIGRAVITY_AGENTAPI_EXE": "", "LOCALAPPDATA": str(self.root)}, clear=False), \
+             patch("setup.onboard._detect_env_editor_cmd", return_value=("antigravity", [str(fake_ag), "--reuse-window", "--goto", f"{fresh_root / '.env'}:2"])), \
+             patch("setup.onboard.subprocess.Popen") as popen_mock, \
+             redirect_stdout(io.StringIO()):
+            env_res = onboard.open_env(launch_editor=True)
+        self.assertTrue(env_res["created"])
+        self.assertTrue(env_res["opened"])
+        self.assertEqual("antigravity", env_res["opener"])
+        self.assertEqual(["NVIDIA_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USERS"], env_res["missing_keys"])
+        self.assertFalse(env_res["ready_for_install"])
+        self.assertEqual([str(fake_ag), "--reuse-window", "--goto", f"{fresh_root / '.env'}:2"], popen_mock.call_args[0][0])
+
+        # Fallback editor detection prefers Antigravity, Code/Cursor, or Windows Notepad.
+        with patch.dict("os.environ", {"ANTIGRAVITY_AGENT": "", "ANTIGRAVITY_AGENTAPI_EXE": "", "TERM_PROGRAM": "", "CURSOR_TRACE_ID": "", "LOCALAPPDATA": ""}, clear=False), \
+             patch("setup.onboard.shutil.which", side_effect=lambda name: "C:/Code/code.cmd" if name == "code" else None):
+            opener_name, opener_cmd = onboard._detect_env_editor_cmd(fresh_root / ".env")
+        self.assertEqual("code", opener_name)
+        self.assertEqual(["C:/Code/code.cmd", "--reuse-window", "--goto", f"{fresh_root / '.env'}:2"], opener_cmd)
+
+        # `studio.py login --detach` without `--count` automatically opens both Chrome accounts (count=2).
+        buf_dual = io.StringIO()
+        with patch("runtime.browser_session.launch_login_sessions", return_value={"opened": True, "visible": True, "count": 2}) as launch_mock, \
+             patch.object(sys, "argv", ["studio.py", "login", "--detach"]), \
+             redirect_stdout(buf_dual):
+            cli.main()
+        self.assertEqual(2, launch_mock.call_args.kwargs["count"])
+        self.assertTrue(json.loads(buf_dual.getvalue())["opened"])
+
+        # Single-profile flags still keep count=1 cleanly.
+        with patch("runtime.browser_session.launch_login_sessions", return_value={"opened": True, "visible": True, "count": 1}) as launch_single, \
+             patch.object(sys, "argv", ["studio.py", "login", "--chatgpt-only", "--detach"]), \
+             redirect_stdout(io.StringIO()):
+            cli.main()
+        self.assertEqual(1, launch_single.call_args.kwargs["count"])
+
 
 if __name__ == "__main__":
     unittest.main()

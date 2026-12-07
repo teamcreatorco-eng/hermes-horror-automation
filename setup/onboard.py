@@ -105,10 +105,10 @@ def install():
         + "Next steps:\n"
         + f'  1. Optional 5-6s intro & channel logo: cd /d "{ROOT}" && {py_rel} studio.py intro --file "PATH_TO_INTRO.mp4" && {py_rel} studio.py logo --file "PATH_TO_LOGO.png"\n'
         + f'  2. Telegram access & Allow User ID:  either set TELEGRAM_ALLOWED_USERS in .env (already configured if set), or run `cd /d "{ROOT}" && {py_rel} setup\\onboard.py pair` — then tap Start in your bot chat and run `{py_rel} setup\\onboard.py check-telegram`\n'
-        + f'  3. Open 1 or 2 Chrome browsers for sign-in (run in your OWN terminal if an agent sandbox hides Chrome):\n'
-        + f'       1 Chrome:  cd /d "{ROOT}" && {py_rel} studio.py login --count 1 --detach\n'
-        + f'       2 Chromes: cd /d "{ROOT}" && {py_rel} studio.py login --count 2 --detach\n'
-        + f'  4. After signing in on all opened browser(s), finish & verify:\n'
+        + f'  3. Open BOTH Chrome accounts automatically for sign-in (run in your OWN terminal if an agent sandbox hides Chrome):\n'
+        + f'       Both accounts (default): cd /d "{ROOT}" && {py_rel} studio.py login --detach\n'
+        + f'       1 Chrome (low-RAM):      cd /d "{ROOT}" && {py_rel} studio.py login --count 1 --detach\n'
+        + f'  4. After signing in on both browser(s), finish & verify:\n'
         + f'       cd /d "{ROOT}" && {py_rel} studio.py login --finish && {py_rel} studio.py doctor\n'
         + '  5. Start gateway visibly: double-click "Start Hermes Agent" on Desktop (or run `./start.ps1` in native PowerShell).'
     )
@@ -290,17 +290,95 @@ def check_telegram():
     )
 
 
+def _detect_env_editor_cmd(env_path: Path) -> tuple[str | None, list[str] | None]:
+    """Choose the active IDE CLI or Notepad command to open .env cleanly beside chat."""
+    goto_target = f"{env_path}:2"
+    ag_exe_env = os.environ.get("ANTIGRAVITY_AGENTAPI_EXE") or ""
+    if os.environ.get("ANTIGRAVITY_AGENT") or ag_exe_env:
+        candidates = []
+        if ag_exe_env:
+            try:
+                candidates.append(Path(ag_exe_env).resolve().parents[2] / "Antigravity.exe")
+            except IndexError:
+                pass
+        local_app = os.environ.get("LOCALAPPDATA") or ""
+        if local_app:
+            candidates.append(Path(local_app) / "Programs/antigravity/Antigravity.exe")
+        for cand in candidates:
+            if cand.is_file():
+                return "antigravity", [str(cand), "--reuse-window", "--goto", goto_target]
+    term_prog = (os.environ.get("TERM_PROGRAM") or "").strip().lower()
+    if os.environ.get("CURSOR_TRACE_ID") or "cursor" in term_prog:
+        cursor_cmd = shutil.which("cursor")
+        if cursor_cmd:
+            return "cursor", [cursor_cmd, "--reuse-window", "--goto", goto_target]
+    for name in ("code", "cursor", "windsurf"):
+        cli = shutil.which(name)
+        if cli:
+            return name, [cli, "--reuse-window", "--goto", goto_target]
+    if os.name == "nt":
+        notepad = shutil.which("notepad.exe") or "notepad.exe"
+        return "notepad", [notepad, str(env_path)]
+    return None, None
+
+
+def open_env(*, launch_editor: bool = True) -> dict:
+    """Create .env from .env.example if missing, report missing keys safely, and open it for editing."""
+    env_file = ROOT / ".env"
+    example_file = ROOT / ".env.example"
+    created = False
+    if not env_file.exists() and example_file.exists():
+        shutil.copy2(example_file, env_file)
+        created = True
+    elif not env_file.exists():
+        env_file.write_text("NVIDIA_API_KEY=\nTELEGRAM_BOT_TOKEN=\nTELEGRAM_ALLOWED_USERS=\n", encoding="utf-8")
+        created = True
+
+    values = read_env(env_file)
+    missing = [k for k in ("NVIDIA_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USERS") if not (values.get(k) or "").strip()]
+    opener = None
+    opened = False
+    if launch_editor:
+        opener, cmd = _detect_env_editor_cmd(env_file)
+        if cmd:
+            popen_kwargs = dict(
+                cwd=ROOT,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = 0x00000008 | 0x00000200
+            subprocess.Popen(cmd, **popen_kwargs)
+            opened = True
+    out = {
+        "env_path": str(env_file),
+        "created": created,
+        "opened": opened,
+        "opener": opener,
+        "missing_keys": missing,
+        "ready_for_install": not any(k in missing for k in ("NVIDIA_API_KEY", "TELEGRAM_BOT_TOKEN")),
+    }
+    print(json.dumps(out, indent=2))
+    return out
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["install", "check", "pair", "check-telegram"])
+    parser.add_argument("command", choices=["install", "check", "pair", "check-telegram", "open-env"])
+    parser.add_argument("--no-open", action="store_true", help="Create/check .env without spawning an editor window")
     try:
-        command = parser.parse_args().command
+        args = parser.parse_args()
+        command = args.command
         if command == "install":
             install()
         elif command == "pair":
             pair()
         elif command == "check-telegram":
             check_telegram()
+        elif command == "open-env":
+            open_env(launch_editor=not args.no_open)
         else:
             print(json.dumps(prerequisites(), indent=2))
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:

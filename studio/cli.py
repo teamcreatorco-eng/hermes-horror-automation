@@ -335,13 +335,15 @@ def main():
             c.need(not errors, 'Onboarding incomplete'); return
         if command == 'login':
             from runtime.browser_session import finish_login_sessions, launch_login_sessions
+            default_count = 1 if (args.profile_dir or args.vibes_only or args.chatgpt_only) else 2
+            login_count = args.count if args.count is not None else default_count
             if args.finish:
                 result = finish_login_sessions(count=args.count, profile_dir=args.profile_dir, vibes_only=args.vibes_only, chatgpt_only=args.chatgpt_only, pavo_only=args.pavo_only)
             elif args.detach:
-                result = launch_login_sessions(count=(args.count or 1), profile_dir=args.profile_dir, vibes_only=args.vibes_only, chatgpt_only=args.chatgpt_only, pavo_only=args.pavo_only, detach=True)
+                result = launch_login_sessions(count=login_count, profile_dir=args.profile_dir, vibes_only=args.vibes_only, chatgpt_only=args.chatgpt_only, pavo_only=args.pavo_only, detach=True)
                 emit(result); return
             else:
-                result = launch_login_sessions(count=(args.count or 1), profile_dir=args.profile_dir, vibes_only=args.vibes_only, chatgpt_only=args.chatgpt_only, pavo_only=args.pavo_only, detach=False)
+                result = launch_login_sessions(count=login_count, profile_dir=args.profile_dir, vibes_only=args.vibes_only, chatgpt_only=args.chatgpt_only, pavo_only=args.pavo_only, detach=False)
 
             cfg = c.config()
             if args.pavo_only:
