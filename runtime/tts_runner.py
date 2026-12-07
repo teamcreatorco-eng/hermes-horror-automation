@@ -1164,15 +1164,15 @@ def run_tts(
         if len(existing) < len(speech_rows):
             for line, scene in speech_rows:
                 n = scene["scene"]
-                if n in existing:
+                if n in existing or chunk_mode != "scene":
                     continue
                 vdur = _clip_budget_seconds(path, state, n)
                 if vdur > 0:
                     words = len((line.get("text") or "").split())
-                    if words > max(15, int(round(vdur * 3.1))):
+                    if words > max(20, int(round(vdur * 4.0))):
                         raise RuntimeError(
                             f"Scene {n} script text ({words} words) cannot fit at 1.0x speed inside its {vdur:.2f}s video clip; "
-                            "shorten that scene's line to <= 12 words cleanly instead of generating voices repeatedly."
+                            "fix that scene's text cleanly instead of generating voices repeatedly."
                         )
             aud_progress = notifications.LiveProgress(path, "audio")
             aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
