@@ -16,9 +16,9 @@ from studio import core as c
 _SECRET_RE=re.compile(r'nvapi-|\b\d{8,12}:[A-Za-z0-9_-]{25,}|gh[opusr]_[A-Za-z0-9]{20,}|https?://\S+[?&](?:token|key|secret)=',re.I)
 
 _DEFAULT_STAGE_TEXT={
-    'storyboard':'Generating a storyboard...',
-    'images':'Starting image generation...',
-    'videos':'Animating scenes...',
+    'storyboard':'Generating your storyboard...',
+    'images':'Generating your images...',
+    'videos':'Generating your videos...',
     'audio':'Generating voiceover...',
     'edit':'Assembling final video...',
 }

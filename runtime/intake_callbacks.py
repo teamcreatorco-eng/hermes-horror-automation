@@ -81,18 +81,6 @@ def ideas_keyboard(token: str, count: int = 3) -> dict:
     return {"inline_keyboard": [buttons[:3], *([buttons[3:]] if len(buttons) > 3 else [])]}
 
 
-def provider_keyboard(token: str) -> dict:
-    prefix = f"hi:{token}:"
-    return {
-        "inline_keyboard": [
-            [
-                {"text": "🎬 Vibes.ai (Web Studio)", "callback_data": prefix + "v:vibes"},
-                {"text": "⚡ Pavo AI (Agnes 2.5 Flash + 2K)", "callback_data": prefix + "v:pavo"},
-            ]
-        ]
-    }
-
-
 def vibes_reset_keyboard(token: str) -> dict:
     prefix = f"hi:{token}:"
     return {
@@ -116,12 +104,7 @@ def send_start_card(request_id: str) -> dict | None:
         return None
     ctrl_file = c.LOCAL / "run-control.json"
     intake_token = secrets.token_hex(6)
-    text = (
-        "Started a new video session.\n"
-        "Tap a button below (no need to type):\n"
-        "• Pick a duration -> I will generate 3 story ideas in ChatGPT and ask you to pick one\n"
-        "• Or tap \"I have my own script\" to paste your script"
-    )
+    text = 'Pick a video duration (or tap "I have my own script"):'
     resp = Telegram(bot_token).call(
         "sendMessage",
         {
@@ -143,37 +126,6 @@ def send_start_card(request_id: str) -> dict | None:
             )
             save(ctrl_file, ctrl)
     return {"message_id": resp.get("message_id"), "token": intake_token}
-
-
-def send_provider_card(request_id: str, prompt_text: str = "Choose which video generator to use:") -> dict | None:
-    """Send owner-bound inline buttons choosing between Vibes.ai (Web Studio) and Pavo AI."""
-    creds = _runtime_creds()
-    bot_token = creds.get("TELEGRAM_BOT_TOKEN", "").strip()
-    owner = creds.get("TELEGRAM_ALLOWED_USERS", "").strip()
-    if not bot_token or ":" not in bot_token or not owner.isdigit():
-        return None
-    ctrl_file = c.LOCAL / "run-control.json"
-    with lock(c.LOCAL / "run-control-lock"):
-        ctrl = c.read(ctrl_file) if ctrl_file.exists() else {}
-        token = ctrl.get("intake_token") or secrets.token_hex(6)
-        if ctrl.get("id") == request_id:
-            ctrl["intake_token"] = token
-            save(ctrl_file, ctrl)
-    resp = Telegram(bot_token).call(
-        "sendMessage",
-        {
-            "chat_id": owner,
-            "text": prompt_text,
-            "reply_markup": json.dumps(provider_keyboard(token)),
-        },
-    )
-    with lock(c.LOCAL / "run-control-lock"):
-        ctrl = c.read(ctrl_file) if ctrl_file.exists() else {}
-        if ctrl.get("id") == request_id:
-            ctrl["provider_message_id"] = resp.get("message_id")
-            ctrl["intake_owner"] = owner
-            save(ctrl_file, ctrl)
-    return {"message_id": resp.get("message_id"), "token": token}
 
 
 def send_story_options_card(
@@ -357,48 +309,46 @@ def _build_followup_prompt(
     *,
     video_provider: str = "vibes",
 ) -> tuple[str, str]:
-    provider = "pavo" if str(video_provider).strip().lower() == "pavo" else "vibes"
-    provider_label = "Pavo AI (Agnes Video 2.5 Flash + 2K)" if provider == "pavo" else "Vibes.ai"
     if kind == "d":
         target_sec = int(arg)
         mins = target_sec // 60
-        label = f"Duration selected: {mins} min ({arg}s) via {provider_label}. Generating 3 story ideas in ChatGPT..."
+        label = f"Duration selected: {mins} min ({arg}s)."
         prompt = (
             f"[Fresh generation request {request_id}]\n"
-            f"Owner clicked button: NEW STORY, target duration = {arg} seconds, video generator = {provider_label}.\n"
+            f"Owner clicked button: NEW STORY, target duration = {arg} seconds (Vibes.ai).\n"
             "Use the ChatGPT + Google Flow Agent pipeline.\n"
-            f"1. Run: python studio.py new --title \"Hindi Folk Horror\" --source scratch --duration {arg} --video-provider {provider} --workflow chatgpt --request-id {request_id}\n"
+            f"1. Run: python studio.py new --title \"Hindi Folk Horror\" --source scratch --duration {arg} --video-provider vibes --workflow chatgpt --request-id {request_id}\n"
             "2. Run: python studio.py chatgpt-ideas --project PROJECT/plan.json "
             "(picks a fresh folk-horror category, sends 1-IDEA-GENERATION with 3 ideas to ChatGPT, and sends clickable Idea buttons to Telegram automatically).\n"
-            "3. Stop immediately after sending those buttons and wait for the owner's Idea pick. Do NOT send a duplicate message or skip ChatGPT."
+            "3. Stop immediately after sending those buttons and output ONLY [[SILENT]] so no extra Telegram message is sent."
         )
         return label, prompt
     if kind == "i":
         idx_num = str(arg).strip()
         proj_note = f"Project: {project_path}\n" if project_path else ""
-        label = f"Selected Idea {idx_num}. Generating story, characters & animation prompts in ChatGPT..."
+        label = "Generating your storyboard..."
         prompt = (
             f"[Story idea button clicked: idea-{idx_num}]\n"
             f"{proj_note}"
-            f"The owner picked Idea {idx_num} (idea-{idx_num}).\n"
-            "1. Immediately announce storyboard start once: python runtime/notifications.py stage --project PROJECT/plan.json --name storyboard\n"
-            f"2. Run: python studio.py chatgpt-build --project PROJECT/plan.json --idea idea-{idx_num} "
+            f"The owner picked Idea {idx_num} (idea-{idx_num}). The Telegram card already says \"Generating your storyboard...\"; do NOT send another storyboard message.\n"
+            f"1. Run: python studio.py chatgpt-build --project PROJECT/plan.json --idea idea-{idx_num} "
             "(runs 3-STORY in Hinglish -> 4-CHARACTER IMAGE PROMPTS -> skips backgrounds -> 6-ANIMATION PROMPTS verbatim in the saved ChatGPT thread, then compiles visual-prompts.json).\n"
-            "3. Immediately run: python studio.py flow-agent --project PROJECT/plan.json "
-            "(generates Characters then all Scenes in Flow Agent Mode side panel, clicks Download project, and sends scene images to Telegram).\n"
-            "4. Wait for the owner's Telegram gallery Continue before running `studio.py video`, `studio.py tts` (for NARRATOR scenes), and `studio.py edit`."
+            "2. Immediately run: python studio.py flow-agent --project PROJECT/plan.json "
+            "(updates Telegram in-place with \"Generating your images...\" and sends all scene images + Continue buttons).\n"
+            "3. Output ONLY [[SILENT]] once flow-agent finishes and wait for the owner's Telegram gallery Continue before running `studio.py vibes`, `studio.py tts`, and `studio.py edit`."
         )
         return label, prompt
     if kind == "s":
-        label = f"Script received ({provider_label}). Generating a storyboard..."
+        label = "Generating your storyboard..."
         prompt = (
             f"[Fresh generation request {request_id}]\n"
-            f"Owner pasted their OWN SCRIPT below with video generator = {provider_label}. "
-            f"Preserve every line verbatim with studio.py new --source supplied --video-provider {provider} --request-id {request_id}.\n"
+            "Owner pasted their OWN SCRIPT below (Vibes.ai). "
+            f"Preserve every line verbatim with studio.py new --source supplied --video-provider vibes --request-id {request_id}.\n"
             "Do NOT read prompt markdown files first.\n"
-            f"1. Run: python studio.py new --title \"Hindi Folk Horror\" --source supplied --video-provider {provider} --request-id {request_id}\n"
-            "2. Save the owner's exact script into plan.json script_options, run `python runtime/notifications.py stage --project PROJECT/plan.json --name storyboard`, "
-            "then run `python studio.py build-storyboard --project PROJECT/plan.json --source supplied` and `python studio.py flow --project PROJECT/plan.json`.\n"
+            f"1. Run: python studio.py new --title \"Hindi Folk Horror\" --source supplied --video-provider vibes --request-id {request_id}\n"
+            "2. Save the owner's exact script into plan.json script_options, "
+            "run `python studio.py build-storyboard --project PROJECT/plan.json --source supplied` and `python studio.py flow --project PROJECT/plan.json`.\n"
+            "3. Output ONLY [[SILENT]] once images finish.\n"
             f"Original owner script:\n{arg}"
         )
         return label, prompt
@@ -411,7 +361,8 @@ def _build_followup_prompt(
             f"Project: {project_path}\n"
             "Do NOT create a new project with studio.py new and do NOT regenerate Flow images.\n"
             f"1. Run: python studio.py vibes --project {project_path}{mode_flag}\n"
-            f"2. After all scenes succeed, run `python studio.py tts --project {project_path}` then `python studio.py edit --project {project_path}` and deliver the final video."
+            f"2. After all scenes succeed, run `python studio.py tts --project {project_path}` then `python studio.py edit --project {project_path}` and deliver the final video.\n"
+            "3. Output ONLY [[SILENT]] after delivery."
         )
         return label, prompt
     choice = "option-a" if arg == "a" else "option-b"
@@ -425,15 +376,15 @@ def _build_followup_prompt(
         except Exception:
             target_sec = None
     min_scenes, rec_scenes, min_words = _duration_scene_guidance(target_sec)
-    label = f"Selected Option {num}. Generating a storyboard..."
+    label = "Generating your storyboard..."
     prompt = (
         f"[Story option button clicked: {choice}]\n"
         f"{proj_note}"
-        f"The owner picked Option {num} ({choice}). Do NOT read reference markdown files first.\n"
-        "1. Immediately announce storyboard start once: python runtime/notifications.py stage --project PROJECT/plan.json --name storyboard\n"
-        f"2. Run: python studio.py build-storyboard --project PROJECT/plan.json --source {choice} "
+        f"The owner picked Option {num} ({choice}). The Telegram card already says \"Generating your storyboard...\"; do NOT send another storyboard message or read reference markdown files first.\n"
+        f"1. Run: python studio.py build-storyboard --project PROJECT/plan.json --source {choice} "
         f"(builds full {min_scenes}-{rec_scenes} scenes & >= {min_words} Hindi words in parallel, validates, accepts, and compiles visual-prompts.json automatically).\n"
-        "3. Immediately run: python studio.py flow --project PROJECT/plan.json"
+        "2. Immediately run: python studio.py flow --project PROJECT/plan.json\n"
+        "3. Output ONLY [[SILENT]] once images finish."
     )
     return label, prompt
 
@@ -469,7 +420,7 @@ async def handle(adapter, update) -> None:
         parts = str(getattr(query, "data", "")).split(":")
         c.need(len(parts) == 4 and parts[0] == "hi", "Invalid intake button")
         _, token, kind, arg = parts
-        c.need(kind in ("d", "s", "o", "i", "f", "v"), "Unknown intake button")
+        c.need(kind in ("d", "s", "o", "i", "f"), "Unknown intake button")
 
         edit_markup = None
         ctrl_file = c.LOCAL / "run-control.json"
@@ -493,19 +444,14 @@ async def handle(adapter, update) -> None:
                     c.need(matches_start or matches_options_own, "This button has expired; send /new to start fresh")
                     if kind == "d":
                         c.need(arg in {"60", "120", "300", "600"}, "Unsupported duration button")
-                        ctrl["followup_dispatched"] = False
+                        ctrl["followup_dispatched"] = True
+                        ctrl["video_provider"] = "vibes"
                         ctrl["pending_intake_kind"] = "duration"
                         ctrl["pending_duration"] = arg
-                        ctrl["intake_mode"] = f"duration:{arg}:awaiting_provider"
-                        ctrl["provider_message_id"] = msg_id
+                        ctrl["intake_mode"] = f"duration:{arg}"
                         save(ctrl_file, ctrl)
-                        ack_text = f"{int(arg) // 60} min selected — pick video generator"
-                        edit_text = (
-                            f"Duration selected: {int(arg) // 60} min ({arg}s).\n"
-                            "Choose which video generator to use:"
-                        )
-                        edit_markup = provider_keyboard(token)
-                        dispatch_text = ""
+                        ack_text = f"{int(arg) // 60} min selected"
+                        edit_text, dispatch_text = _build_followup_prompt(ctrl["id"], "d", arg)
                     else:
                         ctrl["intake_mode"] = "awaiting_script"
                         if matches_options_own:
@@ -515,53 +461,8 @@ async def handle(adapter, update) -> None:
                             ctrl["intake_token"] = token
                         save(ctrl_file, ctrl)
                         ack_text = "Send your Hindi script next"
-                        edit_text = (
-                            "Own script mode selected.\n"
-                            "Paste or send your Hindi script now (I will keep every line verbatim)."
-                        )
+                        edit_text = "Send or paste your Hindi script now:"
                         dispatch_text = ""
-                elif kind == "v":
-                    c.need(arg in ("vibes", "pavo"), "That video generator option is unavailable")
-                    valid_msgs = {
-                        str(ctrl.get("intake_message_id") or ""),
-                        str(ctrl.get("provider_message_id") or ""),
-                    }
-                    c.need(
-                        ctrl.get("status") == "awaiting_intake"
-                        and ctrl.get("intake_token") == token
-                        and msg_id in valid_msgs
-                        and not ctrl.get("followup_dispatched")
-                        and ctrl.get("pending_intake_kind") in ("duration", "script", "text"),
-                        "This button has expired; send /new to start fresh",
-                    )
-                    ctrl["followup_dispatched"] = True
-                    ctrl["video_provider"] = arg
-                    request_id = ctrl["id"]
-                    pending_kind = ctrl.get("pending_intake_kind")
-                    if pending_kind == "duration":
-                        dur = str(ctrl.get("pending_duration") or "120")
-                        ctrl["intake_mode"] = f"duration:{dur}:{arg}"
-                        save(ctrl_file, ctrl)
-                        edit_text, dispatch_text = _build_followup_prompt(request_id, "d", dur, video_provider=arg)
-                    elif pending_kind == "script":
-                        script_text = str(ctrl.get("pending_supplied_script") or "")
-                        ctrl["intake_mode"] = f"script:{arg}"
-                        save(ctrl_file, ctrl)
-                        edit_text, dispatch_text = _build_followup_prompt(request_id, "s", script_text, video_provider=arg)
-                    else:
-                        reply_text = str(ctrl.get("pending_user_reply") or "")
-                        ctrl["intake_mode"] = f"text:{arg}"
-                        save(ctrl_file, ctrl)
-                        provider_label = "Pavo AI (Agnes Video 2.5 Flash + 2K)" if arg == "pavo" else "Vibes.ai"
-                        edit_text = f"Starting new {provider_label} story generation..."
-                        dispatch_text = (
-                            f"[Fresh generation request {request_id}]\n"
-                            f"Owner replied below with video generator = {provider_label}. "
-                            f"Keep using request id {request_id} with studio.py new --video-provider {arg} --request-id {request_id}. "
-                            "If new story options are needed, use runtime/notifications.py options so clickable Option 1 / Option 2 buttons appear; do not ask extra text questions.\n"
-                            f"Original owner reply: {reply_text}"
-                        )
-                    ack_text = "Pavo AI selected" if arg == "pavo" else "Vibes.ai selected"
                 elif kind == "f":
                     c.need(arg in ("all", "rem"), "Invalid Vibes reset option")
                     c.need(

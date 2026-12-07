@@ -50,10 +50,10 @@ class RunLifecycle(unittest.TestCase):
         self.assertEqual(before,self.old.read_bytes())
 
     def test_intent_distinguishes_fresh_from_resume_negation_and_questions(self):
-        for text in ['start a completely new generation','start a new video','/new','I want to start a new generation',
+        for text in ['start','/start','start automation','start a completely new generation','start a new video','/new','I want to start a new generation',
                      'Start a new video with my script']:
             self.assertEqual('new',lifecycle.intent(text),text)
-        for text in ['continue','regenerate 1, 3',"don't start a new generation",'why does it start a new generation?',
+        for text in ['/start pairing_token_123','continue','regenerate 1, 3',"don't start a new generation",'why does it start a new generation?',
                      'fix the new generation bug','use a new character in this generation']:
             self.assertIsNone(lifecycle.intent(text),text)
 
@@ -64,6 +64,7 @@ class RunLifecycle(unittest.TestCase):
             self.assertTrue(asyncio.run(lifecycle.route(adapter,event)))
             self.assertTrue(asyncio.run(lifecycle.route(adapter,event)))  # Duplicate Telegram update.
         self.assertEqual('/new',adapter.events[0].text)
+        self.assertTrue(getattr(adapter.events[0],'_horror_silent_reset',False))
         self.assertEqual(2,len(adapter.events));self.assertIn('[Fresh generation request',adapter.events[1].text)
         self.assertNotIn('current_project',c.config())
         self.assertEqual('awaiting_intake',c.read(lifecycle.control_file())['status'])
@@ -140,5 +141,8 @@ class RunLifecycle(unittest.TestCase):
         base=Path(os.environ['HERMES_MCP_SOURCE']).parents[1]/'gateway/platforms/base.py'
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp);target=root/'gateway/platforms/base.py';target.parent.mkdir(parents=True);target.write_bytes(base.read_bytes())
-            lifecycle.apply(root);first=target.read_bytes();lifecycle.apply(root)
+            res=lifecycle.apply(root);first=target.read_bytes();lifecycle.apply(root)
             self.assertEqual(first,target.read_bytes());ast.parse(first)
+            text=first.decode('utf-8')
+            self.assertIn('# Horror Studio: suppress internal reset banner and [[SILENT]] replies.',text)
+            self.assertTrue(res['silent_reset_suppression'])

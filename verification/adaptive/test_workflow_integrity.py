@@ -14,6 +14,7 @@ class WorkflowIntegrity(unittest.TestCase):
         configure(config)
         self.assertEqual(0,config['skills']['creation_nudge_interval'])
         self.assertEqual('preserved',config['skills']['other'])
+        self.assertIs(False,config['platforms']['telegram']['gateway_restart_notification'])
 
     def test_owned_name_cannot_be_hidden_in_a_category(self):
         for name,category in [('horror-studio',None),('group/horror-studio',None),('note','horror-studio')]:

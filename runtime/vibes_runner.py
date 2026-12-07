@@ -5205,9 +5205,7 @@ def run_vibes(
             raise
 
         c.touch_session("vibes", url=selectors.VIBES_URL)
-        vid_progress.update(
-            f"Scene animation is complete ({len(plan['scenes'])} / {len(plan['scenes'])} ready). Starting voiceover next."
-        )
+        vid_progress.update("Videos ready.")
 
         result = {
             "project": str(path),

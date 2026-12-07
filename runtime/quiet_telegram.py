@@ -6,11 +6,10 @@ import sys
 
 ROOT=Path(__file__).resolve().parents[1]
 POLICY=('Telegram: work silently during checks, clicks, polling and recoverable retries. '
-        'Send only required user choices, one brief completed-stage update, final delivery, '
-        'or an actionable error with its fix. No tool logs, running commentary or repeated heartbeats. '
-        'Use runtime/notifications.py for deduplicated video/audio milestones and blocking errors. '
-        'The scene gallery already announces image completion; do not announce it twice. '
-        'Keep ordinary replies to one or two short sentences; requested scripts and deliverables are exceptions.')
+        'Send only required user choices, brief status updates via runtime/notifications.py, final delivery, '
+        'or an actionable error with its fix. No tool logs, running commentary, extra confirmation replies, or repeated heartbeats. '
+        'When a Telegram card, gallery, or final video was already sent by a CLI tool or runtime/notifications.py, respond with [[SILENT]] so no duplicate reply is sent. '
+        'Keep ordinary replies to one short sentence; requested scripts and deliverables are exceptions.')
 
 
 def configure(config):
@@ -30,6 +29,8 @@ def configure(config):
     telegram.update(tool_progress='off',interim_assistant_messages=False,
                     long_running_notifications=False,busy_ack_detail=False,
                     streaming=False,show_reasoning=False)
+    tg_platform=section(section(config,'platforms'),'telegram')
+    tg_platform['gateway_restart_notification']=False
     return config
 
 

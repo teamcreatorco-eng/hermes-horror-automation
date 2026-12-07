@@ -23,7 +23,7 @@ On `onboard`, `onboard me`, `onboarding`, `setup`, `onboarding and everything is
      `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py login --detach`
      *(Pass `--count 1 --detach` only if the user explicitly requests single-Chrome mode.)*
    - Check the JSON result (`visible`):
-     - If `visible` is `true`, both Chrome windows are open visibly on the student's desktop. Tell them: **"Both Chrome accounts are open now — please log into all platforms (Browser 1: ChatGPT, Google Flow, Vibes, and Google AI Studio or ElevenLabs; Browser 2: your 2nd Vibes/Pavo account) and confirm you tapped Start on your Telegram bot. Reply `done` once you've signed into both!"**
+     - If `visible` is `true`, both Chrome windows are open visibly on the student's desktop. Tell them: **"Both Chrome accounts are open now — please log into all platforms (Browser 1: ChatGPT, Google Flow, Vibes, and Google AI Studio or ElevenLabs; Browser 2: your 2nd Vibes account) and confirm you tapped Start on your Telegram bot. Reply `done` once you've signed into both!"**
      - If `visible` is `false` (an isolated agent sandbox hid/terminated the Chrome windows — the command automatically cleans up hidden windows so nothing locks the profiles), tell the student clearly and print the exact **quoted full-path** single command for their own terminal:
        - Command Prompt (`cmd.exe`): `cd /d "<REPO_PATH>" && .\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py login --detach`
        - PowerShell: `Set-Location "<REPO_PATH>"; .\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py login --detach`

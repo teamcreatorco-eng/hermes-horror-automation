@@ -744,18 +744,15 @@ def login_targets(
     profile_dir: Path | str | None = None,
     vibes_only: bool = False,
     chatgpt_only: bool = False,
-    pavo_only: bool = False,
 ) -> list[dict]:
-    """Build primary (and optional 2nd Vibes/Pavo) login profile specs without duplicating config logic."""
+    """Build primary (and optional 2nd Vibes) login profile specs without duplicating config logic."""
     if count not in (1, 2):
         raise ValueError("Chrome login count must be 1 or 2.")
     primary = Path(profile_dir or default_profile_dir()).expanduser().resolve()
     primary_is_secondary = primary != default_profile_dir().expanduser().resolve()
-    use_vibes_only = bool(vibes_only or (primary_is_secondary and not chatgpt_only and not pavo_only))
+    use_vibes_only = bool(vibes_only or (primary_is_secondary and not chatgpt_only))
     if urls:
         primary_urls = list(urls)
-    elif pavo_only:
-        primary_urls = [selectors.PAVO_URL]
     elif chatgpt_only:
         primary_urls = [selectors.CHATGPT_URL]
     elif use_vibes_only:
@@ -770,26 +767,19 @@ def login_targets(
             "is_secondary": primary_is_secondary,
             "vibes_only": use_vibes_only,
             "chatgpt_only": bool(chatgpt_only),
-            "pavo_only": bool(pavo_only),
             "window_pos": "40,40",
         }
     ]
     if count == 2 and not primary_is_secondary and not chatgpt_only and not vibes_only:
         secondary = default_secondary_profile_dir().expanduser().resolve()
-        if urls:
-            secondary_urls = list(urls)
-        elif pavo_only:
-            secondary_urls = [selectors.PAVO_URL]
-        else:
-            secondary_urls = [selectors.VIBES_URL]
+        secondary_urls = list(urls) if urls else [selectors.VIBES_URL]
         specs.append(
             {
                 "role": "secondary",
                 "profile": secondary,
                 "urls": secondary_urls,
                 "is_secondary": True,
-                "vibes_only": not (bool(urls) or bool(pavo_only)),
-                "pavo_only": bool(pavo_only),
+                "vibes_only": not bool(urls),
                 "window_pos": "180,90",
             }
         )
@@ -817,7 +807,6 @@ def launch_login_sessions(
     profile_dir: Path | str | None = None,
     vibes_only: bool = False,
     chatgpt_only: bool = False,
-    pavo_only: bool = False,
     detach: bool = False,
 ) -> dict:
     """Open 1 or 2 visible stock Chrome profiles simultaneously (blocking or detached)."""
@@ -827,7 +816,6 @@ def launch_login_sessions(
         profile_dir=profile_dir,
         vibes_only=vibes_only,
         chatgpt_only=chatgpt_only,
-        pavo_only=pavo_only,
     )
     for spec in specs:
         spec["profile"].mkdir(parents=True, exist_ok=True)
@@ -857,15 +845,11 @@ def launch_login_sessions(
                 *spec["urls"],
             ]
             procs.append(subprocess.Popen(cmd, **popen_kwargs))
-        if len(specs) == 2 and specs[0].get("pavo_only"):
-            instructions = "Sign in to Pavo AI (https://app.pavo-ai.work/chat) in both Browser 1 and Browser 2."
-        elif len(specs) == 2:
+        if len(specs) == 2:
             instructions = (
                 "Sign in to ChatGPT (chatgpt.com), Google Flow, Vibes, and Google AI Studio (or ElevenLabs) in Browser 1, "
                 "and your 2nd Vibes account in Browser 2."
             )
-        elif specs[0].get("pavo_only"):
-            instructions = f"Sign in to Pavo AI at {selectors.PAVO_URL}."
         elif specs[0]["vibes_only"]:
             instructions = "Sign in to your secondary Google/Vibes account at https://vibes.ai/."
         elif specs[0].get("chatgpt_only"):
@@ -962,7 +946,6 @@ def finish_login_sessions(
     profile_dir: Path | str | None = None,
     vibes_only: bool = False,
     chatgpt_only: bool = False,
-    pavo_only: bool = False,
 ) -> dict:
     """Gracefully close open login Chrome windows so cookies flush cleanly, then report profiles for config saving."""
     primary = Path(profile_dir or default_profile_dir()).expanduser().resolve()
@@ -975,7 +958,6 @@ def finish_login_sessions(
         profile_dir=profile_dir,
         vibes_only=vibes_only,
         chatgpt_only=chatgpt_only,
-        pavo_only=pavo_only,
     )
     closed_profiles: list[str] = []
     still_open: list[str] = []

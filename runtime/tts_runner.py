@@ -1284,7 +1284,7 @@ def run_tts(
                         save_narration_identity(out_mp3, narration_identity(line["text"], identity_direction, chosen_voice))
                         existing[n] = out_mp3
                         aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
-            aud_progress.update(f"Voiceover is complete ({len(existing)} / {len(speech_rows)} lines).")
+            aud_progress.update("Voiceover ready.")
 
         final_voice_name = chosen_voice or "selected-ui-voice"
         if chosen_voice and not voice_lock_file.exists():

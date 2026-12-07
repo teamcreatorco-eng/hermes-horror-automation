@@ -7,21 +7,22 @@ description: Use for onboarding, ChatGPT-driven prompt authoring, Google Flow Ag
 
 You orchestrate the story plan, deterministic Playwright CLI stages, and Telegram checkpoints. Browser clicking and media downloading are owned by Python Playwright (`studio.py`) using the persistent `.local/chrome-profile` — never micromanage browser refs or invent browser steps.
 
-All commands use the runtime Python `.local/runtime/hermes-agent/venv/Scripts/python.exe` from the repository root (`references/workspace.json`). Never print `.env` or API keys, never run inline `python -c` with unbundled packages (like `numpy`), and never pass short `60s` shell timeouts to stage CLIs (allow `>= 600s` for `studio.py chatgpt-build`/`flow`/`flow-agent`/`video`/`vibes`/`pavo`/`upscale` and `>= 300s` for `studio.py tts`/`edit`).
+All commands use the runtime Python `.local/runtime/hermes-agent/venv/Scripts/python.exe` from the repository root (`references/workspace.json`). Never print `.env` or API keys, never run inline `python -c` with unbundled packages (like `numpy`), and never pass short `60s` shell timeouts to stage CLIs (allow `>= 600s` for `studio.py chatgpt-build`/`flow`/`flow-agent`/`video`/`vibes` and `>= 300s` for `studio.py tts`/`edit`).
 
 ## 1. ChatGPT intake, prompt authoring & approval
 
-1. If the startup intake buttons handled duration + video generator choice (`vibes` or `pavo`), follow that instruction directly without repeating extra questions:
+1. If the startup intake buttons handled duration or own script (always defaulting video generation to `vibes`), follow that instruction directly without repeating extra questions and output ONLY `[[SILENT]]` whenever a CLI tool/card already updated Telegram:
    - **New Story (ChatGPT + Flow Agent Mode, default):**
-     1) Run `python studio.py new --title "Hindi Folk Horror" --source scratch --duration SECONDS --video-provider PROVIDER --workflow chatgpt --request-id ID` (where `PROVIDER` is `vibes` or `pavo`).
+     1) Run `python studio.py new --title "Hindi Folk Horror" --source scratch --duration SECONDS --video-provider vibes --workflow chatgpt --request-id ID`.
      2) Run `python studio.py chatgpt-ideas --project PROJECT/plan.json` (auto-rotates a proven/fresh folk-horror category via Method A, opens `chatgpt.com` in `.local/chrome-profile`, sends `1-idea-generation.txt` for 3 ideas, and sends clickable `Pick Idea 1 / 2 / 3` Telegram buttons automatically).
-     3) Stop silently and wait for the owner's Idea pick!
+     3) Output ONLY `[[SILENT]]` and wait for the owner's Idea pick!
    - **Supplied script (legacy verbatim fallback):**
-     Run `python studio.py new --title "TITLE" --source supplied --video-provider PROVIDER`, save the exact text in `script_options`, run `python runtime/notifications.py stage --project PROJECT/plan.json --name storyboard`, then `python studio.py build-storyboard --project PROJECT/plan.json --source supplied`.
+     Run `python studio.py new --title "TITLE" --source supplied --video-provider vibes`, save the exact text in `script_options`, run `python runtime/notifications.py stage --project PROJECT/plan.json --name storyboard`, then `python studio.py build-storyboard --project PROJECT/plan.json --source supplied`.
    - **Resume (`continue` / `resume`):** NEVER call `studio.py new` when continuing an existing run — always inspect `python studio.py status --project PROJECT/plan.json` and resume the incomplete stage CLI directly.
 2. When the owner picks Idea 1 / 2 / 3 (`idea-1`, `idea-2`, `idea-3`):
-   - Call `python runtime/notifications.py stage --project PROJECT/plan.json --name storyboard`.
+   - The Telegram card already shows `"Generating your storyboard..."`; do NOT send an extra duplicate message.
    - Run `python studio.py chatgpt-build --project PROJECT/plan.json --idea idea-N` (uses `3-story.txt` in `Hinglish` with `Word Count = Duration × 150`, `4-character-image-prompts.txt`, skips Step 5 backgrounds, runs `6-animation-prompts.txt` verbatim in the SAME ChatGPT conversation thread, simplifies every scene prompt cleanly in a fresh ChatGPT chat, and compiles `visual-prompts.json`).
+   - Immediately run `python studio.py flow-agent --project PROJECT/plan.json` and output ONLY `[[SILENT]]`.
 
 ## 2. Deterministic browser & edit stages
 
@@ -29,11 +30,10 @@ Run each stage sequentially without asking per-shot permissions:
 
 1. **Google Flow Agent Mode + Download Project ZIP (`studio.py flow-agent` or `studio.py flow`):**
    `python studio.py flow-agent --project PROJECT/plan.json`
-   - Opens `.local/chrome-profile` on `flow.google.com`, opens or creates the Flow project, switches on **Flow agent** (`Use side panel`), sends Batch 1 (all `@CHAR` character reference prompts in one go), then sends Batch 2 (all Scene still prompts with explicit character consistency & `"rename every single scene as scene 1, scene 2, scene 3..."` instruction), clicks top-right three dots (`More options`) -> **Download project** ZIP, unpacks and imports every scene image, and sends the numbered scene images to Telegram with `Continue` / `Regenerate` buttons.
-2. **Video Animation (`studio.py video` -> routes automatically to Vibes.ai or Pavo AI + 2K Upscale):**
-   `python studio.py video --project PROJECT/plan.json`
-   - When `video_provider == "vibes"`: launches `.local/chrome-profile` and optional `.local/chrome-profile-2` concurrently at `t=0`, submits their first prompts simultaneously, pre-stages next scenes during cooldown, reviews 3 ready takes per batch (`pick_best=True`) with automatic AIMD rate-limit recovery & pre-submit ChatGPT prompt safety sanitization, and downloads best takes directly.
-   - When `video_provider == "pavo"` (or `studio.py pavo --project PROJECT/plan.json`): splits scenes 50/50 across `.local/chrome-profile` and `.local/chrome-profile-2` on `app.pavo-ai.work/chat` (`Video Generation` -> `Agnes Video 2.5 Flash`, `16:9`, `8s`, `720P`), opens both browsers simultaneously (`t=0`) to create their first chats together, then waits `60s` per Chrome before creating each next chat (`New Work`) while a dedicated download worker downloads each completed video immediately, then upscales all clips to `2K (2560x1440)` with `Detail` across multiple tabs in both Chromes at `https://free.upscaler.video/` (`studio.py upscale` can also rerun Stage 2 standalone).
+   - Opens `.local/chrome-profile` on `flow.google.com`, opens or creates the Flow project, switches on **Flow agent** (`Use side panel`), updates Telegram in-place (`"Generating your images..."`), sends Batch 1 (all `@CHAR` character reference prompts in one go), then sends Batch 2 (all Scene still prompts with explicit character consistency & `"rename every single scene as scene 1, scene 2, scene 3..."` instruction), clicks top-right three dots (`More options`) -> **Download project** ZIP, unpacks and imports every scene image, and sends the numbered scene images to Telegram with `Continue` / `Regenerate` buttons.
+2. **Video Animation (`studio.py vibes` / `studio.py video` -> Vibes.ai default):**
+   `python studio.py vibes --project PROJECT/plan.json`
+   - Launches `.local/chrome-profile` and optional `.local/chrome-profile-2` concurrently at `t=0`, submits their first prompts simultaneously, pre-stages next scenes during cooldown, reviews 3 ready takes per batch (`pick_best=True`) with automatic AIMD rate-limit recovery & pre-submit ChatGPT prompt safety sanitization, and downloads best takes directly.
    - Pastes ChatGPT's simplified `ANIMATION + AUDIO PROMPT` for each scene alongside that scene's opening image; keeps native dialogue / lip-sync when a character `@CHAR-*` speaks (`audio_mode="native"`).
 3. **Narrator Voiceover (`studio.py tts`):**
    `python studio.py tts --project PROJECT/plan.json`

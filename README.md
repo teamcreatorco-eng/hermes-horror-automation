@@ -9,7 +9,7 @@ A Windows-native toolkit and Hermes orchestrator for producing Hindi folk-horror
 3. Verify Telegram owner & bot access (or bind via one-click link if `TELEGRAM_ALLOWED_USERS` was left blank):
    `.\.local\runtime\hermes-agent\venv\Scripts\python.exe setup\onboard.py pair`
    `.\.local\runtime\hermes-agent\venv\Scripts\python.exe setup\onboard.py check-telegram`
-4. Sign in across both automatically opened Chrome accounts (**ChatGPT**, **Google Flow**, **Vibes**, and **Google AI Studio / ElevenLabs** in Browser 1, plus your 2nd Vibes/Pavo account in Browser 2):
+4. Sign in across both automatically opened Chrome accounts (**ChatGPT**, **Google Flow**, **Vibes**, and **Google AI Studio / ElevenLabs** in Browser 1, plus your 2nd Vibes account in Browser 2):
    `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py login --detach`
 5. Reply **`done`** (or run `studio.py login --finish`, `runtime/manage.py configure`, `setup/onboard.py check-telegram`, and `studio.py doctor`), then launch **`Start Hermes Agent`** (or `./start.ps1`) and message your bot **start automation**.
 

@@ -13,7 +13,8 @@ def intent(text):
     text=' '.join(str(text).casefold().strip().split()).strip(' .!')
     command=re.fullmatch(r'/(new|stop)(?:@[a-z0-9_]+)?(?:\s+.*)?',text)
     if command:return command[1]
-    if text in {'/new','start automation','start horror automation','new generation','new video','new run',
+    if re.fullmatch(r'/start(?:@[a-z0-9_]+)?',text):return 'new'
+    if text in {'/new','start','start automation','start horror automation','new generation','new video','new run',
                 'make a horror video','make horror video','fresh generation','fresh start','start over','start from scratch'}:return 'new'
     if text in {'/stop','stop','stop generation','stop the generation','stop this generation','stop that generation','stop the current generation','stop automation',
                 'stop the automation','cancel generation','cancel this generation','cancel that generation','cancel the current generation'}:return 'stop'
@@ -128,64 +129,7 @@ async def route(adapter,event):
                 raw_reply = str(event.text)
                 bot_token = creds.get('TELEGRAM_BOT_TOKEN', '').strip()
                 has_tg = bool(bot_token and ':' in bot_token)
-                awaiting_provider = ctrl.get('pending_intake_kind') in ('duration', 'script', 'text') and ctrl.get('intake_mode') != 'awaiting_script'
-
-                if awaiting_provider:
-                    low = raw_reply.casefold()
-                    chosen = 'pavo' if any(tok in low for tok in ('pavo', 'agnes', 'flash', '2k', 'upscal')) else 'vibes'
-                    with lock(c.LOCAL/'run-control-lock'):
-                        ctrl = c.read(file) if file.exists() else {}
-                        still_open = (ctrl.get('status')=='awaiting_intake' and ctrl.get('intake_card_sent') and not ctrl.get('followup_dispatched'))
-                        if still_open:
-                            ctrl['followup_dispatched'] = True
-                            ctrl['video_provider'] = chosen
-                            pkind = ctrl.get('pending_intake_kind')
-                            save(file, ctrl)
-                        else:
-                            pkind = None
-                    if pkind:
-                        intake_callbacks.clear_pending_markup(ctrl.get('intake_message_id'))
-                        intake_callbacks.clear_pending_markup(ctrl.get('provider_message_id'))
-                        if pkind == 'duration':
-                            _, wrapped = intake_callbacks._build_followup_prompt(ctrl['id'], 'd', str(ctrl.get('pending_duration') or '120'), video_provider=chosen)
-                        elif pkind == 'script':
-                            _, wrapped = intake_callbacks._build_followup_prompt(ctrl['id'], 's', str(ctrl.get('pending_supplied_script') or ''), video_provider=chosen)
-                        else:
-                            wrapped = (f'[Fresh generation request {ctrl["id"]}]\n'
-                                       f'Owner replied below with video generator = {chosen}. Keep using request id {ctrl["id"]} with studio.py new --video-provider {chosen} --request-id {ctrl["id"]}. '
-                                       'Original owner reply: ' + str(ctrl.get('pending_user_reply') or raw_reply))
-                        followup = replace(event, text=wrapped)
-                        _forwarded.add(id(followup))
-                        try: await adapter.handle_message(followup)
-                        finally: _forwarded.discard(id(followup))
-                        return True
-
                 is_script=(ctrl.get('intake_mode')=='awaiting_script' or '\n' in raw_reply or len(raw_reply)>120)
-                if has_tg:
-                    prompted = False
-                    with lock(c.LOCAL/'run-control-lock'):
-                        ctrl = c.read(file) if file.exists() else {}
-                        still_open = (ctrl.get('status')=='awaiting_intake' and ctrl.get('intake_card_sent') and not ctrl.get('followup_dispatched'))
-                        if still_open:
-                            if is_script:
-                                ctrl['pending_intake_kind'] = 'script'
-                                ctrl['pending_supplied_script'] = raw_reply
-                            else:
-                                ctrl['pending_intake_kind'] = 'text'
-                                ctrl['pending_user_reply'] = raw_reply
-                            save(file, ctrl)
-                            prompted = True
-                    if prompted:
-                        intake_callbacks.clear_pending_markup(ctrl.get('intake_message_id'))
-                        card_msg = 'Script received. Choose which video generator to use:' if is_script else 'Choose which video generator to use:'
-                        sent_card = None
-                        try:
-                            sent_card = intake_callbacks.send_provider_card(ctrl['id'], card_msg)
-                        except Exception:
-                            sent_card = None
-                        if sent_card:
-                            return True
-
                 pending=False
                 with lock(c.LOCAL/'run-control-lock'):
                     ctrl=c.read(file) if file.exists() else {}
@@ -201,14 +145,13 @@ async def route(adapter,event):
                         pending=True
                 if pending:
                     intake_callbacks.clear_pending_markup(ctrl.get('intake_message_id'))
-                    intake_callbacks.clear_pending_markup(ctrl.get('provider_message_id'))
                     if is_script:
                         if has_tg:
                             try:
                                 from runtime.telegram_api import Telegram
-                                Telegram(bot_token).call('sendMessage',{'chat_id':owner,'text':'Script received. Generating a storyboard via Vibes.ai...'})
+                                Telegram(bot_token).call('sendMessage',{'chat_id':owner,'text':'Generating your storyboard...'})
                             except Exception:pass
-                        _,wrapped=intake_callbacks._build_followup_prompt(ctrl['id'],'s',raw_reply,video_provider='vibes')
+                        _,wrapped=intake_callbacks._build_followup_prompt(ctrl['id'],'s',raw_reply)
                     else:
                         wrapped=(f'[Fresh generation request {ctrl["id"]}]\n'
                                  f'Owner replied below. Keep using request id {ctrl["id"]} with studio.py new --video-provider vibes --request-id {ctrl["id"]}. '
@@ -244,6 +187,9 @@ async def route(adapter,event):
     # Reuse upstream's cancellation/session handoff, rather than steering an
     # existing agent into a new project with its old conversation history.
     native=replace(event,text='/new' if action=='new' else '/stop')
+    if action=='new':
+        try:setattr(native,'_horror_silent_reset',True)
+        except Exception:pass
     _forwarded.add(id(native))
     try:await adapter.handle_message(native)
     finally:_forwarded.discard(id(native))
@@ -262,10 +208,11 @@ async def route(adapter,event):
               'The owner requested a completely new generation. The previous project is preserved and inactive. '
               'Start new-script intake using the original request below. For scratch stories, use the ChatGPT + Flow Agent workflow: '
               'studio.py new --workflow chatgpt, then studio.py chatgpt-ideas --project PROJECT/plan.json (which sends clickable Idea buttons). '
-              'Before building the story/prompts after an idea is chosen, announce "Generating a storyboard..." via runtime/notifications.py stage --project PROJECT/plan.json --name storyboard. '
+              'When an idea is chosen, announce "Generating your storyboard..." via runtime/notifications.py stage --project PROJECT/plan.json --name storyboard, '
+              'then run studio.py chatgpt-build and studio.py flow-agent. '
               'Use a distinct studio project folder and fresh provider projects; do not resume any previous plan, script, queue or gallery. '
               f'When creating the project, pass --request-id {record["id"]} to studio.py new; a superseded request must not activate a project. '
-              'Keep saved browser, voice and intro preferences.\nOriginal owner request: '+event.text)
+              'Keep saved browser, voice and intro preferences; output ONLY [[SILENT]] once Telegram cards or images are sent.\nOriginal owner request: '+event.text)
         followup=replace(event,text=text)
         _forwarded.add(id(followup))
         try:await adapter.handle_message(followup)
@@ -275,6 +222,7 @@ async def route(adapter,event):
 
 def apply(source):
     file=Path(source)/'gateway/platforms/base.py';text=file.read_text(encoding='utf-8')
+    changed=False
     marker='# Horror Studio: fresh generation intent uses native cancellation and a new run fence.'
     if marker not in text:
         start=text.index('    async def handle_message(self, event: MessageEvent) -> None:')
@@ -286,5 +234,24 @@ def apply(source):
             return
 
 '''+old
-        file.write_text(before+body.replace(old,new,1),encoding='utf-8')
-    return {'fresh_generation_routing':True}
+        text=before+body.replace(old,new,1)
+        changed=True
+    silent_marker='# Horror Studio: suppress internal reset banner and [[SILENT]] replies.'
+    if silent_marker not in text:
+        old_cmd='            response = await self._message_handler(event)\n            _text, _eph_ttl = self._unwrap_ephemeral(response)'
+        old_bg='            response = await self._message_handler(event)\n            is_ephemeral_response = isinstance(response, EphemeralReply)'
+        if text.count(old_cmd)==1:
+            guard=('            '+silent_marker+'\n'
+                   "            if getattr(event, '_horror_silent_reset', False) or (isinstance(response, str) and response.strip().startswith('[[SILENT]]')):\n"
+                   '                response = None\n')
+            text=text.replace(old_cmd,'            response = await self._message_handler(event)\n'+guard+'            _text, _eph_ttl = self._unwrap_ephemeral(response)',1)
+            changed=True
+        if text.count(old_bg)==1:
+            guard=('            '+silent_marker+'\n'
+                   "            if getattr(event, '_horror_silent_reset', False) or (isinstance(response, str) and response.strip().startswith('[[SILENT]]')):\n"
+                   '                response = None\n')
+            text=text.replace(old_bg,'            response = await self._message_handler(event)\n'+guard+'            is_ephemeral_response = isinstance(response, EphemeralReply)',1)
+            changed=True
+    if changed:
+        file.write_text(text,encoding='utf-8')
+    return {'fresh_generation_routing':True,'silent_reset_suppression':True}

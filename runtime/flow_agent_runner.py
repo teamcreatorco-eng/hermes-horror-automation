@@ -554,7 +554,7 @@ def run_flow_agent(
 
         char_media: list[dict] = []
         if missing_openings or not chars_ready:
-            progress.update(f"Opening Google Flow Agent Mode ({len(chars)} characters, {len(scenes)} scenes)...")
+            progress.update("Generating your images...")
             with open_session(profile_dir, headless=False, download_dir=dl_dir) as (context, active_dl_dir):
                 page = select_page(context, ("flow.google.com",))
                 context_data = _ensure_flow_project(
@@ -571,7 +571,7 @@ def run_flow_agent(
 
                 # Go #1: Generate all characters at once unless already done on this Flow project
                 if chars and not chars_ready and not context_data.get("flow_agent_chars_done"):
-                    progress.update(f"Flow Agent Batch 1: generating {len(chars)} character sheets...")
+                    progress.update(f"Generating your images (characters 0/{len(chars)})...")
                     char_prompt = cp.build_flow_agent_characters_prompt(chars)
                     char_media = _send_agent_batch_and_wait(
                         page,
@@ -589,9 +589,7 @@ def run_flow_agent(
                     chunk_size = 18
                     chunks = [target_scenes[i : i + chunk_size] for i in range(0, len(target_scenes), chunk_size)] or [target_scenes]
                     for idx, chunk in enumerate(chunks, 1):
-                        progress.update(
-                            f"Flow Agent Batch 2: generating scene images ({len(chunk)} scenes, batch {idx}/{len(chunks)})..."
-                        )
+                        progress.update(f"Generating your images ({len(scenes)} scenes)...")
                         scene_prompt = cp.build_flow_agent_scenes_prompt(
                             chunk,
                             batch_num=idx,
@@ -607,7 +605,6 @@ def run_flow_agent(
                     context_data["flow_agent_scenes_plan_sha"] = current_hash
                     store.save(ctx_file, context_data)
 
-                progress.update("Downloading Flow project archive (Download project)...")
                 zip_path = _click_download_project_zip(page, active_dl_dir, timeout_seconds=180)
         else:
             zip_path = None
@@ -633,7 +630,7 @@ def run_flow_agent(
             )
             _import_agent_assets(path, plan, state, compiled, mapped, project_id, flow_url, char_media)
 
-        progress.update(f"Scene images ready ({len(scenes)} / {len(scenes)} imported from Flow project).")
+        progress.update(f"Generated {len(scenes)} images.")
 
     manifest = gallery.prepare(path, plan, state)
     _, plan, state = c.project(path)

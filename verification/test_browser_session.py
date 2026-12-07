@@ -846,6 +846,15 @@ class BrowserSessionTests(unittest.TestCase):
             cli.main()
         self.assertEqual(1, launch_single.call_args.kwargs["count"])
 
+        # Removed Pavo / Upscaler commands are unavailable in CLI and production_tools.
+        from runtime.production_tools import intercept
+        for dead_cmd in ("pavo", "upscale", "muse"):
+            self.assertIn("error", json.loads(intercept("terminal", {"command": f"python studio.py {dead_cmd} --project projects/story/plan.json"})))
+        with self.assertRaises(SystemExit):
+            cli.parser().parse_args(["pavo"])
+        with self.assertRaises(SystemExit):
+            cli.parser().parse_args(["upscale"])
+
 
 if __name__ == "__main__":
     unittest.main()

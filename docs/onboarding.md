@@ -25,7 +25,7 @@ After cloning the repo, open Codex (or Antigravity / Claude Code) in the reposit
    Your agent opens both Chrome profiles side-by-side automatically via:
    `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py login --detach`
    *(Defaults to `--count 2`; pass `--count 1 --detach` only on low-RAM laptops, or if an agent sandbox hides browser windows, paste `cd /d "<REPO_PATH>" && .\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py login --detach` in Command Prompt / `Set-Location "<REPO_PATH>"; ...` in PowerShell.)*
-   Sign into **ChatGPT** (`https://chatgpt.com/`), **Google Flow** (`https://flow.google.com/`), **Vibes** (`https://vibes.ai/`), and **Google AI Studio** (`https://aistudio.google.com/generate-speech`) or **ElevenLabs** (`https://elevenlabs.io/app/`) — plus **Pavo AI** (`https://app.pavo-ai.work/chat`) if using Pavo — in Browser 1, and your 2nd Vibes/Pavo account in Browser 2.
+   Sign into **ChatGPT** (`https://chatgpt.com/`), **Google Flow** (`https://flow.google.com/`), **Vibes** (`https://vibes.ai/`), and **Google AI Studio** (`https://aistudio.google.com/generate-speech`) or **ElevenLabs** (`https://elevenlabs.io/app/`) in Browser 1, and your 2nd Vibes account in Browser 2.
 6. **Reply `done` to finish everything:**
    Reply **`done`** once you've logged into both accounts. Codex runs:
    - `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py login --finish` (gracefully closes open login Chrome windows so cookies save cleanly and records `.local/config.json`)

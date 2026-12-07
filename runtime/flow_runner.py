@@ -1760,7 +1760,7 @@ def _image_progress_text(char_keys: list[str], bg_keys: list[str], opening_keys:
     total = len(char_keys) + len(bg_keys) + len(opening_keys)
     done = done_c + done_b + done_o
     return (
-        f"Generating images: {done} / {total} done "
+        f"Generating your images: {done} / {total} done "
         f"(Characters {done_c}/{len(char_keys)} · Backgrounds {done_b}/{len(bg_keys)} · Scene stills {done_o}/{len(opening_keys)})"
     )
 
