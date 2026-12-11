@@ -1,36 +1,39 @@
 # Onboarding checklist
 
-This release is native Windows. Keep credentials in `.env` and browser logins in `.local/chrome-profile` (plus optional `.local/chrome-profile-2` for dual-account 2x Vibes speed). Never echo secret values or commit `.env` or `.local/`.
+This release supports native Windows and macOS. Keep credentials in `.env` and browser logins in `.local/chrome-profile` (plus optional `.local/chrome-profile-2` for dual-account 2x Vibes speed). Never echo secret values or commit `.env` or `.local/`.
+
+Runtime Python path (`<VENV_PY>` below):
+- **Windows:** `.\.local\runtime\hermes-agent\venv\Scripts\python.exe`
+- **macOS:** `./.local/runtime/hermes-agent/venv/bin/python`
 
 ## Fast Codex / Student setup
 
 After cloning the repo, open Codex (or Antigravity / Claude Code) in the repository folder and send **`onboard`**. The coding agent handles all setup automatically and gives you only the exact browser/Telegram login steps needed:
 
-1. **Automatic `.env` open & one upfront prompt:** Your agent immediately runs `setup/onboard.py open-env` so `.env` opens on the right side for you (creating it from `.env.example` if needed). Just paste at the top of `.env` and save (`Ctrl+S`):
+1. **Automatic `.env` open & one upfront prompt:** Your agent immediately runs `setup/onboard.py open-env` so `.env` opens on the right side for you (creating it from `.env.example` if needed). Just paste at the top of `.env` and save (`Ctrl+S` on Windows / `Cmd+S` on macOS):
    - **`NVIDIA_API_KEY`** (plus optional `GEMINI_API_KEY` vision fallback)
    - **`TELEGRAM_BOT_TOKEN`** (from `@BotFather`) + your numeric **Allow User ID (`TELEGRAM_ALLOWED_USERS`)** — or leave blank to auto-bind via `setup/onboard.py pair` — and tap **Start** once in your bot chat (`Telegram access`).
    - Also reply with your optional **5–6 second intro video (with audio)** path and/or **channel logo PNG/JPG/WebP** path, or say **`skip`** for either/both.
-2. **Automatic installation (`./onboard.ps1`):** Your agent runs `./onboard.ps1` (if not run yet). This ensures Git, FFmpeg/FFprobe, and Python 3.11–3.13 are installed, clones the pinned Hermes runtime into `.local/runtime/hermes-agent`, installs Python dependencies (`playwright`, `psutil`, `httpx`, `certifi`, `requests`, `pillow`, `pyyaml`, `pywin32`, `python-telegram-bot`, plus Playwright Chromium if Chrome is missing), configures `.local/hermes-home` (NVIDIA model + TLS trust + Git Bash + quiet Telegram + synced `TELEGRAM_ALLOWED_USERS` / `TELEGRAM_HOME_CHANNEL`), initializes `.local/config.json`, creates `.local/chrome-profile`, and adds **`Start Hermes Agent`** to your Desktop.
+2. **Automatic installation (`./onboard.ps1` on Windows or `./onboard.sh` on macOS):** Your agent runs `./onboard.ps1` (Windows) or `./onboard.sh` (macOS, using Homebrew if available). This ensures Git, FFmpeg/FFprobe, and Python 3.11–3.13 are installed, clones the pinned Hermes runtime into `.local/runtime/hermes-agent`, installs Python dependencies (`playwright`, `psutil`, `httpx`, `certifi`, `requests`, `pillow`, `pyyaml`, `python-telegram-bot`, plus `pywin32` on Windows and Playwright Chromium if Chrome is missing), configures `.local/hermes-home` (NVIDIA model + TLS trust + Git Bash on Windows + quiet Telegram + synced `TELEGRAM_ALLOWED_USERS` / `TELEGRAM_HOME_CHANNEL`), initializes `.local/config.json`, creates `.local/chrome-profile`, and adds **`Start Hermes Agent`** to your Desktop (`Start Hermes Agent.lnk` on Windows / `Start Hermes Agent.command` on macOS).
 3. **Optional 5–6s intro & channel logo (both skippable):** If you provided file paths in step 1, your agent runs:
-   - `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py intro --file "PATH_TO_INTRO.mp4"`
-   - `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py logo --file "PATH_TO_LOGO.png"`
+   - `<VENV_PY> studio.py intro --file "PATH_TO_INTRO.mp4"`
+   - `<VENV_PY> studio.py logo --file "PATH_TO_LOGO.png"`
    (Any skipped option keeps `--skip-intro` / `--skip-logo`; you can add, change, or skip either anytime later.)
 4. **Telegram owner binding & access check:**
    - If you already gave your Allow User ID (`TELEGRAM_ALLOWED_USERS`), open your bot in Telegram, tap **Start** once, and run (or let your agent run):
-     `cd /d "<REPO_PATH>" && .\.local\runtime\hermes-agent\venv\Scripts\python.exe setup\onboard.py check-telegram`
-   - If you don't know your numeric user ID, run:
-     `cd /d "<REPO_PATH>" && .\.local\runtime\hermes-agent\venv\Scripts\python.exe setup\onboard.py pair`
-     and tap **Start** on the printed `https://t.me/...` link.
+     - Windows: `cd /d "<REPO_PATH>" && .\.local\runtime\hermes-agent\venv\Scripts\python.exe setup\onboard.py check-telegram`
+     - macOS: `cd "<REPO_PATH>" && ./.local/runtime/hermes-agent/venv/bin/python setup/onboard.py check-telegram`
+   - If you don't know your numeric user ID, run `<VENV_PY> setup/onboard.py pair` and tap **Start** on the printed `https://t.me/...` link.
 5. **Automatically opens BOTH Chrome accounts for login:**
    Your agent opens both Chrome profiles side-by-side automatically via:
-   `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py login --detach`
-   *(Defaults to `--count 2`; pass `--count 1 --detach` only on low-RAM laptops, or if an agent sandbox hides browser windows, paste `cd /d "<REPO_PATH>" && .\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py login --detach` in Command Prompt / `Set-Location "<REPO_PATH>"; ...` in PowerShell.)*
+   `<VENV_PY> studio.py login --detach`
+   *(Defaults to `--count 2`; pass `--count 1 --detach` only on low-RAM laptops, or if an agent sandbox hides browser windows, run that same command inside your own Windows or macOS Terminal.)*
    Sign into **ChatGPT** (`https://chatgpt.com/`), **Google Flow** (`https://flow.google.com/`), **Vibes** (`https://vibes.ai/`), and **Google AI Studio** (`https://aistudio.google.com/generate-speech`) or **ElevenLabs** (`https://elevenlabs.io/app/`) in Browser 1, and your 2nd Vibes account in Browser 2.
 6. **Reply `done` to finish everything:**
-   Reply **`done`** once you've logged into both accounts. Codex runs:
-   - `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py login --finish` (gracefully closes open login Chrome windows so cookies save cleanly and records `.local/config.json`)
-   - `.\.local\runtime\hermes-agent\venv\Scripts\python.exe runtime\manage.py configure`
-   - `.\.local\runtime\hermes-agent\venv\Scripts\python.exe setup\onboard.py check-telegram`
-   - `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py doctor`
+   Reply **`done`** once you've logged into both accounts. Your agent runs:
+   - `<VENV_PY> studio.py login --finish` (gracefully closes open login Chrome windows so cookies save cleanly and records `.local/config.json`)
+   - `<VENV_PY> runtime/manage.py configure`
+   - `<VENV_PY> setup/onboard.py check-telegram`
+   - `<VENV_PY> studio.py doctor`
 7. **Start Hermes visibly:**
-   Double-click **`Start Hermes Agent`** on your Desktop (or run `./start.ps1` in your own PowerShell window — never inside a hidden agent shell so Chrome opens visibly on screen during `flow` `2K` downloads, `vibes`, and `tts`). Message your Telegram bot **`start automation`**.
+   Double-click **`Start Hermes Agent`** on your Desktop (or run `./start.ps1` in PowerShell on Windows / `./start.sh` in Terminal on macOS — never inside a hidden agent shell so Chrome opens visibly on screen during `flow`, `vibes`, and `tts`). Message your Telegram bot **`start automation`**.

@@ -1,4 +1,4 @@
-"""Windows-first, resumable installer for Hermes + deterministic Playwright automation."""
+"""Cross-platform (Windows + macOS), resumable installer for Hermes + deterministic Playwright automation."""
 import argparse
 import json
 import os
@@ -21,34 +21,66 @@ def run(args, cwd=None, env=None):
         raise RuntimeError("Dependency command failed. Resolve its installer message and rerun onboarding.")
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def paths():
     source = LOCAL / "runtime/hermes-agent"
-    return source, source / "venv/Scripts/python.exe", LOCAL / "hermes-home"
+    venv_py = source / ("venv/Scripts/python.exe" if _is_windows() else "venv/bin/python")
+    return source, venv_py, LOCAL / "hermes-home"
+
+
+def _which_tool(name: str) -> str | None:
+    found = shutil.which(name)
+    if not found and not _is_windows():
+        found = shutil.which(name, path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+    return found
 
 
 def prerequisites():
     return {
         "python_supported": (3, 11) <= sys.version_info[:2] < (3, 14),
-        **{tool: bool(shutil.which(tool)) for tool in ["git", "ffmpeg", "ffprobe"]},
+        **{tool: bool(_which_tool(tool)) for tool in ["git", "ffmpeg", "ffprobe"]},
     }
 
 
 def _has_chrome_installed() -> bool:
-    candidates = [
-        Path(os.environ.get("PROGRAMFILES", "")) / "Google/Chrome/Application/chrome.exe",
-        Path(os.environ.get("PROGRAMFILES(X86)", "")) / "Google/Chrome/Application/chrome.exe",
-        Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
-    ]
-    return any(p.is_file() for p in candidates if str(p))
+    if _is_windows():
+        candidates = [
+            Path(os.environ.get("PROGRAMFILES", "")) / "Google/Chrome/Application/chrome.exe",
+            Path(os.environ.get("PROGRAMFILES(X86)", "")) / "Google/Chrome/Application/chrome.exe",
+            Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
+        ]
+        return any(p.is_file() for p in candidates if str(p))
+    if sys.platform == "darwin":
+        candidates = [
+            Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            Path("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+        ]
+        return any(p.is_file() for p in candidates) or bool(shutil.which("google-chrome"))
+    return any(bool(shutil.which(cmd)) for cmd in ("google-chrome", "chromium", "chromium-browser"))
+
+
+def _is_wsl() -> bool:
+    if _is_windows():
+        return False
+    try:
+        rel = os.uname().release.lower()
+        return "microsoft" in rel or "wsl" in rel
+    except Exception:
+        return False
 
 
 def install():
-    if os.name != "nt":
-        raise RuntimeError("This release supports native Windows. Use Windows PowerShell rather than WSL.")
+    if _is_wsl():
+        raise RuntimeError("This release supports native Windows or macOS. Use Windows PowerShell rather than WSL.")
     checks = prerequisites()
     if not all(checks.values()):
         print(json.dumps(checks, indent=2))
-        raise RuntimeError("Missing prerequisite. Run onboard.ps1 to install the missing tools.")
+        launcher = "onboard.ps1" if os.name == "nt" else "./onboard.sh"
+        raise RuntimeError(f"Missing prerequisite. Run {launcher} to install the missing tools.")
     if not (ROOT / ".env").exists() and (ROOT / ".env.example").exists():
         shutil.copy2(ROOT / ".env.example", ROOT / ".env")
     pins = json.loads((ROOT / "versions.json").read_text(encoding="utf-8"))
@@ -88,29 +120,41 @@ def install():
 
     secrets_map = read_env(ROOT / ".env")
     missing = [k for k in ("NVIDIA_API_KEY", "TELEGRAM_BOT_TOKEN") if not secrets_map.get(k)]
+    rerun_hint = "./onboard.ps1" if os.name == "nt" else "./onboard.sh"
     if missing:
         raise RuntimeError(
             "Dependencies installed cleanly, but .env is still missing: "
             + ", ".join(missing)
-            + ". Add them to .env (do not paste keys into chat), then rerun ./onboard.ps1."
+            + f". Add them to .env (do not paste keys into chat), then rerun {rerun_hint}."
         )
 
     run([python, ROOT / "runtime/manage.py", "configure"])
     shortcut = create_desktop_shortcut()
     shortcut_note = f"  Desktop shortcut created: {shortcut}\n" if shortcut else ""
-    py_rel = r".\.local\runtime\hermes-agent\venv\Scripts\python.exe"
+    if os.name == "nt":
+        py_rel = r".\.local\runtime\hermes-agent\venv\Scripts\python.exe"
+        cd_prefix = f'cd /d "{ROOT}" && '
+        pair_cmd = rf"{py_rel} setup\onboard.py pair"
+        chk_cmd = rf"{py_rel} setup\onboard.py check-telegram"
+        start_hint = 'double-click "Start Hermes Agent" on Desktop (or run `./start.ps1` in native PowerShell).'
+    else:
+        py_rel = "./.local/runtime/hermes-agent/venv/bin/python"
+        cd_prefix = f'cd "{ROOT}" && '
+        pair_cmd = f"{py_rel} setup/onboard.py pair"
+        chk_cmd = f"{py_rel} setup/onboard.py check-telegram"
+        start_hint = 'double-click "Start Hermes Agent.command" on Desktop (or run `./start.sh` in Terminal).'
     print(
         "Hermes dependencies and isolated profile installed and configured.\n"
         + shortcut_note
         + "Next steps:\n"
-        + f'  1. Optional 5-6s intro & channel logo: cd /d "{ROOT}" && {py_rel} studio.py intro --file "PATH_TO_INTRO.mp4" && {py_rel} studio.py logo --file "PATH_TO_LOGO.png"\n'
-        + f'  2. Telegram access & Allow User ID:  either set TELEGRAM_ALLOWED_USERS in .env (already configured if set), or run `cd /d "{ROOT}" && {py_rel} setup\\onboard.py pair` — then tap Start in your bot chat and run `{py_rel} setup\\onboard.py check-telegram`\n'
-        + f'  3. Open BOTH Chrome accounts automatically for sign-in (run in your OWN terminal if an agent sandbox hides Chrome):\n'
-        + f'       Both accounts (default): cd /d "{ROOT}" && {py_rel} studio.py login --detach\n'
-        + f'       1 Chrome (low-RAM):      cd /d "{ROOT}" && {py_rel} studio.py login --count 1 --detach\n'
-        + f'  4. After signing in on both browser(s), finish & verify:\n'
-        + f'       cd /d "{ROOT}" && {py_rel} studio.py login --finish && {py_rel} studio.py doctor\n'
-        + '  5. Start gateway visibly: double-click "Start Hermes Agent" on Desktop (or run `./start.ps1` in native PowerShell).'
+        + f'  1. Optional 5-6s intro & channel logo: {cd_prefix}{py_rel} studio.py intro --file "PATH_TO_INTRO.mp4" && {py_rel} studio.py logo --file "PATH_TO_LOGO.png"\n'
+        + f"  2. Telegram access & Allow User ID:  either set TELEGRAM_ALLOWED_USERS in .env (already configured if set), or run `{cd_prefix}{pair_cmd}` — then tap Start in your bot chat and run `{chk_cmd}`\n"
+        + "  3. Open BOTH Chrome accounts automatically for sign-in (run in your OWN terminal if an agent sandbox hides Chrome):\n"
+        + f"       Both accounts (default): {cd_prefix}{py_rel} studio.py login --detach\n"
+        + f"       1 Chrome (low-RAM):      {cd_prefix}{py_rel} studio.py login --count 1 --detach\n"
+        + "  4. After signing in on both browser(s), finish & verify:\n"
+        + f"       {cd_prefix}{py_rel} studio.py login --finish && {py_rel} studio.py doctor\n"
+        + f"  5. Start gateway visibly: {start_hint}"
     )
 
 
@@ -121,7 +165,6 @@ def required_pip_packages(playwright_version, hermes_source=None):
         pkgs.extend(["-e", str(hermes_source)])
     pkgs.extend([
         "python-telegram-bot[webhooks]==22.6",
-        "pywin32==311",
         f"playwright=={playwright_version}",
         "requests",
         "pillow",
@@ -130,17 +173,33 @@ def required_pip_packages(playwright_version, hermes_source=None):
         "httpx",
         "certifi",
     ])
+    if sys.platform == "win32":
+        pkgs.insert(2, "pywin32==311")
     return pkgs
 
 
 def create_desktop_shortcut(desktop_dir=None):
-    """Best-effort Windows Desktop shortcut (`Start Hermes Agent.lnk`) launching `start.ps1` visibly."""
-    import os
-    from pathlib import Path
-    import shutil
-    import subprocess
+    """Best-effort Desktop launcher (`Start Hermes Agent.lnk` on Windows, `.command` on macOS)."""
+    if sys.platform == "darwin" and not _is_windows():
+        desktop = Path(desktop_dir) if desktop_dir is not None else (Path.home() / "Desktop")
+        if not desktop.exists():
+            return None
+        shortcut_path = desktop / "Start Hermes Agent.command"
+        quoted_root = str(ROOT).replace('"', '\\"')
+        script = (
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            f'cd "{quoted_root}"\n'
+            "exec ./start.sh\n"
+        )
+        shortcut_path.write_text(script, encoding="utf-8", newline="\n")
+        try:
+            os.chmod(shortcut_path, 0o755)
+        except OSError:
+            pass
+        return shortcut_path
 
-    if os.name != "nt":
+    if not _is_windows():
         return None
     pwsh = shutil.which("powershell.exe") or shutil.which("powershell")
     if not pwsh:
@@ -291,34 +350,72 @@ def check_telegram():
 
 
 def _detect_env_editor_cmd(env_path: Path) -> tuple[str | None, list[str] | None]:
-    """Choose the active IDE CLI or Notepad command to open .env cleanly beside chat."""
+    """Choose the active IDE CLI or OS text editor command to open .env cleanly beside chat."""
     goto_target = f"{env_path}:2"
     ag_exe_env = os.environ.get("ANTIGRAVITY_AGENTAPI_EXE") or ""
     if os.environ.get("ANTIGRAVITY_AGENT") or ag_exe_env:
         candidates = []
         if ag_exe_env:
             try:
-                candidates.append(Path(ag_exe_env).resolve().parents[2] / "Antigravity.exe")
+                p = Path(ag_exe_env).resolve()
+                if _is_windows():
+                    candidates.append(p.parents[2] / "Antigravity.exe")
+                elif sys.platform == "darwin":
+                    for parent in p.parents:
+                        if parent.suffix == ".app":
+                            candidates.append(parent / "Contents/Resources/app/bin/antigravity")
+                            candidates.append(parent / "Contents/MacOS/Antigravity")
+                            break
             except IndexError:
                 pass
-        local_app = os.environ.get("LOCALAPPDATA") or ""
-        if local_app:
-            candidates.append(Path(local_app) / "Programs/antigravity/Antigravity.exe")
+        if _is_windows():
+            local_app = os.environ.get("LOCALAPPDATA") or ""
+            if local_app:
+                candidates.append(Path(local_app) / "Programs/antigravity/Antigravity.exe")
+        elif sys.platform == "darwin":
+            ag_cli = shutil.which("antigravity")
+            if ag_cli:
+                candidates.append(Path(ag_cli))
+            candidates.extend([
+                Path("/Applications/Antigravity.app/Contents/Resources/app/bin/antigravity"),
+                Path("/Applications/Antigravity.app/Contents/MacOS/Antigravity"),
+                Path.home() / "Applications/Antigravity.app/Contents/Resources/app/bin/antigravity",
+                Path.home() / "Applications/Antigravity.app/Contents/MacOS/Antigravity",
+            ])
         for cand in candidates:
             if cand.is_file():
                 return "antigravity", [str(cand), "--reuse-window", "--goto", goto_target]
     term_prog = (os.environ.get("TERM_PROGRAM") or "").strip().lower()
     if os.environ.get("CURSOR_TRACE_ID") or "cursor" in term_prog:
         cursor_cmd = shutil.which("cursor")
+        if not cursor_cmd and sys.platform == "darwin":
+            mac_cursor = Path("/Applications/Cursor.app/Contents/Resources/app/bin/cursor")
+            if mac_cursor.is_file():
+                cursor_cmd = str(mac_cursor)
         if cursor_cmd:
             return "cursor", [cursor_cmd, "--reuse-window", "--goto", goto_target]
+    mac_app_bins = {
+        "code": Path("/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"),
+        "cursor": Path("/Applications/Cursor.app/Contents/Resources/app/bin/cursor"),
+        "windsurf": Path("/Applications/Windsurf.app/Contents/Resources/app/bin/windsurf"),
+    }
     for name in ("code", "cursor", "windsurf"):
         cli = shutil.which(name)
+        if not cli and sys.platform == "darwin":
+            cand = mac_app_bins[name]
+            if cand.is_file():
+                cli = str(cand)
         if cli:
             return name, [cli, "--reuse-window", "--goto", goto_target]
-    if os.name == "nt":
+    if _is_windows():
         notepad = shutil.which("notepad.exe") or "notepad.exe"
         return "notepad", [notepad, str(env_path)]
+    if sys.platform == "darwin":
+        mac_open = shutil.which("open") or "/usr/bin/open"
+        return "textedit", [mac_open, "-t", str(env_path)]
+    xdg = shutil.which("xdg-open")
+    if xdg:
+        return "xdg-open", [xdg, str(env_path)]
     return None, None
 
 

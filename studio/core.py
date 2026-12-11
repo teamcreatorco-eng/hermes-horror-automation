@@ -64,6 +64,10 @@ def execute(args):
     return r
 
 
+def _is_windows():
+    return os.name == 'nt'
+
+
 def binary(name):
     # Read only the two documented executable settings, never export arbitrary .env values.
     settings = {}
@@ -74,7 +78,10 @@ def binary(name):
                 k, v = line.split('=', 1)
                 settings[k.strip()] = v.strip().strip('"').strip("'")
     key = name.upper() + '_BIN'
-    return os.environ.get(key) or settings.get(key) or shutil.which(name)
+    found = os.environ.get(key) or settings.get(key) or shutil.which(name)
+    if not found and not _is_windows():
+        found = shutil.which(name, path='/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin')
+    return found
 
 
 def probe(file):

@@ -1,4 +1,4 @@
-"""Background Windows entrypoint: pywin32 hooks, TLS, Telegram callbacks, and Playwright readiness."""
+"""Background gateway entrypoint: TLS trust, Telegram callbacks, and Playwright readiness."""
 import json
 import os
 from pathlib import Path
@@ -9,7 +9,10 @@ import sys
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
 venv = Path(os.environ["VIRTUAL_ENV"])
-site.addsitedir(str(venv / "Lib/site-packages"))
+_site_pkg = venv / "Lib/site-packages"
+if os.name != "nt" and not _site_pkg.is_dir() and (venv / "lib").is_dir():
+    _site_pkg = next(iter(sorted((venv / "lib").glob("python*/site-packages"))), _site_pkg)
+site.addsitedir(str(_site_pkg))
 home = Path(os.environ["HERMES_HOME"])
 log = home / "logs/gateway-stdio.log"
 log.parent.mkdir(parents=True, exist_ok=True)
@@ -36,7 +39,8 @@ try:
     import playwright  # noqa: F401
     playwright_ready = True
 except ImportError as exc:
-    raise RuntimeError("Python Playwright is missing in the runtime venv. Rerun onboard.ps1.") from exc
+    rerun = "onboard.ps1" if os.name == "nt" else "onboard.sh"
+    raise RuntimeError(f"Python Playwright is missing in the runtime venv. Rerun {rerun}.") from exc
 
 from runtime.asset_evidence import instruction_status
 from runtime.browser_session import current_desktop_name

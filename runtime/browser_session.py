@@ -180,27 +180,42 @@ def _configure_download_preference(profile: Path, downloads: Path) -> None:
         pass
 
 
+def _cmdline_matches_profile(raw_cmdline, profile: Path) -> bool:
+    """Return True when raw_cmdline specifies --user-data-dir targeting profile (exact or symlink-resolved)."""
+    targets = {str(profile.resolve()).casefold(), str(profile.expanduser().absolute()).casefold()}
+    args = [str(a) for a in (raw_cmdline or [])]
+    for idx, arg in enumerate(args):
+        low = arg.casefold()
+        for tgt in targets:
+            if low in (f"--user-data-dir={tgt}", f'--user-data-dir="{tgt}"'):
+                return True
+        if low == "--user-data-dir" and idx + 1 < len(args):
+            if args[idx + 1].strip('"').casefold() in targets:
+                return True
+    joined = " ".join(args)
+    return any(
+        re.search(rf'--user-data-dir=(?:"{re.escape(tgt)}"|{re.escape(tgt)})(?=\s|$)', joined, re.I)
+        for tgt in targets
+    )
+
+
 def _profile_chrome_processes(profile: Path) -> list[dict]:
     """Return running Chrome processes for this exact profile with browser/debug-port metadata."""
     try:
         import psutil
     except ImportError:
         return []
-    target = str(profile.resolve()).casefold()
-    profile_pat = re.compile(
-        rf'--user-data-dir=(?:"{re.escape(target)}"|{re.escape(target)})(?=\s|$)',
-        re.I,
-    )
     port_pat = re.compile(r"--remote-debugging-port=(\d+)", re.I)
     items: list[dict] = []
     for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
             name = (proc.info.get("name") or "").casefold()
-            if "chrome" not in name:
+            if "chrome" not in name and "chromium" not in name:
                 continue
-            cmdline = " ".join(proc.info.get("cmdline") or [])
-            if not profile_pat.search(cmdline):
+            raw_cmdline = proc.info.get("cmdline") or []
+            if not _cmdline_matches_profile(raw_cmdline, profile):
                 continue
+            cmdline = " ".join(raw_cmdline)
             pm = port_pat.search(cmdline)
             items.append(
                 {
@@ -428,12 +443,35 @@ def _enum_profile_chrome_windows(profile: Path) -> list[int]:
         return []
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _close_profile_windows(profile: Path, timeout: float = 8.0) -> bool:
-    """Politely ask Chrome windows for profile to close (WM_CLOSE or CDP) so cookies flush cleanly."""
+    """Politely ask Chrome windows for profile to close (WM_CLOSE, CDP, or SIGTERM) so cookies flush cleanly."""
     if not _profile_chrome_pids(profile):
         return True
-    if os.name != "nt":
-        return False
+    if not _is_windows():
+        rec_port, _ = _recover_cdp_from_processes(profile)
+        if rec_port:
+            _close_cdp_port(rec_port)
+        try:
+            import psutil
+
+            rows = _profile_chrome_processes(profile)
+            main_pids = [row["pid"] for row in rows if row.get("is_main")] or _profile_chrome_pids(profile)
+            for pid in main_pids:
+                try:
+                    psutil.Process(pid).terminate()
+                except Exception:
+                    pass
+            deadline = time.monotonic() + max(0.5, float(timeout))
+            while time.monotonic() < deadline and _profile_chrome_pids(profile):
+                time.sleep(0.2)
+        except Exception:
+            pass
+        _cleanup_orphan_chrome_helpers(profile, wait_seconds=1.5)
+        return not _profile_chrome_pids(profile)
     try:
         import ctypes
 
@@ -471,12 +509,29 @@ def _surface_profile_window(profile: Path, context=None, *, wait_seconds: float 
         except Exception:
             pass
     hwnds = _enum_profile_chrome_windows(profile)
-    if not hwnds and wait_seconds > 0 and os.name == "nt" and _profile_chrome_pids(profile):
+    if not hwnds and wait_seconds > 0 and _is_windows() and _profile_chrome_pids(profile):
         deadline = time.monotonic() + float(wait_seconds)
         while time.monotonic() < deadline and not hwnds:
             time.sleep(0.15)
             hwnds = _enum_profile_chrome_windows(profile)
-    if not hwnds or os.name != "nt":
+    if not hwnds or not _is_windows():
+        if sys.platform == "darwin" and not _is_windows():
+            main_pids = [row["pid"] for row in _profile_chrome_processes(profile) if row.get("is_main")]
+            for pid in main_pids:
+                try:
+                    subprocess.run(
+                        [
+                            "osascript",
+                            "-e",
+                            f'tell application "System Events" to set frontmost of first process whose unix id is {int(pid)} to true',
+                        ],
+                        capture_output=True,
+                        check=False,
+                        timeout=2,
+                    )
+                    return 1
+                except Exception:
+                    pass
         return 0
     try:
         import ctypes
@@ -689,7 +744,7 @@ def notify_owner_login(message: str) -> bool:
 def _find_installed_chrome() -> str | None:
     """Locate the user's normal installed Google Chrome binary for interactive login."""
     candidates: list[str | Path | None] = []
-    if os.name == "nt":
+    if _is_windows():
         for root in (
             os.environ.get("PROGRAMFILES"),
             os.environ.get("PROGRAMFILES(X86)"),
@@ -699,7 +754,12 @@ def _find_installed_chrome() -> str | None:
                 candidates.append(Path(root) / "Google/Chrome/Application/chrome.exe")
         candidates.extend([shutil.which("chrome"), shutil.which("chrome.exe")])
     elif sys.platform == "darwin":
-        candidates.extend(["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", shutil.which("google-chrome")])
+        candidates.extend([
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            shutil.which("google-chrome"),
+        ])
     else:
         candidates.extend([shutil.which("google-chrome"), shutil.which("chromium"), shutil.which("chromium-browser")])
 
@@ -718,19 +778,14 @@ def _profile_chrome_pids(profile: Path) -> list[int]:
         import psutil
     except ImportError:
         return []
-    target = str(profile.resolve()).casefold()
-    profile_pat = re.compile(
-        rf'--user-data-dir=(?:"{re.escape(target)}"|{re.escape(target)})(?=\s|$)',
-        re.I,
-    )
     pids: list[int] = []
     for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
             name = (proc.info.get("name") or "").casefold()
-            if "chrome" not in name:
+            if "chrome" not in name and "chromium" not in name:
                 continue
-            cmdline = " ".join(proc.info.get("cmdline") or [])
-            if profile_pat.search(cmdline):
+            raw_cmdline = proc.info.get("cmdline") or []
+            if _cmdline_matches_profile(raw_cmdline, profile):
                 pids.append(int(proc.info["pid"]))
         except (psutil.NoSuchProcess, psutil.AccessDenied, TypeError, ValueError):
             continue
@@ -870,7 +925,7 @@ def launch_login_sessions(
                     "count": len(specs),
                     "profiles": [{"role": s["role"], "profile": str(s["profile"]), "urls": s["urls"]} for s in specs],
                     "browser": chrome_exe,
-                    "message": "Agent shell hid or terminated Chrome window; run studio.py login from your own Windows terminal instead.",
+                    "message": "Agent shell hid or terminated Chrome window; run studio.py login from your own terminal instead.",
                 }
             for spec in specs:
                 _surface_profile_window(spec["profile"])

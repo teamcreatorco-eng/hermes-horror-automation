@@ -31,6 +31,28 @@ ALLOWED_PROFILE_ENV = {
 }
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _venv_site_packages(venv: Path) -> Path:
+    win_site = venv / "Lib/site-packages"
+    if _is_windows() or win_site.is_dir():
+        return win_site
+    lib_dir = venv / "lib"
+    if lib_dir.is_dir():
+        matches = sorted(lib_dir.glob("python*/site-packages"))
+        if matches:
+            return matches[0]
+    return win_site
+
+
+def _venv_python(venv: Path, *, windowed: bool = False) -> Path:
+    if _is_windows():
+        return venv / ("Scripts/pythonw.exe" if windowed else "Scripts/python.exe")
+    return venv / "bin/python"
+
+
 def locations():
     source = LOCAL / "runtime/hermes-agent"
     return source, source / "venv", LOCAL / "hermes-home"
@@ -64,6 +86,12 @@ def configure():
     for stale in refs_dir.glob("*.md"):
         stale.unlink(missing_ok=True)
     shutil.copy2(ROOT / "skills/horror-studio/SKILL.md", home / "skills/horror-studio/SKILL.md")
+    for extra_skill_dir in (ROOT / "skills").iterdir():
+        skill_md = extra_skill_dir / "SKILL.md"
+        if extra_skill_dir.is_dir() and extra_skill_dir.name != "horror-studio" and skill_md.is_file():
+            dest_dir = home / "skills" / extra_skill_dir.name
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(skill_md, dest_dir / "SKILL.md")
     write_instruction_manifest(
         ROOT / "skills/horror-studio/SKILL.md",
         home / "skills/horror-studio/SKILL.md",
@@ -118,9 +146,10 @@ def configure():
         write_env(home / ".env", {"HERMES_GIT_BASH_PATH": bash})
     old_path.write_text(yaml.safe_dump(config, sort_keys=False, allow_unicode=True), encoding="utf-8")
 
+    shell_hint = "Native Windows runs Git Bash syntax; invoke" if os.name == "nt" else "Invoke"
     soul = (
         "You orchestrate this user's Hindi folk-horror video pipeline. Read skills/horror-studio/SKILL.md.\n"
-        f"Workspace: {ROOT}. Native Windows runs Git Bash syntax; invoke studio.py through the runtime Python.\n"
+        f"Workspace: {ROOT}. {shell_hint} studio.py through the runtime Python.\n"
         "Never micromanage browser clicks or guess web elements. Browser automation runs deterministically via "
         "python studio.py chatgpt-ideas, python studio.py chatgpt-build, python studio.py flow-agent (or flow), "
         "python studio.py vibes, python studio.py tts, and python studio.py edit "
@@ -146,7 +175,7 @@ def configure():
 
 
 def configure_tls(home):
-    if os.name != "nt":
+    if not _is_windows():
         return None
     import certifi
 
@@ -199,11 +228,34 @@ def profile_env():
         "HTTPS_PROXY",
         "ALL_PROXY",
         "NO_PROXY",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TMPDIR",
+        "TERM",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_RUNTIME_DIR",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "SSH_AUTH_SOCK",
+        "__CF_USER_TEXT_ENCODING",
     }
     inherited = {k: v for k, v in os.environ.items() if k.upper() in keep}
+    if sys.platform == "darwin":
+        path_parts = [p for p in (inherited.get("PATH") or "").split(os.pathsep) if p]
+        for brew_dir in ("/opt/homebrew/bin", "/usr/local/bin"):
+            if Path(brew_dir).is_dir() and brew_dir not in path_parts:
+                path_parts.insert(0, brew_dir)
+        inherited["PATH"] = os.pathsep.join(path_parts)
     values = read_env(home / ".env")
     safe = {k: v for k, v in values.items() if k in ALLOWED_PROFILE_ENV}
-    if os.name == "nt":
+    if _is_windows():
         from runtime.windows_shell import find_git_bash
 
         safe["HERMES_GIT_BASH_PATH"] = find_git_bash(
@@ -229,7 +281,7 @@ def profile_env():
     os.environ.update(safe)
     os.environ["HERMES_HOME"] = str(home)
     os.environ["VIRTUAL_ENV"] = str(venv)
-    os.environ["PYTHONPATH"] = os.pathsep.join([str(source), str(ROOT), str(venv / "Lib/site-packages")])
+    os.environ["PYTHONPATH"] = os.pathsep.join([str(source), str(ROOT), str(_venv_site_packages(venv))])
     os.environ["PYTHONUTF8"] = "1"
     os.environ["HERMES_GATEWAY_DETACHED"] = "1"
     configure_tls(home)
@@ -285,24 +337,24 @@ def health():
 
 
 def start():
-    if os.name != "nt":
-        raise RuntimeError("This release supports native Windows.")
     source, venv, home = profile_env()
     values = read_env(home / ".env")
     if not values.get("TELEGRAM_ALLOWED_USERS", "").isdigit():
         raise RuntimeError("Bind your Telegram owner first: run setup/onboard.py pair with the runtime Python.")
     if importlib.util.find_spec("playwright") is None:
-        raise RuntimeError("Python Playwright is missing in the runtime venv. Rerun ./onboard.ps1.")
+        rerun = "./onboard.ps1" if _is_windows() else "./onboard.sh"
+        raise RuntimeError(f"Python Playwright is missing in the runtime venv. Rerun {rerun}.")
 
     desktop_name, desktop_visible = _desktop_status()
     p = live_process(home)
     if p:
         status = health()
         if status.get("desktop_visible") is False:
+            launcher = ".\\start.ps1" if _is_windows() else "./start.sh"
             raise RuntimeError(
                 f"Existing Hermes gateway (PID {p.pid}) is running on an isolated shell desktop "
                 f"({status.get('gateway_desktop')!r}), where Chrome windows open invisibly. "
-                "Stop it (`manage.py stop`) and start again from your Windows terminal (`.\\start.ps1`) or Desktop shortcut."
+                f"Stop it (`manage.py stop`) and start again from your terminal (`{launcher}`) or Desktop shortcut."
             )
         if status["telegram"] != "connected" or not status["playwright_ready"]:
             raise RuntimeError(
@@ -311,29 +363,41 @@ def start():
         print(json.dumps({"already_running": True, "pid": p.pid, **status}))
         return
 
-    if not desktop_visible and os.environ.get("HERMES_ALLOW_NON_DEFAULT_DESKTOP") != "1":
+    if _is_windows() and not desktop_visible and os.environ.get("HERMES_ALLOW_NON_DEFAULT_DESKTOP") != "1":
         raise RuntimeError(
             f"Cannot start Hermes gateway from isolated shell desktop {desktop_name!r} because Chrome windows would open invisibly. "
             "Run `.\\start.ps1` from your own Windows PowerShell terminal or double-click 'Start Hermes Agent' on the Desktop."
         )
 
-    pythonw = venv / "Scripts/pythonw.exe"
-    if not pythonw.is_file():
-        raise RuntimeError("pythonw is missing. Rerun onboarding to repair the runtime.")
+    runner = _venv_python(venv, windowed=True)
+    if not runner.is_file():
+        raise RuntimeError("Runtime Python executable is missing. Rerun onboarding to repair the runtime.")
     logfile = home / "logs/gateway-stdio.log"
     logfile.parent.mkdir(parents=True, exist_ok=True)
-    flags = 0x00000008 | 0x00000200 | 0x08000000 | 0x01000000
-    si = subprocess.STARTUPINFO()
-    if desktop_name and desktop_name.casefold() == "default":
-        si.lpDesktop = "WinSta0\\Default"
     (home / "runtime-health.json").unlink(missing_ok=True)
     with open(logfile, "ab", buffering=0) as stream:
-        kwargs = dict(cwd=ROOT, env=dict(os.environ), stdin=subprocess.DEVNULL, stdout=stream, stderr=stream, startupinfo=si, close_fds=True)
-        try:
-            child = subprocess.Popen([str(pythonw), str(ROOT / "runtime/gateway_runtime.py")], creationflags=flags, **kwargs)
-        except OSError:
+        if _is_windows():
+            flags = 0x00000008 | 0x00000200 | 0x08000000 | 0x01000000
+            si = subprocess.STARTUPINFO()
+            if desktop_name and desktop_name.casefold() == "default":
+                si.lpDesktop = "WinSta0\\Default"
+            kwargs = dict(cwd=ROOT, env=dict(os.environ), stdin=subprocess.DEVNULL, stdout=stream, stderr=stream, startupinfo=si, close_fds=True)
+            try:
+                child = subprocess.Popen([str(runner), str(ROOT / "runtime/gateway_runtime.py")], creationflags=flags, **kwargs)
+            except OSError:
+                child = subprocess.Popen(
+                    [str(runner), str(ROOT / "runtime/gateway_runtime.py")], creationflags=flags & ~0x01000000, **kwargs
+                )
+        else:
             child = subprocess.Popen(
-                [str(pythonw), str(ROOT / "runtime/gateway_runtime.py")], creationflags=flags & ~0x01000000, **kwargs
+                [str(runner), str(ROOT / "runtime/gateway_runtime.py")],
+                cwd=ROOT,
+                env=dict(os.environ),
+                stdin=subprocess.DEVNULL,
+                stdout=stream,
+                stderr=stream,
+                start_new_session=True,
+                close_fds=True,
             )
     deadline = time.monotonic() + 45
     while time.monotonic() < deadline:

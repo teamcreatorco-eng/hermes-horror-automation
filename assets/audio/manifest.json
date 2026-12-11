@@ -1,0 +1,570 @@
+{
+  "version": 1,
+  "bgm": [
+    {
+      "id": "bgm_dark_drone",
+      "file": "bgm/bgm_dark_drone.ogg",
+      "mood": "dark_dread",
+      "tags": [
+        "dark",
+        "drone",
+        "folk",
+        "village",
+        "well",
+        "kuaan",
+        "night",
+        "cursed",
+        "haunted",
+        "mystery"
+      ],
+      "description": "Deep ominous dark-ambient drone ideal for haunted villages, wells, nights, and creeping dread.",
+      "default_gain_db": -19.0,
+      "source": "OpenGameArt CC0-1.0: Dark Ambient Drone",
+      "duration_seconds": 32.0,
+      "mean_db": -19.9,
+      "max_db": -6.0
+    },
+    {
+      "id": "bgm_lurking_evil",
+      "file": "bgm/bgm_lurking_evil.ogg",
+      "mood": "eerie_stalker",
+      "tags": [
+        "creepy",
+        "stalker",
+        "entity",
+        "ghost",
+        "chudail",
+        "pret",
+        "shadow",
+        "fear",
+        "midnight"
+      ],
+      "description": "Creeping suspense bed with faint heartbeats and eerie distant piano notes for ghost/entity stories.",
+      "default_gain_db": -19.0,
+      "source": "OpenGameArt CC0-1.0: Tsorthan Grove - A lurking evil",
+      "duration_seconds": 32.0,
+      "mean_db": -17.5,
+      "max_db": -1.9
+    },
+    {
+      "id": "bgm_suspense_pulse",
+      "file": "bgm/bgm_suspense_pulse.ogg",
+      "mood": "tense_climax",
+      "tags": [
+        "intense",
+        "panic",
+        "chase",
+        "danger",
+        "urgent",
+        "thriller",
+        "ritual",
+        "tantrik"
+      ],
+      "description": "Driving tense horror pulse for high-stakes suspense, rituals, chases, and frantic escapes.",
+      "default_gain_db": -20.0,
+      "source": "OpenGameArt CC0-1.0: Panic mode",
+      "duration_seconds": 24.0,
+      "mean_db": -19.3,
+      "max_db": -6.4
+    },
+    {
+      "id": "bgm_caverns_dread",
+      "file": "bgm/bgm_caverns_dread.ogg",
+      "mood": "oppressive_space",
+      "tags": [
+        "cave",
+        "haveli",
+        "baori",
+        "stepwell",
+        "basement",
+        "ruins",
+        "forest",
+        "mela",
+        "vast"
+      ],
+      "description": "Heavy foreboding dark pads for abandoned havelis, caves, stepwells, dense forests, and vast dread.",
+      "default_gain_db": -19.5,
+      "source": "OpenGameArt CC0-1.0: Ancient caverns",
+      "duration_seconds": 32.0,
+      "mean_db": -18.3,
+      "max_db": -3.8
+    },
+    {
+      "id": "bgm_sad_mystery",
+      "file": "bgm/bgm_sad_mystery.ogg",
+      "mood": "tragic_haunting",
+      "tags": [
+        "sad",
+        "tragic",
+        "family",
+        "father",
+        "mother",
+        "child",
+        "curse",
+        "memory",
+        "loss"
+      ],
+      "description": "Slow haunting emotional piano for tragic folklore, cursed families, and melancholic ghost stories.",
+      "default_gain_db": -19.5,
+      "source": "OpenGameArt CC0-1.0: DraymaDev - Emotional Piano",
+      "duration_seconds": 30.0,
+      "mean_db": -21.8,
+      "max_db": -3.8
+    }
+  ],
+  "beds": [
+    {
+      "id": "bed_rain_light",
+      "file": "sfx/bed_rain_light.ogg",
+      "tags": [
+        "rain",
+        "drizzle",
+        "shower",
+        "window",
+        "wet",
+        "monsoon",
+        "barish",
+        "boondein"
+      ],
+      "description": "Continuous steady rainfall ambience.",
+      "default_gain_db": -17.0,
+      "source": "OpenGameArt CC0-1.0: Snabisch - Rain (loopable)",
+      "duration_seconds": 24.0,
+      "mean_db": -26.7,
+      "max_db": -7.2
+    },
+    {
+      "id": "bed_rain_storm",
+      "file": "sfx/bed_rain_storm.ogg",
+      "tags": [
+        "heavy rain",
+        "storm",
+        "thunderstorm",
+        "tempest",
+        "downpour",
+        "toofan"
+      ],
+      "description": "Heavy stormy downpour rain ambience.",
+      "default_gain_db": -16.5,
+      "source": "OpenGameArt CC0-1.0: Rain + Long Thunder",
+      "duration_seconds": 18.0,
+      "mean_db": -23.2,
+      "max_db": -3.8
+    },
+    {
+      "id": "bed_night_crickets",
+      "file": "sfx/bed_night_crickets.ogg",
+      "tags": [
+        "night",
+        "crickets",
+        "insects",
+        "village",
+        "gaon",
+        "forest",
+        "jungle",
+        "outdoor",
+        "field",
+        "raat"
+      ],
+      "description": "Quiet rural night insects and distant crickets loop.",
+      "default_gain_db": -18.5,
+      "source": "OpenGameArt CC0-1.0: 2DPIXX - Crickets Ambient Noise",
+      "duration_seconds": 22.0,
+      "mean_db": -28.8,
+      "max_db": -12.7
+    },
+    {
+      "id": "bed_night_wind",
+      "file": "sfx/bed_night_wind.ogg",
+      "tags": [
+        "wind",
+        "breeze",
+        "howling",
+        "hawa",
+        "chill",
+        "mela",
+        "fairground",
+        "mist",
+        "fog"
+      ],
+      "description": "Cold eerie night wind howling softly across open spaces.",
+      "default_gain_db": -19.5,
+      "source": "Wikimedia Commons CC0: Howling wind.ogg",
+      "duration_seconds": 22.0,
+      "mean_db": -23.8,
+      "max_db": -8.7
+    },
+    {
+      "id": "bed_abandoned_room",
+      "file": "sfx/bed_abandoned_room.ogg",
+      "tags": [
+        "room",
+        "corridor",
+        "indoor",
+        "haveli",
+        "locked",
+        "abandoned",
+        "silence",
+        "attic",
+        "cellar"
+      ],
+      "description": "Unsettling hollow indoor room tone for eerie dark rooms and corridors.",
+      "default_gain_db": -20.5,
+      "source": "OpenGameArt CC0-1.0: Abandoned passages",
+      "duration_seconds": 24.0,
+      "mean_db": -22.8,
+      "max_db": -9.0
+    },
+    {
+      "id": "bed_water_drip",
+      "file": "sfx/bed_water_drip.ogg",
+      "tags": [
+        "well",
+        "kuaan",
+        "baori",
+        "stepwell",
+        "drip",
+        "cave",
+        "underground",
+        "damp"
+      ],
+      "description": "Damp echoing water drips inside an old well, cave, or cellar.",
+      "default_gain_db": -17.5,
+      "source": "OpenGameArt CC0-1.0: geekygnome - 100 CC0 SFX #2",
+      "duration_seconds": 6.3,
+      "mean_db": -25.7,
+      "max_db": -11.5
+    },
+    {
+      "id": "bed_fire_crackle",
+      "file": "sfx/bed_fire_crackle.ogg",
+      "tags": [
+        "fire",
+        "lamp",
+        "lantern",
+        "diya",
+        "hearth",
+        "candle",
+        "embers",
+        "bonfire",
+        "aag"
+      ],
+      "description": "Soft crackling wood embers and warm oil-lamp/fire ambience.",
+      "default_gain_db": -19.5,
+      "source": "Wikimedia Commons PD: Fire crackling",
+      "duration_seconds": 16.0,
+      "mean_db": -32.2,
+      "max_db": -2.1
+    }
+  ],
+  "spots": [
+    {
+      "id": "sfx_thunder_crack",
+      "file": "sfx/sfx_thunder_crack.ogg",
+      "tags": [
+        "thunder",
+        "lightning",
+        "storm",
+        "bijli",
+        "kadhak",
+        "sky"
+      ],
+      "description": "Loud sudden thunderclap with rolling distant decay.",
+      "default_gain_db": -8.5,
+      "preferred_at": "start",
+      "source": "OpenGameArt CC0-1.0: Rain + Long Thunder",
+      "duration_seconds": 8.2,
+      "mean_db": -16.0,
+      "max_db": -1.1
+    },
+    {
+      "id": "sfx_door_creak",
+      "file": "sfx/sfx_door_creak.ogg",
+      "tags": [
+        "door",
+        "darwaza",
+        "creak",
+        "latch",
+        "gate",
+        "open",
+        "wooden"
+      ],
+      "description": "Slow unsettling squeak of an old wooden door opening.",
+      "default_gain_db": -10.5,
+      "preferred_at": "early",
+      "source": "Wikimedia Commons PD: leonmire - Squeaky door.ogg",
+      "duration_seconds": 2.63,
+      "mean_db": -23.9,
+      "max_db": -2.2
+    },
+    {
+      "id": "sfx_swing_creak",
+      "file": "sfx/sfx_swing_creak.ogg",
+      "tags": [
+        "swing",
+        "jhoola",
+        "hinge",
+        "rusty",
+        "chain",
+        "metal",
+        "chair"
+      ],
+      "description": "Eerie rhythmic metallic hinge/chain squeak for rusty swings, gates, or hinges.",
+      "default_gain_db": -10.5,
+      "preferred_at": "mid",
+      "source": "Wikimedia Commons PD: Squeaky door hinge.ogg",
+      "duration_seconds": 3.25,
+      "mean_db": -22.3,
+      "max_db": -2.0
+    },
+    {
+      "id": "sfx_door_knock",
+      "file": "sfx/sfx_door_knock.ogg",
+      "tags": [
+        "knock",
+        "dastak",
+        "khatkhat",
+        "tap",
+        "window",
+        "door knock"
+      ],
+      "description": "Tense knocking on solid wood door.",
+      "default_gain_db": -10.0,
+      "preferred_at": "early",
+      "source": "Wikimedia Commons PD: stephan - Knocking on wood",
+      "duration_seconds": 2.4,
+      "mean_db": -28.0,
+      "max_db": -1.4
+    },
+    {
+      "id": "sfx_door_slam",
+      "file": "sfx/sfx_door_slam.ogg",
+      "tags": [
+        "slam",
+        "shut",
+        "bang",
+        "band",
+        "close",
+        "trap"
+      ],
+      "description": "Sharp heavy door slam shutting suddenly.",
+      "default_gain_db": -9.0,
+      "preferred_at": "mid",
+      "source": "OpenGameArt CC0-1.0: aijikl - 100 CC0 SFX",
+      "duration_seconds": 0.51,
+      "mean_db": -24.1,
+      "max_db": -2.2
+    },
+    {
+      "id": "sfx_footsteps_dirt",
+      "file": "sfx/sfx_footsteps_dirt.ogg",
+      "tags": [
+        "footsteps",
+        "walk",
+        "walking",
+        "run",
+        "chase",
+        "path",
+        "forest",
+        "gravel",
+        "qadam",
+        "bhaga"
+      ],
+      "description": "Slow deliberate footsteps on dirt/gravel path.",
+      "default_gain_db": -11.5,
+      "preferred_at": "start",
+      "source": "OpenGameArt CC0-1.0: geekygnome - 100 CC0 SFX #2",
+      "duration_seconds": 2.17,
+      "mean_db": -24.7,
+      "max_db": -2.0
+    },
+    {
+      "id": "sfx_footsteps_wood",
+      "file": "sfx/sfx_footsteps_wood.ogg",
+      "tags": [
+        "floor",
+        "stairs",
+        "seedhi",
+        "inside",
+        "wood",
+        "creeping",
+        "corridor",
+        "hallway"
+      ],
+      "description": "Quiet cautious footsteps on wooden floor or stairs.",
+      "default_gain_db": -11.5,
+      "preferred_at": "start",
+      "source": "OpenGameArt CC0-1.0: geekygnome - 100 CC0 SFX #2",
+      "duration_seconds": 1.97,
+      "mean_db": -20.0,
+      "max_db": -2.6
+    },
+    {
+      "id": "sfx_heartbeat",
+      "file": "sfx/sfx_heartbeat.ogg",
+      "tags": [
+        "heartbeat",
+        "dhadkan",
+        "fear",
+        "panic",
+        "nervous",
+        "tense",
+        "breath",
+        "close"
+      ],
+      "description": "Deep reverberant accelerating heartbeat under dread.",
+      "default_gain_db": -9.5,
+      "preferred_at": "mid",
+      "source": "OpenGameArt CC0-1.0: estevinho - Heartbeat sounds",
+      "duration_seconds": 3.28,
+      "mean_db": -16.7,
+      "max_db": -1.4
+    },
+    {
+      "id": "sfx_bell_eerie",
+      "file": "sfx/sfx_bell_eerie.ogg",
+      "tags": [
+        "bell",
+        "temple",
+        "mandir",
+        "ghanti",
+        "midnight",
+        "clock",
+        "toll",
+        "chime",
+        "ritual"
+      ],
+      "description": "Low resonant eerie bell / temple gong toll fading into shadow.",
+      "default_gain_db": -10.5,
+      "preferred_at": "start",
+      "source": "OpenGameArt CC0-1.0: aijikl - 100 CC0 SFX (gong)",
+      "duration_seconds": 1.86,
+      "mean_db": -21.5,
+      "max_db": -1.9
+    },
+    {
+      "id": "sfx_glass_break",
+      "file": "sfx/sfx_glass_break.ogg",
+      "tags": [
+        "glass",
+        "mirror",
+        "sheesha",
+        "break",
+        "shatter",
+        "lamp",
+        "crash"
+      ],
+      "description": "Sudden sharp glass/mirror shatter.",
+      "default_gain_db": -10.0,
+      "preferred_at": "mid",
+      "source": "OpenGameArt CC0-1.0: aijikl - 100 CC0 SFX",
+      "duration_seconds": 0.39,
+      "mean_db": -21.5,
+      "max_db": -1.7
+    },
+    {
+      "id": "sfx_water_splash",
+      "file": "sfx/sfx_water_splash.ogg",
+      "tags": [
+        "splash",
+        "water",
+        "well",
+        "pond",
+        "puddle",
+        "drown",
+        "paani"
+      ],
+      "description": "Sudden heavy splash in water or dark well.",
+      "default_gain_db": -10.5,
+      "preferred_at": "mid",
+      "source": "OpenGameArt CC0-1.0: aijikl - 100 CC0 SFX",
+      "duration_seconds": 0.74,
+      "mean_db": -23.0,
+      "max_db": -1.3
+    },
+    {
+      "id": "sfx_ghost_whoosh",
+      "file": "sfx/sfx_ghost_whoosh.ogg",
+      "tags": [
+        "ghost",
+        "spirit",
+        "whisper",
+        "shadow",
+        "parchhai",
+        "vanish",
+        "appear",
+        "whoosh",
+        "behind"
+      ],
+      "description": "Cold spectral air sweep as a shadow or ghost passes nearby.",
+      "default_gain_db": -11.0,
+      "preferred_at": "early",
+      "source": "OpenGameArt CC0-1.0: geekygnome - 100 CC0 SFX #2",
+      "duration_seconds": 2.65,
+      "mean_db": -25.6,
+      "max_db": -9.2
+    },
+    {
+      "id": "sfx_suspense_riser",
+      "file": "sfx/sfx_suspense_riser.ogg",
+      "tags": [
+        "riser",
+        "buildup",
+        "suspense",
+        "reveal",
+        "before_twist",
+        "turn around",
+        "approaching"
+      ],
+      "description": "3-second swelling tension riser ending cleanly right before a shock cut or reveal.",
+      "default_gain_db": -10.5,
+      "preferred_at": "pre_next",
+      "source": "Original CC0 procedural synth (Python + FFmpeg)",
+      "duration_seconds": 3.04,
+      "mean_db": -18.7,
+      "max_db": -2.5
+    },
+    {
+      "id": "sfx_horror_boom",
+      "file": "sfx/sfx_horror_boom.ogg",
+      "tags": [
+        "boom",
+        "impact",
+        "reveal",
+        "shock",
+        "twist",
+        "climax",
+        "final",
+        "sudden"
+      ],
+      "description": "Deep cinematic sub-bass impact boom for major reveals, title drops, and twist endings.",
+      "default_gain_db": -7.5,
+      "preferred_at": "start",
+      "source": "Original CC0 sub-bass synth + 100 CC0 SFX hit_01",
+      "duration_seconds": 2.91,
+      "mean_db": -16.3,
+      "max_db": -1.5
+    },
+    {
+      "id": "sfx_horror_sting",
+      "file": "sfx/sfx_horror_sting.ogg",
+      "tags": [
+        "sting",
+        "scare",
+        "jumpscare",
+        "apparition",
+        "face",
+        "monster",
+        "horrified",
+        "behind"
+      ],
+      "description": "Sharp dissonant horror scare sting for sudden apparitions or terrifying turns.",
+      "default_gain_db": -8.5,
+      "preferred_at": "early",
+      "source": "OpenGameArt CC0-1.0: Dark Ambiences + gong",
+      "duration_seconds": 1.9,
+      "mean_db": -15.3,
+      "max_db": -1.6
+    }
+  ]
+}

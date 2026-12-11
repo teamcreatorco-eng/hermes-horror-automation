@@ -17,6 +17,8 @@ def parser():
     setup = sub.add_parser('setup'); setup.add_argument('--install-tools', action='store_true'); setup.add_argument('--skip-intro', action='store_true'); setup.add_argument('--skip-logo', action='store_true')
     intro = sub.add_parser('intro'); intro.add_argument('--file', required=True)
     logo = sub.add_parser('logo'); logo.add_argument('--file', required=True)
+    bgm = sub.add_parser('bgm'); bgm.add_argument('--file'); bgm.add_argument('--mood'); bgm.add_argument('--gain-db', type=float); bgm.add_argument('--sfx-gain-db', type=float); bgm.add_argument('--auto', action='store_true'); bgm.add_argument('--skip', action='store_true'); bgm.add_argument('--list', action='store_true')
+    ov = sub.add_parser('openverse-search'); ov.add_argument('--q', required=True); ov.add_argument('--kind', choices=('spot', 'bed', 'bgm'), default='spot'); ov.add_argument('--download', action='store_true')
     browser = sub.add_parser('browser-check'); browser.add_argument('--service', choices=c.DOMAINS, required=True); browser.add_argument('--url', required=True); browser.add_argument('--evidence', required=True)
     voices = sub.add_parser('voices'); voices.add_argument('--import-file')
     sub.add_parser('onboarding-status')
@@ -63,6 +65,9 @@ def parser():
         if name == 'edit':
             sp.add_argument('--full-scenes', action='store_true', help='Keep full Vibes clip lengths without trimming trailing pauses')
             sp.add_argument('--min-trim-excess', type=float, default=0.10, help='Minimum seconds of excess trailing silence required before trimming a video clip (default: 0.10s)')
+            sp.add_argument('--no-music', action='store_true', help='Disable background music bed for this render')
+            sp.add_argument('--no-sfx', action='store_true', help='Disable ambient beds and situational SFX for this render')
+            sp.add_argument('--sfx-gain-db', type=float, help='Situational SFX and ambient bed gain in dB (default: -8.0)')
         if name in ('status', 'validate', 'preflight'):
             sp.add_argument('--json', action='store_true', help=argparse.SUPPRESS)
         if name == 'accept-script': sp.add_argument('--source', choices=('supplied','option-a','option-b','idea-1','idea-2','idea-3'), required=True)
@@ -228,6 +233,8 @@ def doctor():
         'skip_intro': prefs.get('skip_intro'),
         'logo_configured': bool(cfg.get('logo')),
         'skip_logo': prefs.get('skip_logo'),
+        'bgm_mode': 'skipped' if prefs.get('skip_bgm') else (cfg.get('bgm', {}).get('id') or prefs.get('bgm_id') or 'auto'),
+        'sfx_gain_db': prefs.get('sfx_gain_db', -8.0),
         'hermes_configured': (c.LOCAL / 'hermes-home/config.yaml').is_file(),
         'onboarding_blockers': c.onboarding_errors(),
         'required_keys': ['NVIDIA_API_KEY', 'TELEGRAM_BOT_TOKEN'],
@@ -256,8 +263,10 @@ def main():
                     if platform.system() == 'Windows' and shutil.which('winget'):
                         # No silent agreement acceptance or elevation flags.
                         c.execute(['winget', 'install', '--id', 'Gyan.FFmpeg', '--exact', '--source', 'winget'])
-                    elif platform.system() == 'Darwin' and shutil.which('brew'):
-                        c.execute(['brew', 'install', 'ffmpeg'])
+                    elif platform.system() == 'Darwin':
+                        brew = shutil.which('brew') or shutil.which('brew', path='/opt/homebrew/bin:/usr/local/bin')
+                        if brew:
+                            c.execute([brew, 'install', 'ffmpeg'])
                     else:
                         print('Install FFmpeg/FFprobe through your official OS package manager, then run doctor.', file=sys.stderr)
             result = doctor(); emit(result)
@@ -284,6 +293,78 @@ def main():
             cfg = c.config(); cfg['logo'] = {'file': out.relative_to(c.LOCAL).as_posix(), 'sha256': c.digest(out), 'width': w, 'height': h}
             cfg.setdefault('preferences', {})['skip_logo'] = False
             c.save(c.LOCAL/'config.json', cfg); emit(cfg['logo']); return
+        if command == 'bgm':
+            from runtime.audio_director import AUDIO_EXTENSIONS, MAX_BGM_GAIN_DB, MIN_BGM_GAIN_DB, load_catalog, resolve_sfx_gain_db
+
+            cat = load_catalog()
+            cfg = c.config()
+            prefs = cfg.setdefault('preferences', {})
+            if args.list:
+                emit({
+                    'active': {
+                        'skip_bgm': bool(prefs.get('skip_bgm')),
+                        'pinned_file': cfg.get('bgm'),
+                        'pinned_mood': prefs.get('bgm_id'),
+                        'sfx_gain_db': resolve_sfx_gain_db(None, cfg),
+                    },
+                    'bgm': [{'id': b['id'], 'mood': b.get('mood'), 'description': b.get('description')} for b in cat.get('bgm', [])],
+                    'beds': [b['id'] for b in cat.get('beds', [])],
+                    'spots': [s['id'] for s in cat.get('spots', [])],
+                }); return
+            if args.sfx_gain_db is not None:
+                prefs['sfx_gain_db'] = resolve_sfx_gain_db(args.sfx_gain_db, cfg)
+            if args.skip:
+                prefs['skip_bgm'] = True
+            elif args.auto:
+                cfg.pop('bgm', None)
+                prefs.pop('bgm_id', None)
+                prefs['skip_bgm'] = False
+            elif args.mood:
+                valid = {b['id']: b for b in cat.get('bgm', [])}
+                c.need(args.mood in valid, f"Unknown BGM mood ID: {args.mood}. Run `studio.py bgm --list`.")
+                cfg.pop('bgm', None)
+                prefs['bgm_id'] = args.mood
+                prefs['skip_bgm'] = False
+            elif args.file:
+                src = Path(args.file).expanduser().resolve()
+                c.need(src.suffix.lower() in AUDIO_EXTENSIONS, f'BGM must be one of {AUDIO_EXTENSIONS}')
+                _, _, dur = c.media(src, 'audio')
+                c.need(dur >= 1.0, 'BGM audio file must be at least 1 second long')
+                out = c.LOCAL / 'bgm' / f'bgm-{c.digest(src)[:12]}{src.suffix.lower()}'
+                out.parent.mkdir(parents=True, exist_ok=True)
+                if not out.exists(): shutil.copy2(src, out)
+                gain = -19.0 if args.gain_db is None else max(MIN_BGM_GAIN_DB, min(MAX_BGM_GAIN_DB, float(args.gain_db)))
+                cfg['bgm'] = {'id': f'custom_{src.stem}', 'file': out.relative_to(c.LOCAL).as_posix(), 'sha256': c.digest(out), 'gain_db': gain}
+                prefs.pop('bgm_id', None)
+                prefs['skip_bgm'] = False
+            c.save(c.LOCAL / 'config.json', cfg)
+            emit({'bgm': cfg.get('bgm'), 'bgm_id': prefs.get('bgm_id'), 'skip_bgm': bool(prefs.get('skip_bgm')), 'sfx_gain_db': resolve_sfx_gain_db(None, cfg)}); return
+        if command == 'openverse-search':
+            from runtime.openverse_audio import fetch_and_prepare_openverse_asset, search_openverse_audio
+
+            if args.download:
+                hit = fetch_and_prepare_openverse_asset(args.q, kind=args.kind)
+                emit({'query': args.q, 'kind': args.kind, 'downloaded': hit})
+            else:
+                rows = search_openverse_audio(args.q, kind=args.kind, page_size=8)
+                emit({
+                    'query': args.q,
+                    'kind': args.kind,
+                    'count': len(rows),
+                    'results': [
+                        {
+                            'id': r.get('id'),
+                            'title': r.get('title'),
+                            'source': r.get('source'),
+                            'license': r.get('license'),
+                            'duration_sec': round(float(r.get('duration') or 0) / 1000.0, 2),
+                            'url': r.get('url'),
+                            'attribution': r.get('foreign_landing_url'),
+                        }
+                        for r in rows[:6]
+                    ],
+                })
+            return
         if command == 'browser-check':
             c.valid_url(args.url, args.service); c.text(args.evidence, 'browser evidence')
             cfg = c.config(); cfg.setdefault('browser', {})[args.service] = {'url': args.url, 'evidence': args.evidence, 'observed_at': c.now()}
@@ -601,7 +682,16 @@ def main():
             c.ready(path, plan, state)
             if command == 'ready': emit({'ready': True, 'scenes': len(plan['scenes'])}); return
             from .editor import render
-            emit(render(path, plan, state, keep_full_scenes=bool(args.full_scenes), min_trim_excess=args.min_trim_excess)); return
+            emit(render(
+                path,
+                plan,
+                state,
+                keep_full_scenes=bool(args.full_scenes),
+                min_trim_excess=args.min_trim_excess,
+                add_music=False if args.no_music else None,
+                add_sfx=False if args.no_sfx else None,
+                sfx_gain_db=args.sfx_gain_db,
+            )); return
         c.update(path, state); emit({'recorded': command, 'project': str(path)})
     except (RuntimeError, ValueError, KeyError, TypeError, OSError, json.JSONDecodeError) as error:
         print(f'ERROR: {error}', file=sys.stderr)

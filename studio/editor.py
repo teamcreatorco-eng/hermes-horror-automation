@@ -369,7 +369,7 @@ def concat_file(file, entries):
     file.write_text('ffconcat version 1.0\n' + ''.join(f"file '{quote(p)}'\nduration {d:.12f}\n" for p, d in entries), encoding='utf-8')
 
 
-def render(path, plan, state, *, trim_to_speech: bool = True, keep_full_scenes: bool = False, min_trim_excess: float = 0.10):
+def render(path, plan, state, *, trim_to_speech: bool = True, keep_full_scenes: bool = False, min_trim_excess: float = 0.10, add_music: bool | None = None, add_sfx: bool | None = None, sfx_gain_db: float | None = None):
     c.ready(path, plan, state)
     try:
         from runtime.notifications import stage_notice
@@ -396,7 +396,7 @@ def render(path, plan, state, *, trim_to_speech: bool = True, keep_full_scenes: 
     c.need(all(d > 0 for d in durations), 'A selected source has no decoded frames')
     cfg = c.config()
     intro_length, intro_actual = 0.0, 0
-    intro_pictures, audio_files, records = [], [], []
+    intro_pictures, intro_audio_entries, story_audio_entries, records = [], [], [], []
     if cfg.get('preferences', {}).get('skip_intro') is not True:
         intro_file = c.LOCAL / cfg['intro']['file']
         intro_video = work / 'intro.mp4'
@@ -411,7 +411,7 @@ def render(path, plan, state, *, trim_to_speech: bool = True, keep_full_scenes: 
         intro_wav = work / 'intro.wav'
         ff(['-v', 'error', '-i', intro_file, '-vn', '-af', f'aresample=48000,apad,atrim=end_sample={round(intro_length*48000)}', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le', intro_wav])
         intro_pictures.append((intro_video, intro_length))
-        audio_files.append((intro_wav, intro_length))
+        intro_audio_entries.append((intro_wav, intro_length))
         intro_actual = len(frame_hashes(intro_video))
     used_sources = list(sources)
     used_durations = list(durations)
@@ -483,7 +483,7 @@ def render(path, plan, state, *, trim_to_speech: bool = True, keep_full_scenes: 
                 keep_full_scenes,
                 min_trim_excess,
             )
-            audio_files.append((blk_out, block_used_dur))
+            story_audio_entries.append((blk_out, block_used_dur))
             for g_idx, g_audit in zip(group_idxs, audits):
                 processed_indices.add(g_idx)
                 used_durations[g_idx] = g_audit['output_seconds']
@@ -535,7 +535,7 @@ def render(path, plan, state, *, trim_to_speech: bool = True, keep_full_scenes: 
             if kept_frames is not None and kept_frames < len(original_hashes[idx]):
                 trim_jobs.append((idx, src, work / f'scene-{n:03}-trim.mp4', kept_frames))
         used_durations[idx] = used_dur
-        audio_files.append((wav, used_dur)); records.append({'scene': n, 'source': str(src), 'duration': used_dur, **audit})
+        story_audio_entries.append((wav, used_dur)); records.append({'scene': n, 'source': str(src), 'duration': used_dur, **audit})
     if trim_jobs:
         with ThreadPoolExecutor(max_workers=min(4, len(trim_jobs))) as pool:
             futs = {pool.submit(_trim_scene_clip, src, dest, kf, fps, enc_args, sig): idx for idx, src, dest, kf in trim_jobs}
@@ -544,6 +544,55 @@ def render(path, plan, state, *, trim_to_speech: bool = True, keep_full_scenes: 
                 used_sources[idx] = dest
                 used_durations[idx] = trim_dur
                 used_hashes[idx] = trim_hashes
+    story_dur = sum(used_durations)
+    prefs = cfg.get('preferences') or {}
+    want_music = (prefs.get('skip_bgm') is not True) if add_music is None else bool(add_music)
+    want_sfx = (prefs.get('skip_sfx') is not True) if add_sfx is None else bool(add_sfx)
+    soundtrack_summary = {'applied': False, 'music': False, 'beds': 0, 'spots': 0}
+    mix_plan_path = None
+    audio_files = list(intro_audio_entries)
+    if (want_music or want_sfx) and story_audio_entries:
+        from runtime.audio_director import design_soundtrack, load_catalog, mix_story_soundtrack
+
+        catalog = load_catalog()
+        if catalog.get('bgm') or catalog.get('beds') or catalog.get('spots') or isinstance(cfg.get('bgm'), dict):
+            if len(story_audio_entries) == 1:
+                story_voice_src = story_audio_entries[0][0]
+            else:
+                story_list = work / 'story-voice.ffconcat'
+                concat_file(story_list, story_audio_entries)
+                story_voice_src = work / 'story-voice.wav'
+                ff([
+                    '-v', 'error', '-f', 'concat', '-safe', '0', '-i', story_list,
+                    '-af', f'aresample=48000,aformat=channel_layouts=stereo,apad,atrim=end_sample={round(story_dur * 48000)}',
+                    '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le', story_voice_src,
+                ])
+            design = design_soundtrack(
+                plan,
+                scene_durations=list(used_durations),
+                cfg=cfg,
+                catalog=catalog,
+                sfx_gain_db=sfx_gain_db,
+                ff_fn=ff,
+            )
+            mix_plan_path = work / 'audio-mix-plan.json'
+            c.save(mix_plan_path, design)
+            story_mixed = work / 'story-mixed.wav'
+            soundtrack_summary = mix_story_soundtrack(
+                ff,
+                story_voice_src,
+                story_mixed,
+                design,
+                story_duration=story_dur,
+                add_music=want_music,
+                add_sfx=want_sfx,
+            )
+            audio_files.append((story_mixed, story_dur))
+        else:
+            audio_files.extend(story_audio_entries)
+    else:
+        audio_files.extend(story_audio_entries)
+
     picture_list, audio_list = work/'picture.ffconcat', work/'speech.ffconcat'
     concat_file(picture_list, intro_pictures + list(zip(used_sources, used_durations)))
     concat_file(audio_list, audio_files)
@@ -594,7 +643,9 @@ def render(path, plan, state, *, trim_to_speech: bool = True, keep_full_scenes: 
               'intro_seconds': intro_length, 'logo': logo_report, 'story_frames': len(expected), 'source_story_frames_identical': (not trim_jobs and not logo_report),
               'dead_tail_trimmed_seconds': trimmed_dead_total,
               'native_frame_rate': str(fps), 'inserted_story_holds': 0, 'captions': False, 'title': False,
-              'added_music': False, 'speech_only': 'Required; native tracks attested by listening reviewer, not machine-isolated', 'scenes': records,
+              'added_music': bool(soundtrack_summary.get('music')), 'added_sfx': bool(soundtrack_summary.get('beds') or soundtrack_summary.get('spots')),
+              'sfx_gain_db': soundtrack_summary.get('sfx_gain_db'), 'soundtrack': soundtrack_summary, 'audio_mix_plan': str(mix_plan_path) if mix_plan_path else None,
+              'speech_only': 'Required; native tracks attested by listening reviewer, not machine-isolated', 'scenes': records,
               'limitations': ['Visual and speech reviews are agent/user observations, not a perfection guarantee.', 'Silence detection does not independently verify spoken words or pronunciation.', 'Native character tracks are preserved whole after explicit listening review for unwanted background audio.']}
     c.save(work/'edit-report.json', report)
     delivery = {'video_path': str(final), 'sha256': c.digest(final), 'status': 'awaiting_review', 'duration_seconds': verified_duration,

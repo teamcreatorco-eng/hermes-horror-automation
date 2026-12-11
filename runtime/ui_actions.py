@@ -86,14 +86,14 @@ def fill_control(
         try:
             loc.fill(text, timeout=timeout_ms)
         except Exception:
-            page.keyboard.press("Control+A")
+            page.keyboard.press("ControlOrMeta+A")
             page.keyboard.press("Backspace")
             page.keyboard.insert_text(text)
         observed = read_locator_text(loc)
         if verify and not editor_text_matches(text, observed):
             # Retry once with keyboard select-all + insert_text for React/contenteditable fields.
             loc.click(timeout=timeout_ms)
-            page.keyboard.press("Control+A")
+            page.keyboard.press("ControlOrMeta+A")
             page.keyboard.press("Backspace")
             page.keyboard.insert_text(text)
             observed = read_locator_text(loc)

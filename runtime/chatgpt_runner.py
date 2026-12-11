@@ -160,7 +160,7 @@ def _fill_chatgpt_prompt(page, text: str) -> None:
                 return
             # ProseMirror / contenteditable: clear cleanly, paste via ClipboardEvent for fast multi-KB fidelity,
             # then fall back to locator.fill / insert_text if needed.
-            page.keyboard.press("Control+A")
+            page.keyboard.press("ControlOrMeta+A")
             page.keyboard.press("Backspace")
             page.wait_for_timeout(80)
             pasted = box.evaluate(
@@ -183,7 +183,7 @@ def _fill_chatgpt_prompt(page, text: str) -> None:
             try:
                 box.fill(text, timeout=15000)
             except Exception:
-                page.keyboard.press("Control+A")
+                page.keyboard.press("ControlOrMeta+A")
                 page.keyboard.press("Backspace")
                 page.keyboard.insert_text(text)
             return

@@ -1,8 +1,10 @@
 """Application-level ownership of production records; allow only deterministic stage CLIs."""
 import json
+import os
 from pathlib import Path
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import threading
@@ -60,6 +62,8 @@ STUDIO = {
     "browser-check",
     "intro",
     "logo",
+    "bgm",
+    "openverse-search",
 }
 SCRIPTS = {
     "studio.py": STUDIO,
@@ -98,6 +102,11 @@ def _control_snapshot():
 def _terminate_process_tree(proc) -> None:
     if sys.platform == "win32":
         _ORIG_SUBPROCESS_RUN(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, check=False)
+    else:
+        try:
+            os.killpg(proc.pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+        except OSError:
+            pass
     try:
         proc.kill()
     except OSError:
@@ -106,6 +115,7 @@ def _terminate_process_tree(proc) -> None:
 
 def _run_interruptible_command(cmd, *, timeout: int) -> str:
     initial_ctrl = _control_snapshot()
+    popen_extra = {"start_new_session": True} if sys.platform != "win32" else {}
     proc = subprocess.Popen(
         cmd,
         cwd=c.ROOT,
@@ -116,6 +126,7 @@ def _run_interruptible_command(cmd, *, timeout: int) -> str:
         text=True,
         encoding="utf-8",
         errors="replace",
+        **popen_extra,
     )
     out_chunks: list[str] = []
     err_chunks: list[str] = []

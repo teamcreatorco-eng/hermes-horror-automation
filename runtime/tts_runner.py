@@ -446,7 +446,7 @@ def _wait_for_run_ready(run_btn, page, *, timeout_ms: int = 8000) -> None:
 
 
 def _trigger_aistudio_run(page, text_box, run_btn, baseline: list[str], *, confirm_start: bool) -> None:
-    """Click Run reliably and fall back once to AI Studio's Ctrl+Enter shortcut if Angular ignored the click."""
+    """Click Run reliably and fall back once to AI Studio's Ctrl/Cmd+Enter shortcut if Angular ignored the click."""
     _wait_for_run_ready(run_btn, page)
     run_btn.click(timeout=10000)
     if not confirm_start:
@@ -458,7 +458,7 @@ def _trigger_aistudio_run(page, text_box, run_btn, baseline: list[str], *, confi
         page.wait_for_timeout(200)
     try:
         text_box.click(timeout=3000)
-        page.keyboard.press("Control+Enter")
+        page.keyboard.press("ControlOrMeta+Enter")
     except Exception:
         pass
 

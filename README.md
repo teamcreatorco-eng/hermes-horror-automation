@@ -1,17 +1,17 @@
 # Hermes Horror Automation
 
-A Windows-native toolkit and Hermes orchestrator for producing Hindi folk-horror videos through a deterministic Playwright automation profile (`.local/chrome-profile`), controlled from Telegram. NVIDIA (`NVIDIA_API_KEY`, with optional `GEMINI_API_KEY` vision fallback) drives Hermes planning, 4-take video review, and broken-selector self-healing; Google Flow generates characters, empty backgrounds, and composed scene openings; Vibes animates 720p start frames; Google AI Studio or ElevenLabs produces Hindi narration; FFmpeg assembles the source-copied clips and optional intro.
+A cross-platform (Windows & macOS) toolkit and Hermes orchestrator for producing Hindi folk-horror videos through a deterministic Playwright automation profile (`.local/chrome-profile`), controlled from Telegram. NVIDIA (`NVIDIA_API_KEY`, with optional `GEMINI_API_KEY` vision fallback) drives Hermes planning, 4-take video review, and broken-selector self-healing; Google Flow generates characters, empty backgrounds, and composed scene openings; Vibes animates 720p start frames; Google AI Studio or ElevenLabs produces Hindi narration; FFmpeg assembles the source-copied clips and optional intro.
 
 ## Quick start
 
-1. Clone the repository, open it in Codex / Antigravity / Claude Code, and say **`onboard`** (the agent automatically opens `.env` on the right side for your `NVIDIA_API_KEY`, `TELEGRAM_BOT_TOKEN`, and `TELEGRAM_ALLOWED_USERS`, installs everything, checks Telegram access, applies your optional 5–6s intro / channel logo or `skip`, and opens **both** Chrome accounts for sign-in). *(Or manually run `python setup/onboard.py open-env`, fill `.env`, and run `./onboard.ps1`.)*
-2. `./onboard.ps1` installs/verifies dependencies (`git`, `ffmpeg`, Python 3.11–3.13, pinned Hermes runtime, Python Playwright) and configures `.local/hermes-home`, `.local/config.json`, `.local/chrome-profile`, and the Desktop **`Start Hermes Agent`** shortcut.
+1. Clone the repository, open it in Codex / Antigravity / Claude Code, and say **`onboard`** (the agent automatically opens `.env` on the right side for your `NVIDIA_API_KEY`, `TELEGRAM_BOT_TOKEN`, and `TELEGRAM_ALLOWED_USERS`, installs everything, checks Telegram access, applies your optional 5–6s intro / channel logo or `skip`, and opens **both** Chrome accounts for sign-in). *(Or manually run `python setup/onboard.py open-env`, fill `.env`, and run `./onboard.ps1` on Windows or `./onboard.sh` on macOS.)*
+2. `./onboard.ps1` (Windows) / `./onboard.sh` (macOS) installs/verifies dependencies (`git`, `ffmpeg`, Python 3.11–3.13, pinned Hermes runtime, Python Playwright) and configures `.local/hermes-home`, `.local/config.json`, `.local/chrome-profile`, and the Desktop **`Start Hermes Agent`** shortcut.
 3. Verify Telegram owner & bot access (or bind via one-click link if `TELEGRAM_ALLOWED_USERS` was left blank):
-   `.\.local\runtime\hermes-agent\venv\Scripts\python.exe setup\onboard.py pair`
-   `.\.local\runtime\hermes-agent\venv\Scripts\python.exe setup\onboard.py check-telegram`
+   - Windows: `.\.local\runtime\hermes-agent\venv\Scripts\python.exe setup\onboard.py check-telegram` (or `pair`)
+   - macOS: `./.local/runtime/hermes-agent/venv/bin/python setup/onboard.py check-telegram` (or `pair`)
 4. Sign in across both automatically opened Chrome accounts (**ChatGPT**, **Google Flow**, **Vibes**, and **Google AI Studio / ElevenLabs** in Browser 1, plus your 2nd Vibes account in Browser 2):
-   `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py login --detach`
-5. Reply **`done`** (or run `studio.py login --finish`, `runtime/manage.py configure`, `setup/onboard.py check-telegram`, and `studio.py doctor`), then launch **`Start Hermes Agent`** (or `./start.ps1`) and message your bot **start automation**.
+   `studio.py login --detach` (using your OS runtime Python above)
+5. Reply **`done`** (or run `studio.py login --finish`, `runtime/manage.py configure`, `setup/onboard.py check-telegram`, and `studio.py doctor`), then launch **`Start Hermes Agent`** (or `./start.ps1` on Windows / `./start.sh` on macOS) and message your bot **start automation**.
 
 ## Architecture
 
@@ -22,7 +22,7 @@ A Windows-native toolkit and Hermes orchestrator for producing Hindi folk-horror
 
 ## Commands
 
-- `./onboard.ps1` (`-CheckOnly`, `-Login`)
-- `./start.ps1` / `./stop.ps1`
-- `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py login`
-- `.\.local\runtime\hermes-agent\venv\Scripts\python.exe studio.py flow|vibes|tts|edit --project PROJECT/plan.json`
+- **Windows:** `./onboard.ps1` (`-CheckOnly`, `-Login`), `./start.ps1`, `./stop.ps1`, `./quiet-telegram.ps1`, runtime Python `.\.local\runtime\hermes-agent\venv\Scripts\python.exe`
+- **macOS:** `./onboard.sh` (`--check-only`, `--login`), `./start.sh`, `./stop.sh`, `./quiet-telegram.sh`, runtime Python `./.local/runtime/hermes-agent/venv/bin/python`
+- `studio.py login`
+- `studio.py chatgpt-ideas|chatgpt-build|flow-agent|vibes|tts|edit --project PROJECT/plan.json`

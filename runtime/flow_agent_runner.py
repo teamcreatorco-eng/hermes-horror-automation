@@ -130,7 +130,7 @@ def _fill_and_send_side_panel(page, prompt_text: str) -> None:
     if tag in ("TEXTAREA", "INPUT"):
         box.fill(prompt_text, timeout=15000)
     else:
-        page.keyboard.press("Control+A")
+        page.keyboard.press("ControlOrMeta+A")
         page.keyboard.press("Backspace")
         page.wait_for_timeout(80)
         pasted = box.evaluate(
@@ -152,7 +152,7 @@ def _fill_and_send_side_panel(page, prompt_text: str) -> None:
             try:
                 box.fill(prompt_text, timeout=15000)
             except Exception:
-                page.keyboard.press("Control+A")
+                page.keyboard.press("ControlOrMeta+A")
                 page.keyboard.press("Backspace")
                 page.keyboard.insert_text(prompt_text)
 
