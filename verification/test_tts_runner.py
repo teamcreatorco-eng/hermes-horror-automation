@@ -1046,12 +1046,17 @@ class TTSRunnerTests(unittest.TestCase):
 
         self.assertEqual(1, len(seen_calls))  # Strictly 1 go, 1 download — zero retries!
 
-        # 3. Pre-flight check rejects absurdly bloated script lines (>20w / ~4.5w/s) BEFORE opening Chrome (0 voices generated).
+        # 3. Supplied scripts preserve verbatim lines (never auto-trimmed) and reject oversized >20w pre-Chrome.
+        p["script_source"] = "supplied"
+        p["target_seconds"] = None
         p["script"][0]["text"] = " ".join(["शब्द"] * 65)
         if p.get("script_options"):
-            p["script_options"][0]["lines"] = list(p["script"])
-            p["script_options"][0]["text"] = " ".join(row["text"] for row in p["script"])
-        c.accept_plan(p, state, "option-a")
+            opt0 = dict(p["script_options"][0])
+            opt0["id"] = "supplied"
+            opt0["lines"] = list(p["script"])
+            opt0["text"] = " ".join(row["text"] for row in p["script"])
+            p["script_options"] = [opt0]
+        c.accept_plan(p, state, "supplied")
         c.save(proj, p)
         c.save(proj.with_name("state.json"), state)
         with patch("runtime.tts_runner.open_session") as open_mock:
@@ -1131,6 +1136,287 @@ class TTSRunnerTests(unittest.TestCase):
         self.assertEqual("Riko", tts_runner._normalize_requested_voice(None, "google-ai-studio"))
         self.assertEqual("Riko", tts_runner._normalize_requested_voice("Rico", "google-ai-studio"))
         self.assertEqual("Riko", tts_runner._normalize_requested_voice("riko", "google-ai-studio"))
+
+    def _build_ready_pre_tts_project(self, name: str, scene2_text: str):
+        from runtime import visual_prompts
+        from studio import gallery
+
+        proj = self.root / f"projects/{name}/plan.json"
+        (proj.parent / "assets").mkdir(parents=True)
+        (proj.parent / "videos").mkdir(parents=True)
+        (proj.parent / "narration").mkdir(parents=True)
+        p = plan(shots=2)
+        p["workflow_mode"] = "chatgpt"
+        p["script_source"] = "scratch"
+        p["backgrounds"] = []
+        p["scenes"][0].update({"background": "", "audio_mode": "narration"})
+        p["scenes"][1].update({"background": "", "audio_mode": "narration"})
+        p["script"][0]["text"] = "अमावस्या की रात गाँव में सन्नाटा था।"
+        p["script"][1]["text"] = scene2_text
+        p["script_options"] = [{"id": "idea-1", "title": p["title"], "text": f"{p['script'][0]['text']} {scene2_text}"}]
+
+        state = {}
+        c.accept_plan(p, state, "idea-1")
+        c.save(proj, p)
+        c.save(proj.with_name("state.json"), state)
+        visual_prompts.compile_plan(proj)
+        compiled = c.read(proj.with_name("visual-prompts.json"))
+        p_hash = c.plan_hash(p)
+
+        # Character reference proof (in-provider reference) registered first so opening dependencies resolve cleanly
+        ch_id = p["characters"][0]["id"]
+        ch_sha = "a" * 64
+        state.setdefault("assets", {})[ch_id] = {
+            "sha256": ch_sha,
+            "plan_sha256": p_hash,
+            "provider_asset_id": f"ref-{ch_id}",
+            "provenance": {
+                "status": "verified-reference",
+                "sha256": ch_sha,
+                "provider_project_id": "p1",
+                "provider_media_id": f"ref-{ch_id}",
+                "submission_receipt": f"rec-{ch_id}",
+                "prompt_sha256": c.plan_hash(compiled["images"][ch_id]),
+                "dependencies": {},
+            },
+        }
+
+        # Create real 1280x720 still opening PNGs & verified Flow provenance
+        png_1 = proj.parent / "assets/opening-001.png"
+        png_2 = proj.parent / "assets/opening-002.png"
+        for idx, dst in ((1, png_1), (2, png_2)):
+            editor.ff(["-v", "error", "-f", "lavfi", "-i", "color=c=black:s=1280x720", "-frames:v", "1", str(dst)])
+            imp = c.import_file(proj, dst, "assets", f"opening-{idx:03}")
+            aid = f"opening-{idx:03}"
+            sha = imp["sha256"]
+            deps = {ref: state["assets"][ref]["sha256"] for ref in compiled["images"][aid].get("references", [])}
+            imp.update(
+                plan_sha256=p_hash,
+                source_url=f"https://flow.google.com/project/p1/media/{aid}",
+                provider_asset_id=f"m-{aid}",
+                provenance={
+                    "status": "verified-original",
+                    "sha256": sha,
+                    "provider_project_id": "p1",
+                    "provider_media_id": f"m-{aid}",
+                    "submission_receipt": f"rec-{aid}",
+                    "prompt_sha256": c.plan_hash(compiled["images"][aid]),
+                    "dependencies": deps,
+                    "dimensions": [1280, 720],
+                },
+            )
+            state["assets"][aid] = imp
+        c.update(proj, state)
+
+        # Gallery approved (Continue) + 4-take reviews + selected 1280x720 5.21s Vibes clips
+        manifest = gallery._prepare(proj, p, state)
+        state = c.read(proj.with_name("state.json"))
+        state["gallery"] = {"id": manifest["id"], "status": "continued", "deliveries": {}, "at": c.now()}
+
+        for idx in (1, 2):
+            vid = proj.parent / f"videos/sc-{idx:03}.mp4"
+            editor.ff(["-v", "error", "-f", "lavfi", "-i", "color=c=black:s=1280x720:r=24:d=5.21", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(vid)])
+            inputs = c.input_fingerprint(proj, p, state, idx)
+            batch_id = f"b-{idx}"
+            batch = {}
+            for t in range(1, 5):
+                batch[str(t)] = {
+                    "verdict": "pass" if t == 1 else "reject",
+                    "url": f"https://vibes.ai/projects/p1/takes/{idx}-{t}",
+                    "reviewed_by": "agent",
+                    "observations": {"start": "ok", "middle": "ok", "end": "ok", "motion": "ok", "speech": "ok", "continuity": "ok"},
+                    "full_playback": True,
+                    "input_sha256": inputs,
+                    "plan_sha256": p_hash,
+                    "at": c.now(),
+                }
+            state.setdefault("reviews", {})[str(idx)] = {batch_id: batch}
+            sel = c.import_file(proj, vid, "videos", f"scene-{idx:03}-take-1")
+            sel.update(
+                batch=batch_id,
+                take=1,
+                provider="vibes",
+                source_url=batch["1"]["url"],
+                review_sha256=c.plan_hash(batch["1"]),
+                plan_sha256=p_hash,
+            )
+            state.setdefault("selections", {})[str(idx)] = sel
+        c.update(proj, state)
+        return proj
+
+    def test_overlong_non_supplied_line_auto_trims_and_preserves_full_ready_state(self):
+        # Exact 23-word Hindi cliffhanger that blocked student runs on a 5.21s Vibes clip.
+        bloated_23w = "सुबह रवि गायब था। कमरे में सिर्फ एक लाल चूड़ी मिली और दीवार पर लिखा था... अब अगली सुहागरात तुम्हारी पत्नी की होगी!"
+        proj = self._build_ready_pre_tts_project("student-23w-fix", bloated_23w)
+
+        seen_texts = []
+
+        def fake_gen(_page, text, _direction, target):
+            seen_texts.append(text)
+            editor.ff(["-v", "error", "-f", "lavfi", "-i", "sine=frequency=400:sample_rate=24000:duration=2.4", "-c:a", "pcm_s16le", str(target)])
+            return Path(target)
+
+        fake_page = unittest.mock.MagicMock()
+        fake_page.url = "https://aistudio.google.com/generate-speech"
+        cm = unittest.mock.MagicMock()
+        cm.__enter__.return_value = (unittest.mock.MagicMock(), self.root / "dl")
+        cm.__exit__.return_value = False
+
+        with patch("runtime.settings.credentials", return_value={}), \
+             patch("studio.core.onboarding_errors", return_value=[]), \
+             patch("runtime.tts_runner.open_session", return_value=cm), \
+             patch("runtime.tts_runner.select_page", return_value=fake_page), \
+             patch("runtime.tts_runner._open_aistudio_composer"), \
+             patch("runtime.tts_runner._wait_for_ready_input"), \
+             patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
+             patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
+             patch("runtime.tts_runner.generate_narration", side_effect=fake_gen):
+            res = tts_runner.run_tts(proj, voice_name="Riko")
+            updated_plan = c.read(proj)
+            updated_state = c.read(proj.with_name("state.json"))
+            self.assertTrue(c.ready(proj, updated_plan, updated_state))
+
+        self.assertEqual(2, res["narrated_scenes"])
+        self.assertEqual(2, len(seen_texts))
+        self.assertLessEqual(len(seen_texts[1].split()), 12)
+        self.assertEqual(seen_texts[1], updated_plan["script"][1]["text"])
+
+    def test_runtime_pace_overflow_auto_trims_before_third_try_and_cli_trim_line(self):
+        import sys
+        from runtime import production_tools
+        from studio import cli
+
+        self.assertIn("trim-line", production_tools.STUDIO)
+        thirteen_words = "दरवाज़े पर किसी ने रात को तीन बार ज़ोर से दस्तक दी।"
+        proj = self._build_ready_pre_tts_project("runtime-overflow-fix", thirteen_words)
+
+        attempts_sc2 = []
+
+        def fake_gen_slow_then_fit(_page, text, _direction, target):
+            if "0002" in Path(target).name:
+                attempts_sc2.append(text)
+                dur = 6.1 if len(attempts_sc2) <= 2 else 2.2
+            else:
+                dur = 2.2
+            editor.ff(["-v", "error", "-f", "lavfi", "-i", f"sine=frequency=410:sample_rate=24000:duration={dur}", "-c:a", "pcm_s16le", str(target)])
+            return Path(target)
+
+        fake_page = unittest.mock.MagicMock()
+        fake_page.url = "https://aistudio.google.com/generate-speech"
+        cm = unittest.mock.MagicMock()
+        cm.__enter__.return_value = (unittest.mock.MagicMock(), self.root / "dl")
+        cm.__exit__.return_value = False
+
+        with patch("runtime.settings.credentials", return_value={}), \
+             patch("studio.core.onboarding_errors", return_value=[]), \
+             patch("runtime.tts_runner.open_session", return_value=cm), \
+             patch("runtime.tts_runner.select_page", return_value=fake_page), \
+             patch("runtime.tts_runner._open_aistudio_composer"), \
+             patch("runtime.tts_runner._wait_for_ready_input"), \
+             patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
+             patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
+             patch("runtime.tts_runner.generate_narration", side_effect=fake_gen_slow_then_fit):
+            res = tts_runner.run_tts(proj, voice_name="Riko")
+            self.assertTrue(c.ready(proj, c.read(proj), c.read(proj.with_name("state.json"))))
+
+        self.assertEqual(2, res["narrated_scenes"])
+        # Scene 2 took 2 slow tries with 12 words, auto-trimmed to <=9 words, and passed on 3rd try!
+        self.assertEqual(3, len(attempts_sc2))
+        self.assertLessEqual(len(attempts_sc2[-1].split()), 9)
+
+        # Also test `studio.py trim-line` CLI re-binds hashes and invalidates only that scene's audio
+        buf = io.StringIO()
+        with patch.object(sys, "argv", ["studio.py", "trim-line", "--project", str(proj), "--scene", "2", "--text", "दरवाज़े पर भयानक दस्तक गूँजी।"]), \
+             contextlib.redirect_stdout(buf):
+            cli.main()
+        out = json.loads(buf.getvalue())
+        self.assertEqual(2, out["scene"])
+        self.assertEqual("दरवाज़े पर भयानक दस्तक गूँजी।", out["text"])
+        st_after = c.read(proj.with_name("state.json"))
+        self.assertIn("1", st_after["audio"])
+        self.assertNotIn("2", st_after["audio"])
+
+    def test_very_long_50w_non_supplied_line_auto_trims_preflight_without_stopping(self):
+        bloated_50w = " ".join(["सुबह", "रवि", "कमरे", "से", "अचानक", "गायब", "हो", "गया", "और", "खून"] * 5)
+        self.assertEqual(50, len(bloated_50w.split()))
+        proj = self._build_ready_pre_tts_project("student-50w-fix", bloated_50w)
+
+        seen_texts = []
+
+        def fake_gen(_page, text, _direction, target):
+            seen_texts.append(text)
+            editor.ff(["-v", "error", "-f", "lavfi", "-i", "sine=frequency=400:sample_rate=24000:duration=2.4", "-c:a", "pcm_s16le", str(target)])
+            return Path(target)
+
+        fake_page = unittest.mock.MagicMock()
+        fake_page.url = "https://aistudio.google.com/generate-speech"
+        cm = unittest.mock.MagicMock()
+        cm.__enter__.return_value = (unittest.mock.MagicMock(), self.root / "dl")
+        cm.__exit__.return_value = False
+
+        with patch("runtime.settings.credentials", return_value={}), \
+             patch("studio.core.onboarding_errors", return_value=[]), \
+             patch("runtime.tts_runner.open_session", return_value=cm), \
+             patch("runtime.tts_runner.select_page", return_value=fake_page), \
+             patch("runtime.tts_runner._open_aistudio_composer"), \
+             patch("runtime.tts_runner._wait_for_ready_input"), \
+             patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
+             patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
+             patch("runtime.tts_runner.generate_narration", side_effect=fake_gen):
+            res = tts_runner.run_tts(proj, voice_name="Riko")
+            updated_plan = c.read(proj)
+            updated_state = c.read(proj.with_name("state.json"))
+            self.assertTrue(c.ready(proj, updated_plan, updated_state))
+
+        self.assertEqual(2, res["narrated_scenes"])
+        self.assertEqual(2, len(seen_texts))
+        self.assertLessEqual(len(seen_texts[1].split()), 12)
+        self.assertEqual(seen_texts[1], updated_plan["script"][1]["text"])
+
+    def test_attempt4_ultra_tight_condense_rescues_slow_scene_and_short_2w_line_succeeds(self):
+        eleven_words = "हवेली के काले दरवाज़े के पीछे अचानक अजीब साया हिलने लगा।"
+        proj = self._build_ready_pre_tts_project("attempt4-and-short2w", eleven_words)
+        p_init = c.read(proj)
+        st_init = c.read(proj.with_name("state.json"))
+        # Scene 1 gets an ultra-short 2-word line to verify short lines never block TTS or readiness.
+        c.retime_scene_text(proj, p_init, st_init, 1, "रात सुनसान।")
+
+        attempts_sc2 = []
+
+        def fake_gen_slow_until_try4(_page, text, _direction, target):
+            if "0002" in Path(target).name:
+                attempts_sc2.append(text)
+                dur = 6.1 if len(attempts_sc2) <= 3 else 2.1
+            else:
+                dur = 1.4
+            editor.ff(["-v", "error", "-f", "lavfi", "-i", f"sine=frequency=415:sample_rate=24000:duration={dur}", "-c:a", "pcm_s16le", str(target)])
+            return Path(target)
+
+        fake_page = unittest.mock.MagicMock()
+        fake_page.url = "https://aistudio.google.com/generate-speech"
+        cm = unittest.mock.MagicMock()
+        cm.__enter__.return_value = (unittest.mock.MagicMock(), self.root / "dl")
+        cm.__exit__.return_value = False
+
+        with patch("runtime.settings.credentials", return_value={}), \
+             patch("studio.core.onboarding_errors", return_value=[]), \
+             patch("runtime.tts_runner.open_session", return_value=cm), \
+             patch("runtime.tts_runner.select_page", return_value=fake_page), \
+             patch("runtime.tts_runner._open_aistudio_composer"), \
+             patch("runtime.tts_runner._wait_for_ready_input"), \
+             patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
+             patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
+             patch("runtime.tts_runner.generate_narration", side_effect=fake_gen_slow_until_try4):
+            res = tts_runner.run_tts(proj, voice_name="Riko")
+            updated_plan = c.read(proj)
+            updated_state = c.read(proj.with_name("state.json"))
+            self.assertTrue(c.ready(proj, updated_plan, updated_state))
+
+        self.assertEqual(2, res["narrated_scenes"])
+        self.assertEqual(4, len(attempts_sc2))
+        self.assertLessEqual(len(attempts_sc2[-1].split()), 6)
+        self.assertEqual("रात सुनसान।", updated_plan["script"][0]["text"])
+        self.assertEqual(attempts_sc2[-1], updated_plan["script"][1]["text"])
 
 
 if __name__ == "__main__":

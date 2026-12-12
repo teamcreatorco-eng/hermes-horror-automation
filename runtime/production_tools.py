@@ -52,6 +52,7 @@ STUDIO = {
     "vibes",
     "video",
     "tts",
+    "trim-line",
     "replacement-batch",
     "choose-voice",
     "ready",

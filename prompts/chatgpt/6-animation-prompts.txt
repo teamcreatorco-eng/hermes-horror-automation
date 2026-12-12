@@ -1,6 +1,6 @@
-Break the script into 6–8 second scenes covering the ENTIRE video. State at the top:
+Break the script into ~5 second scenes covering the ENTIRE video. State at the top:
 "Duration: {DURATION} | Minimum Scenes: {MIN_SCENES} | Generating: {TARGET_SCENES}"
-Separate background plates (#BGD-XX-NAME) are intentionally skipped — use ONLY my uploaded character tags (@CHAR-XX-NAME) from the previous step, and describe each scene's 2D environment vividly inline inside STILL IMAGE PROMPT (do NOT wait for #BGD assets or ask clarifying questions). Keep each scene's spoken dialogue or Narrator VO line crisp and tight (7–12 words max, strictly <= 12 spoken words, under ~4.0 seconds at natural 1.0x speaking velocity — split any longer beat across two consecutive scenes so voice never overflows a 5s clip or needs speedup). Copy spoken lines in Devanagari or matching the story script language verbatim.
+Separate background plates (#BGD-XX-NAME) are intentionally skipped — use ONLY my uploaded character tags (@CHAR-XX-NAME) from the previous step, and describe each scene's 2D environment vividly inline inside STILL IMAGE PROMPT (do NOT wait for #BGD assets or ask clarifying questions). Keep each scene's spoken dialogue or Narrator VO line crisp and tight (7–12 spoken words per scene, strictly <= 12 spoken words, NEVER exceed 13 words in any single scene, under ~4.0 seconds at natural 1.0x speaking velocity — split any longer beat across two consecutive scenes so voice never overflows a 5s clip or needs speedup). Copy spoken lines in Devanagari or matching the story script language verbatim.
 
 Keep each scene DIRECT, SIMPLE, and COMPACT so it matches the proven passing format in the worked examples and works straight in image-to-video on the first try without bloating context or triggering content filters. For each scene output BOTH a STILL IMAGE PROMPT and a SIMPLE ANIMATION + AUDIO PROMPT in this EXACT format:
 
@@ -24,28 +24,28 @@ Generate ALL scenes start to finish in order right now in one response, covering
 WORKED EXAMPLES — copy this exact compact shape:
 
 ### SCENE 01 — Peepal Night
-**TIMESTAMP:** 00:00 – 00:07 (7 sec)
+**TIMESTAMP:** 00:00 – 00:05 (5 sec)
 **ASSETS:** Desolate moonlit village road under ancient peepal tree + @CHAR-01-KABIR
 **SPEAKER:** NARRATOR (layer in edit)
 **STILL IMAGE PROMPT:**
 2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, desolate Indian village road beneath an ancient peepal tree at midnight, @CHAR-01-KABIR standing watchfully holding a warm glowing iron lantern, swirling ground fog, wide shot, cold teal-blue moonlight contrasting with warm lantern glow, flat 2D vector art, no text, no watermark, --ar 16:9.
 **ANIMATION + AUDIO PROMPT:**
-CLIP LENGTH: 7 seconds
+CLIP LENGTH: 5 seconds
 SCENE ACTION: @CHAR-01-KABIR gently holds up his flickering lantern beside the peepal tree as cool mist drifts slowly across the path and leaves sway in the breeze.
 MOUTH / DIALOGUE RULE: All characters keep relaxed closed mouths in quiet silence.
 CAMERA MOVEMENT: Slow cinematic push-in toward @CHAR-01-KABIR.
-**SOUND DESIGN:** Low howling night wind and rustling leaves. *(Narrator VO "रात के बारह बज चुके थे। पीपल के पेड़ के नीचे ठंडी हवा चल रही थी।" layered in editing.)*
+**SOUND DESIGN:** Low howling night wind and rustling leaves. *(Narrator VO "रात के बारह बज चुके थे। पीपल के नीचे हवा चल रही थी।" layered in editing.)*
 
 ---
 
 ### SCENE 02 — Pukaar
-**TIMESTAMP:** 00:07 – 00:14 (7 sec)
+**TIMESTAMP:** 00:05 – 00:10 (5 sec)
 **ASSETS:** Misty lane behind courtyard wall + @CHAR-01-KABIR, @CHAR-02-CHUDAIL
 **SPEAKER:** @CHAR-02-CHUDAIL
 **STILL IMAGE PROMPT:**
 2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, misty village lane behind a weathered courtyard wall, @CHAR-01-KABIR pausing cautiously while @CHAR-02-CHUDAIL drifts softly behind him with glowing white eyes, medium two-shot, cold teal fog and eerie under-lighting, flat 2D vector art, no text, no watermark, --ar 16:9.
 **ANIMATION + AUDIO PROMPT:**
-CLIP LENGTH: 7 seconds
+CLIP LENGTH: 5 seconds
 SCENE ACTION: @CHAR-02-CHUDAIL drifts gently behind @CHAR-01-KABIR as cool mist glides past the courtyard wall.
 MOUTH / DIALOGUE RULE: Only @CHAR-02-CHUDAIL speaks in native Indian Hindi accent: "कबीर... पीछे मुड़कर मत देखना।". All other characters remain calmly silent.
 CAMERA MOVEMENT: Steady medium two-shot with slow gentle push-in.

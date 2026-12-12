@@ -34,8 +34,8 @@ def _page_closed(page) -> bool:
         return True
 
 
-def _pick_rightmost_visible(locator):
-    """Return the visible element furthest right on screen (side panel over bottom bar)."""
+def _pick_rightmost_visible(locator, *, require_enabled: bool = False):
+    """Return the visible (and optionally enabled) element furthest right on screen."""
     best = None
     best_x = -1.0
     try:
@@ -47,6 +47,8 @@ def _pick_rightmost_visible(locator):
         try:
             if not item.is_visible():
                 continue
+            if require_enabled and not item.is_enabled():
+                continue
             box = item.bounding_box() or {"x": 0.0}
             x = float(box.get("x", 0.0))
             if x >= best_x:
@@ -57,15 +59,121 @@ def _pick_rightmost_visible(locator):
     return best
 
 
-def _side_panel_is_open(page) -> bool:
-    """Detect whether the Flow Agent right side panel is currently visible."""
+def _first_visible(page, selector_list: list[str] | tuple[str, ...]):
+    """Return the first genuinely visible locator across all matching nodes, skipping hidden placeholders."""
+    for sel in selector_list:
+        loc = page.locator(sel)
+        try:
+            cnt = loc.count()
+        except Exception:
+            continue
+        for idx in range(min(cnt, 10)):
+            cand = loc.nth(idx)
+            try:
+                if cand.is_visible():
+                    return cand
+            except Exception:
+                continue
+    return None
+
+
+def _find_side_panel_input(page):
+    """Locate the Flow Agent right-side composer input across known selectors or right-half editable DOM elements."""
+    box = _pick_rightmost_visible(
+        page.locator(", ".join(selectors.FLOW["agent_prompt_input"] + selectors.FLOW["prompt_input"]))
+    )
+    if box is not None:
+        return box
     try:
-        marker = page.locator(", ".join(selectors.FLOW["side_panel_open_marker"])).first
-        if marker.count() > 0 and marker.is_visible():
-            return True
+        found = page.evaluate(
+            """() => {
+                const vpW = window.innerWidth || 1280;
+                let best = null;
+                let bestScore = -1;
+                for (const el of document.querySelectorAll('textarea, [role="textbox"], [contenteditable="true"]')) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width < 100 || r.height < 18 || r.right <= 0) continue;
+                    if (r.left >= vpW * 0.50) {
+                        const score = r.left + r.top;
+                        if (score >= bestScore) {
+                            bestScore = score;
+                            best = el;
+                        }
+                    }
+                }
+                if (!best) return false;
+                best.setAttribute('data-hf-agent-input', '1');
+                return true;
+            }"""
+        )
+        if found:
+            tagged = page.locator("[data-hf-agent-input='1']").first
+            if tagged.count() > 0 and tagged.is_visible():
+                return tagged
     except Exception:
         pass
-    box = _pick_rightmost_visible(page.locator(", ".join(selectors.FLOW["prompt_input"])))
+    return None
+
+
+def _find_side_panel_send(page):
+    """Locate the enabled Send/Generate button inside the right-hand Flow Agent drawer."""
+    btn = _pick_rightmost_visible(page.locator(", ".join(selectors.FLOW["agent_send"])), require_enabled=True)
+    if btn is not None:
+        return btn
+    try:
+        found = page.evaluate(
+            """() => {
+                const vpW = window.innerWidth || 1280;
+                let best = null;
+                let bestScore = -1;
+                for (const el of document.querySelectorAll('button, [role="button"]')) {
+                    const r = el.getBoundingClientRect();
+                    if (r.width <= 0 || r.height <= 0 || el.disabled) continue;
+                    if (r.left < vpW * 0.50) continue;
+                    const txt = ((el.getAttribute('aria-label') || '') + ' ' + (el.innerText || '')).toLowerCase();
+                    if (/send|submit|start generation|arrow_upward|create|generate/.test(txt) || el.type === 'submit') {
+                        const score = r.left + r.top;
+                        if (score >= bestScore) {
+                            bestScore = score;
+                            best = el;
+                        }
+                    }
+                }
+                if (!best) return false;
+                best.setAttribute('data-hf-agent-send', '1');
+                return true;
+            }"""
+        )
+        if found:
+            tagged = page.locator("[data-hf-agent-send='1']").first
+            if tagged.count() > 0 and tagged.is_visible() and tagged.is_enabled():
+                return tagged
+    except Exception:
+        pass
+    return None
+
+
+def _read_box_text(box) -> str:
+    try:
+        val = box.input_value()
+        if isinstance(val, str) and val.strip():
+            return val
+    except Exception:
+        pass
+    try:
+        txt = box.inner_text()
+        if isinstance(txt, str):
+            return txt
+    except Exception:
+        pass
+    return ""
+
+
+def _side_panel_is_open(page) -> bool:
+    """Detect whether the Flow Agent right side panel is currently visible."""
+    if _first_visible(page, selectors.FLOW["side_panel_open_marker"]) is not None:
+        return True
+    box = _find_side_panel_input(page)
     if box is not None:
         try:
             bbox = box.bounding_box() or {}
@@ -77,44 +185,66 @@ def _side_panel_is_open(page) -> bool:
     return False
 
 
-def _open_flow_agent_side_panel(page, *, timeout_ms: int = 20000):
+def _open_flow_agent_side_panel(page, *, timeout_ms: int = 45000):
     """Enable Flow Agent (without toggling it back off if already on) and open Use side panel."""
-    deadline = time.monotonic() + max(2.0, timeout_ms / 1000.0)
-    toggled_once = False
+    started = time.monotonic()
+    deadline = started + max(2.0, timeout_ms / 1000.0)
+    toggle_clicks = 0
+    last_toggle_mono = 0.0
+    reloaded = False
+    escaped = False
     while time.monotonic() < deadline:
         if _page_closed(page):
             raise RuntimeError("Automation browser closed while opening Flow Agent side panel.")
 
-        add_new = page.locator(", ".join(selectors.FLOW["agent_add_new"])).first
-        try:
-            if add_new.count() > 0 and add_new.is_visible():
+        add_new = _first_visible(page, selectors.FLOW["agent_add_new"])
+        if add_new is not None:
+            try:
                 add_new.click(timeout=5000)
                 page.wait_for_timeout(800)
-        except Exception:
-            pass
+            except Exception:
+                pass
 
         if _side_panel_is_open(page):
-            box = _pick_rightmost_visible(page.locator(", ".join(selectors.FLOW["prompt_input"])))
+            box = _find_side_panel_input(page)
             if box is not None:
                 return box
 
-        use_side = page.locator(", ".join(selectors.FLOW["use_side_panel"])).first
-        try:
-            if use_side.count() > 0 and use_side.is_visible():
+        use_side = _first_visible(page, selectors.FLOW["use_side_panel"])
+        if use_side is not None:
+            try:
                 use_side.click(timeout=5000)
                 page.wait_for_timeout(800)
                 continue
-        except Exception:
-            pass
+            except Exception:
+                pass
 
-        if not toggled_once:
-            agent_btn = page.locator(", ".join(selectors.FLOW["agent_toggle"])).first
-            try:
-                if agent_btn.count() > 0 and agent_btn.is_visible():
-                    toggled_once = True
+        now_mono = time.monotonic()
+        if toggle_clicks < 3 and (toggle_clicks == 0 or (now_mono - last_toggle_mono) >= 5.0):
+            agent_btn = _first_visible(page, selectors.FLOW["agent_toggle"])
+            if agent_btn is not None:
+                try:
+                    toggle_clicks += 1
+                    last_toggle_mono = now_mono
                     agent_btn.click(timeout=5000)
                     page.wait_for_timeout(1000)
                     continue
+                except Exception:
+                    pass
+            elif not escaped and (now_mono - started) >= 3.0 and hasattr(page, "keyboard"):
+                escaped = True
+                try:
+                    page.keyboard.press("Escape")
+                except Exception:
+                    pass
+
+        if not reloaded and timeout_ms >= 20000 and (now_mono - started) >= 20.0 and "/project/" in (page.url or ""):
+            reloaded = True
+            toggle_clicks = 0
+            try:
+                page.reload(wait_until="domcontentloaded")
+                page.wait_for_timeout(1500)
+                continue
             except Exception:
                 pass
         page.wait_for_timeout(400)
@@ -123,45 +253,49 @@ def _open_flow_agent_side_panel(page, *, timeout_ms: int = 20000):
 
 
 def _fill_and_send_side_panel(page, prompt_text: str) -> None:
-    """Fill prompt_text into the right-side Flow Agent composer and click Start generation."""
+    """Fill prompt_text reliably into the right-side Flow Agent composer and verify submission."""
     box = _open_flow_agent_side_panel(page)
     box.click(timeout=5000)
     tag = str(box.evaluate("el => el.tagName") or "").upper()
     if tag in ("TEXTAREA", "INPUT"):
         box.fill(prompt_text, timeout=15000)
     else:
-        page.keyboard.press("ControlOrMeta+A")
-        page.keyboard.press("Backspace")
-        page.wait_for_timeout(80)
-        pasted = box.evaluate(
-            """(el, txt) => {
-                try {
-                    el.focus();
-                    const dt = new DataTransfer();
-                    dt.setData('text/plain', txt);
-                    const ev = new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true});
-                    el.dispatchEvent(ev);
-                    return (el.innerText || '').trim().length;
-                } catch (_err) {
-                    return -1;
-                }
-            }""",
-            prompt_text,
-        )
-        if not (isinstance(pasted, (int, float)) and pasted >= min(len(prompt_text.strip()), 8)):
-            try:
-                box.fill(prompt_text, timeout=15000)
-            except Exception:
-                page.keyboard.press("ControlOrMeta+A")
-                page.keyboard.press("Backspace")
-                page.keyboard.insert_text(prompt_text)
+        if hasattr(page, "keyboard"):
+            page.keyboard.press("ControlOrMeta+A")
+            page.keyboard.press("Backspace")
+            page.wait_for_timeout(80)
+        try:
+            box.fill(prompt_text, timeout=10000)
+        except Exception:
+            pass
+        sample = " ".join(prompt_text.split())[:18]
+        actual = " ".join(_read_box_text(box).split())
+        if sample and sample not in actual and hasattr(page, "keyboard"):
+            page.keyboard.press("ControlOrMeta+A")
+            page.keyboard.press("Backspace")
+            page.wait_for_timeout(80)
+            page.keyboard.insert_text(prompt_text)
 
     page.wait_for_timeout(200)
-    send_btn = _pick_rightmost_visible(page.locator(", ".join(selectors.FLOW["start_generation"])))
-    if send_btn is not None and send_btn.is_enabled():
+    before_ids = [it["media_id"] for it in collect_media_state(page) if it.get("media_id")]
+    send_btn = _find_side_panel_send(page)
+    if send_btn is not None:
         send_btn.click(timeout=10000)
     else:
         box.press("Enter")
+
+    # Confirm React/Slate actually submitted the side-panel prompt instead of leaving it unsent for 360s.
+    page.wait_for_timeout(600)
+    sample = " ".join(prompt_text.split())[:20]
+    still_in_box = sample and sample in " ".join(_read_box_text(box).split())
+    if still_in_box and not _agent_panel_busy(page) and not diff_new_media_ids(collect_media_state(page), before_ids):
+        retry_btn = _find_side_panel_send(page)
+        if retry_btn is not None:
+            retry_btn.click(timeout=10000)
+        elif hasattr(page, "keyboard"):
+            box.click(timeout=3000)
+            page.keyboard.press("ControlOrMeta+Enter")
+            page.keyboard.press("Enter")
 
 
 def _agent_panel_busy(page) -> bool:
@@ -254,6 +388,35 @@ def _send_agent_batch_and_wait(
             # Agent stopped generating after producing partial/complete tiles
             new_set = set(new_ids)
             return [it for it in current if it.get("media_id") in new_set]
+
+        # If Flow Agent displays a rate limit or temporary generation error while not busy, wait briefly and nudge once.
+        if not busy and (time.monotonic() - stable_since) >= max(settle_needed * 2.0, 5.0):
+            try:
+                tail_err = str(
+                    page.evaluate(
+                        """() => Array.from(document.querySelectorAll('aside, [class*="side-panel"], [class*="agent"]')).map(e => (e.innerText || '')).join('\\n').slice(-400)"""
+                    )
+                    or ""
+                )
+            except Exception:
+                tail_err = ""
+            if (
+                not nudged
+                and re.search(
+                    r"too many requests|rate limit|quota|something went wrong|unable to generate|try again later",
+                    tail_err,
+                    re.I,
+                )
+            ):
+                nudged = True
+                wait_ms = 20000 if float(timeout_seconds) >= 60.0 else 150
+                page.wait_for_timeout(wait_ms)
+                _fill_and_send_side_panel(
+                    page,
+                    "Please continue generating all remaining requested 16:9 images cleanly.",
+                )
+                stable_since = time.monotonic()
+                continue
 
         page.wait_for_timeout(int(max(100, poll_seconds * 1000)))
 
@@ -461,7 +624,7 @@ def _import_agent_assets(
                     "inspection_basis": "Flow Agent project export ZIP",
                 },
             }
-        else:
+        elif (assets.get(cid) or {}).get("plan_sha256") != current_hash:
             media_id = char_media[idx]["media_id"] if idx < len(char_media) else f"agent-{cid}"
             src_hash = c.plan_hash({"cid": cid, "media_id": media_id, "project": project_id})
             assets[cid] = {
@@ -515,6 +678,27 @@ def _import_agent_assets(
     c.update(path, state)
 
 
+def _should_fallback_to_standard_flow(err: Exception) -> bool:
+    """Return True when Flow Agent UI/timeout failed rather than auth, CAPTCHA, or browser close."""
+    msg = str(err or "").lower()
+    if any(
+        tok in msg
+        for tok in (
+            "closed",
+            "requires login",
+            "verify login",
+            "needs sign-in",
+            "sign in",
+            "captcha",
+            "stopped",
+            "cancelled",
+            "could not open google flow project",
+        )
+    ):
+        return False
+    return True
+
+
 def run_flow_agent(
     project: str | Path,
     *,
@@ -523,10 +707,12 @@ def run_flow_agent(
     send_gallery: bool = True,
     timeout_seconds: int = 360,
     poll_seconds: float = 1.5,
+    fallback_to_standard: bool = True,
 ) -> dict:
-    """Run two-batch Flow Agent Mode (Characters -> Scenes + rename), click Download project, and send Telegram gallery."""
+    """Run two-batch Flow Agent Mode (with automatic standard Flow fallback if side panel or batch stalls)."""
     path, plan, state = c.project(project)
     require_active(path)
+    fallback_reason: Exception | None = None
     with store.lock(path.parent):
         c.approved(plan, state)
         compiled_file = path.parent / "visual-prompts.json"
@@ -555,82 +741,146 @@ def run_flow_agent(
         char_media: list[dict] = []
         if missing_openings or not chars_ready:
             progress.update("Generating your images...")
-            with open_session(profile_dir, headless=False, download_dir=dl_dir) as (context, active_dl_dir):
-                page = select_page(context, ("flow.google.com",))
-                context_data = _ensure_flow_project(
-                    page,
-                    path,
-                    plan,
-                    context_data,
-                    state=state,
-                    timeout_ms=max(300000, timeout_seconds * 1000),
-                )
-                project_id = context_data["project_id"]
-                flow_url = context_data["flow_project_url"]
-                _open_flow_agent_side_panel(page)
-
-                # Go #1: Generate all characters at once unless already done on this Flow project
-                if chars and not chars_ready and not context_data.get("flow_agent_chars_done"):
-                    progress.update(f"Generating your images (characters 0/{len(chars)})...")
-                    char_prompt = cp.build_flow_agent_characters_prompt(chars)
-                    char_media = _send_agent_batch_and_wait(
+            try:
+                with open_session(profile_dir, headless=False, download_dir=dl_dir) as (context, active_dl_dir):
+                    page = select_page(context, ("flow.google.com",))
+                    context_data = _ensure_flow_project(
                         page,
-                        char_prompt,
-                        expected_new=len(chars),
-                        timeout_seconds=timeout_seconds,
-                        poll_seconds=poll_seconds,
+                        path,
+                        plan,
+                        context_data,
+                        state=state,
+                        timeout_ms=max(300000, timeout_seconds * 1000),
                     )
-                    context_data["flow_agent_chars_done"] = True
-                    store.save(ctx_file, context_data)
+                    project_id = context_data["project_id"]
+                    flow_url = context_data["flow_project_url"]
+                    _open_flow_agent_side_panel(page)
 
-                # Go #2: Generate missing scene stills keeping character consistency & renaming as scene 1, 2, ...
-                target_scenes = missing_openings or scenes
-                if target_scenes and context_data.get("flow_agent_scenes_plan_sha") != current_hash:
-                    chunk_size = 18
-                    chunks = [target_scenes[i : i + chunk_size] for i in range(0, len(target_scenes), chunk_size)] or [target_scenes]
-                    for idx, chunk in enumerate(chunks, 1):
-                        progress.update(f"Generating your images ({len(scenes)} scenes)...")
-                        scene_prompt = cp.build_flow_agent_scenes_prompt(
-                            chunk,
-                            batch_num=idx,
-                            total_batches=len(chunks),
-                        )
-                        _send_agent_batch_and_wait(
+                    # Go #1: Generate all characters at once unless already done on this Flow project
+                    if chars and not chars_ready and not context_data.get("flow_agent_chars_done"):
+                        progress.update(f"Generating your images (characters 0/{len(chars)})...")
+                        char_prompt = cp.build_flow_agent_characters_prompt(chars)
+                        char_media = _send_agent_batch_and_wait(
                             page,
-                            scene_prompt,
-                            expected_new=len(chunk),
-                            timeout_seconds=max(timeout_seconds, len(chunk) * 45),
+                            char_prompt,
+                            expected_new=len(chars),
+                            timeout_seconds=timeout_seconds,
                             poll_seconds=poll_seconds,
                         )
-                    context_data["flow_agent_scenes_plan_sha"] = current_hash
-                    store.save(ctx_file, context_data)
+                        context_data["flow_agent_chars_done"] = True
+                        store.save(ctx_file, context_data)
 
-                zip_path = _click_download_project_zip(page, active_dl_dir, timeout_seconds=180)
+                    # Go #2: Generate missing scene stills keeping character consistency & renaming as scene 1, 2, ...
+                    target_scenes = missing_openings or scenes
+                    if target_scenes and context_data.get("flow_agent_scenes_plan_sha") != current_hash:
+                        done_scene_nums = set(
+                            context_data.get("flow_agent_done_scenes") or []
+                        ) if context_data.get("flow_agent_scenes_work_sha") == current_hash else set()
+                        if context_data.get("flow_agent_scenes_work_sha") != current_hash:
+                            context_data["flow_agent_scenes_work_sha"] = current_hash
+                            context_data["flow_agent_done_scenes"] = []
+                            store.save(ctx_file, context_data)
+                        pending_agent_scenes = [sc for sc in target_scenes if sc["scene"] not in done_scene_nums]
+                        chunk_size = 15
+                        chunks = [pending_agent_scenes[i : i + chunk_size] for i in range(0, len(pending_agent_scenes), chunk_size)]
+                        for idx, chunk in enumerate(chunks, 1):
+                            progress.update(f"Generating your images ({len(done_scene_nums)}/{len(scenes)} scenes)...")
+                            scene_prompt = cp.build_flow_agent_scenes_prompt(
+                                chunk,
+                                batch_num=idx,
+                                total_batches=len(chunks),
+                            )
+                            _send_agent_batch_and_wait(
+                                page,
+                                scene_prompt,
+                                expected_new=len(chunk),
+                                timeout_seconds=(max(timeout_seconds, len(chunk) * 45) if poll_seconds >= 0.2 else timeout_seconds),
+                                poll_seconds=poll_seconds,
+                            )
+                            done_scene_nums.update(sc["scene"] for sc in chunk)
+                            context_data["flow_agent_done_scenes"] = sorted(done_scene_nums)
+                            store.save(ctx_file, context_data)
+                        context_data["flow_agent_scenes_plan_sha"] = current_hash
+                        store.save(ctx_file, context_data)
+
+                    zip_path = _click_download_project_zip(page, active_dl_dir, timeout_seconds=180)
+                    extract_dir = path.parent / "assets" / f"flow-export-{uuid.uuid4().hex[:6]}"
+                    mapped = _extract_and_map_zip(
+                        zip_path,
+                        extract_dir,
+                        plan,
+                        target_scenes=[sc["scene"] for sc in (missing_openings or scenes)],
+                    )
+                    _import_agent_assets(path, plan, state, compiled, mapped, project_id, flow_url, char_media)
+                    missing_after = [
+                        sc["scene"]
+                        for sc in (missing_openings or scenes)
+                        if (state.get("assets") or {}).get(f"opening-{sc['scene']:03}", {}).get("plan_sha256") != current_hash
+                    ]
+                    if missing_after:
+                        missing_objs = [sc for sc in scenes if sc["scene"] in missing_after]
+                        progress.update(f"Retrying {len(missing_objs)} missing scene image(s)...")
+                        for rec_chunk in [missing_objs[i : i + chunk_size] for i in range(0, len(missing_objs), chunk_size)]:
+                            rec_prompt = cp.build_flow_agent_scenes_prompt(rec_chunk, batch_num=1, total_batches=1)
+                            _send_agent_batch_and_wait(
+                                page,
+                                rec_prompt,
+                                expected_new=len(rec_chunk),
+                                timeout_seconds=(max(timeout_seconds, len(rec_chunk) * 45) if poll_seconds >= 0.2 else timeout_seconds),
+                                poll_seconds=poll_seconds,
+                            )
+                        zip_path2 = _click_download_project_zip(page, active_dl_dir, timeout_seconds=180)
+                        extract_dir2 = path.parent / "assets" / f"flow-export-{uuid.uuid4().hex[:6]}"
+                        mapped2 = _extract_and_map_zip(
+                            zip_path2,
+                            extract_dir2,
+                            plan,
+                            target_scenes=missing_after,
+                        )
+                        _import_agent_assets(path, plan, state, compiled, mapped2, project_id, flow_url, char_media)
+                        missing_after = [
+                            sc["scene"]
+                            for sc in (missing_openings or scenes)
+                            if (state.get("assets") or {}).get(f"opening-{sc['scene']:03}", {}).get("plan_sha256") != current_hash
+                        ]
+                    c.need(
+                        not missing_after,
+                        f"Downloaded Flow project ZIP {zip_path.name} is missing scene image(s): {missing_after}",
+                    )
+            except Exception as agent_exc:
+                if fallback_to_standard and _should_fallback_to_standard_flow(agent_exc):
+                    fallback_reason = agent_exc
+                    print(
+                        f"[Flow Agent] {agent_exc}; automatically falling back to standard Google Flow generator...",
+                        flush=True,
+                    )
+                else:
+                    raise
         else:
-            zip_path = None
             project_id = context_data.get("project_id") or "flow-agent"
             flow_url = context_data.get("flow_project_url") or selectors.FLOW_URL
 
-        if zip_path is not None:
-            extract_dir = path.parent / "assets" / f"flow-export-{uuid.uuid4().hex[:6]}"
-            mapped = _extract_and_map_zip(
-                zip_path,
-                extract_dir,
-                plan,
-                target_scenes=[sc["scene"] for sc in (missing_openings or scenes)],
-            )
-            missing_after = [
-                sc["scene"]
-                for sc in (missing_openings or scenes)
-                if f"opening-{sc['scene']:03}" not in mapped
-            ]
-            c.need(
-                not missing_after,
-                f"Downloaded Flow project ZIP {zip_path.name} is missing scene image(s): {missing_after}",
-            )
-            _import_agent_assets(path, plan, state, compiled, mapped, project_id, flow_url, char_media)
+        if fallback_reason is None:
+            progress.update(f"Generated {len(scenes)} images.")
 
-        progress.update(f"Generated {len(scenes)} images.")
+    if fallback_reason is not None:
+        from runtime import flow_runner
+
+        std_res = flow_runner.run_flow(
+            path,
+            profile_dir=profile_dir,
+            download_dir=download_dir,
+            send_gallery=send_gallery,
+            poll_seconds=poll_seconds,
+        )
+        return {
+            "project": str(path),
+            "flow_mode": "standard-fallback",
+            "fallback_reason": str(fallback_reason),
+            "flow_project_url": std_res.get("flow_project_url"),
+            "assets": std_res.get("assets_ready", len(plan.get("scenes", []))),
+            "gallery": std_res.get("gallery"),
+        }
 
     manifest = gallery.prepare(path, plan, state)
     _, plan, state = c.project(path)

@@ -285,6 +285,142 @@ def accept_plan(plan, state, source):
                        'visual_sha256':visual,'speech_sha256':speech,'at':now()}
 
 
+def retime_scene_text(path, plan, state, scene_number, new_text):
+    """Trim an overlong non-supplied narrator/offscreen line while keeping verified visuals/videos intact."""
+    path = Path(path)
+    approved(plan, state)
+    need(plan.get('script_source') != 'supplied', 'Supplied user script cannot be shortened or modified; use longer video clips instead')
+    num = int(scene_number)
+    line, scene = line_for(plan, num)
+    need(scene.get('audio_mode') in ('narration', 'offscreen'), 'Only narration/offscreen scenes can be trimmed without regenerating native lip-sync video')
+    cleaned = ' '.join(str(new_text or '').split())
+    text(cleaned, f'scene {num} trimmed Hindi text')
+    if plan.get('workflow_mode') != 'chatgpt':
+        need(any('\u0900' <= ch <= '\u097f' for ch in cleaned), f'Scene {num}: scratch Hindi speech must include Devanagari')
+
+    old_text = ' '.join(str(line.get('text') or '').split())
+    if old_text == cleaned:
+        return {
+            'scene': num,
+            'changed': False,
+            'old_words': len(old_text.split()),
+            'new_words': len(cleaned.split()),
+            'plan_sha256': plan_hash(plan),
+            'text': cleaned,
+        }
+
+    old_approval = dict(state.get('approval') or {})
+    old_hash = old_approval.get('plan_sha256')
+    source = old_approval.get('source') or ('idea-1' if plan.get('workflow_mode') == 'chatgpt' else 'option-a')
+
+    plan['script'][num - 1]['text'] = cleaned
+    is_chatgpt = plan.get('workflow_mode') == 'chatgpt'
+    options = plan.get('script_options') or []
+    if is_chatgpt:
+        opt_idx = next((idx for idx, o in enumerate(options) if isinstance(o, dict) and o.get('id') == source), None)
+        if opt_idx is None:
+            opt_idx = min({'option-b': 1, 'idea-2': 1, 'idea-3': 2}.get(source, 0), max(0, len(options) - 1))
+    else:
+        opt_idx = 1 if source == 'option-b' else 0
+    if 0 <= opt_idx < len(options) and isinstance(options[opt_idx], dict):
+        options[opt_idx]['text'] = ' '.join(' '.join(str(r.get('text') or '').split()) for r in plan['script'])
+        if isinstance(options[opt_idx].get('lines'), list) and len(options[opt_idx]['lines']) == len(plan['script']):
+            options[opt_idx]['lines'][num - 1] = dict(plan['script'][num - 1])
+
+    validate(plan)
+    new_hash = plan_hash(plan)
+    accept_plan(plan, state, source)
+
+    for sc_key, batches in (state.get('reviews') or {}).items():
+        if not isinstance(batches, dict):
+            continue
+        for batch_takes in batches.values():
+            if not isinstance(batch_takes, dict):
+                continue
+            for take in batch_takes.values():
+                if isinstance(take, dict) and take.get('plan_sha256') == old_hash:
+                    take['plan_sha256'] = new_hash
+
+    for sc_key, choice in (state.get('selections') or {}).items():
+        if not isinstance(choice, dict) or choice.get('plan_sha256') != old_hash:
+            continue
+        choice['plan_sha256'] = new_hash
+        take = ((state.get('reviews') or {}).get(str(sc_key), {}).get(choice.get('batch'), {}) or {}).get(str(choice.get('take')))
+        if isinstance(take, dict):
+            choice['review_sha256'] = plan_hash(take)
+
+    for voice in (state.get('voices') or {}).values():
+        if isinstance(voice, dict) and voice.get('plan_sha256') == old_hash:
+            voice['plan_sha256'] = new_hash
+
+    audio_map = state.get('audio') or {}
+    audio_map.pop(str(num), None)
+    for aud in audio_map.values():
+        if isinstance(aud, dict) and aud.get('plan_sha256') == old_hash:
+            aud['plan_sha256'] = new_hash
+            if isinstance(aud.get('voice'), dict) and aud['voice'].get('plan_sha256') == old_hash:
+                aud['voice']['plan_sha256'] = new_hash
+
+    kept_blocks = []
+    for blk in (state.get('audio_blocks') or []):
+        if not isinstance(blk, dict):
+            continue
+        if num in (blk.get('scenes') or []):
+            continue
+        if blk.get('plan_sha256') == old_hash:
+            blk['plan_sha256'] = new_hash
+            if isinstance(blk.get('voice'), dict) and blk['voice'].get('plan_sha256') == old_hash:
+                blk['voice']['plan_sha256'] = new_hash
+        kept_blocks.append(blk)
+    if 'audio_blocks' in state:
+        state['audio_blocks'] = kept_blocks
+
+    sem_file = path.parent / 'semantic-review.json'
+    if sem_file.is_file():
+        try:
+            sem = read(sem_file)
+            if isinstance(sem, dict) and sem.get('plan_sha256') == old_hash:
+                sem['plan_sha256'] = new_hash
+                save(sem_file, sem)
+        except (OSError, ValueError):
+            pass
+
+    for qf in list(path.parent.glob('submission-queue*.json')) + [path.parent / 'checkpoint.json']:
+        if not qf.is_file():
+            continue
+        try:
+            qdata = read(qf)
+            jobs = qdata.get('jobs') if isinstance(qdata, dict) else None
+            if isinstance(jobs, dict) and not any(isinstance(j, dict) and j.get('status') in ('reserved', 'submitting') for j in jobs.values()):
+                changed_q = False
+                for j in jobs.values():
+                    if isinstance(j, dict) and j.get('plan_sha256') == old_hash:
+                        j['plan_sha256'] = new_hash
+                        changed_q = True
+                if changed_q:
+                    save(qf, qdata)
+        except (OSError, ValueError):
+            pass
+
+    save(path, plan)
+    update(path, state)
+
+    compiled_file = path.parent / 'visual-prompts.json'
+    if compiled_file.is_file():
+        from runtime import visual_prompts
+        visual_prompts.compile_plan(path)
+
+    return {
+        'scene': num,
+        'changed': True,
+        'old_words': len(old_text.split()),
+        'new_words': len(cleaned.split()),
+        'old_plan_sha256': old_hash,
+        'plan_sha256': new_hash,
+        'text': cleaned,
+    }
+
+
 def approved(plan, state):
     validate(plan)
     need(state.get('approval', {}).get('plan_sha256') == plan_hash(plan), 'Current plan is not approved, or changed after approval')

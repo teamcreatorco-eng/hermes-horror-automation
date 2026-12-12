@@ -966,12 +966,15 @@ class _VibesRateLimited(RuntimeError):
 
 
 _GENERATION_LIMIT_VIBES_ERR_RE = re.compile(
-    r"reached your generation limit|generation limit|daily limit|quota exceeded",
+    r"reached your generation limit|generation limit|daily limit|credit limit|"
+    r"out of credits|credits exhausted|limit reached|exceeded.*limit|plan limit|quota exceeded",
     re.I,
 )
 _RATE_LIMIT_VIBES_ERR_RE = re.compile(
     r"too many requests|please wait.*(?:before generating|a moment|try again)|rate limit|"
-    r"reached your generation limit|generation limit|daily limit|quota exceeded",
+    r"try again in\b|\b429\b|concurrent.*limit|maximum.*generations|too many active|slow down|"
+    r"reached your generation limit|generation limit|daily limit|credit limit|"
+    r"out of credits|credits exhausted|limit reached|exceeded.*limit|plan limit|quota exceeded",
     re.I,
 )
 
@@ -981,7 +984,7 @@ def _composer_generation_limit(page) -> bool:
     try:
         return bool(
             page.evaluate(
-                "() => /reached your generation limit|generation limit|quota exceeded/i.test((document.body && document.body.innerText) || '')"
+                "() => /reached your generation limit|generation limit|daily limit|credit limit|out of credits|credits exhausted|limit reached|quota exceeded/i.test((document.body && document.body.innerText) || '')"
             )
         )
     except Exception:
@@ -993,7 +996,7 @@ def _composer_rate_limited(page) -> bool:
     try:
         return bool(
             page.evaluate(
-                "() => /too many requests|please wait before generating again|please wait a moment|reached your generation limit|generation limit|quota exceeded/i.test((document.body && document.body.innerText) || '')"
+                "() => /too many requests|please wait before generating again|please wait a moment|rate limit|try again in\\b|concurrent.*limit|maximum.*generations|too many active|reached your generation limit|generation limit|daily limit|credit limit|out of credits|credits exhausted|limit reached|quota exceeded/i.test((document.body && document.body.innerText) || '')"
             )
         )
     except Exception:
@@ -2533,7 +2536,9 @@ _TRANSIENT_VIBES_ERR_RE = re.compile(
     r"something went wrong|all video generation submissions failed|"
     r"try again\s+later|server error|service unavailable|network error|"
     r"too many requests|please wait.*(?:before generating|a moment|try again)|rate limit|"
-    r"reached your generation limit|generation limit|daily limit|quota exceeded",
+    r"try again in\b|\b429\b|concurrent.*limit|maximum.*generations|too many active|slow down|"
+    r"reached your generation limit|generation limit|daily limit|credit limit|"
+    r"out of credits|credits exhausted|limit reached|exceeded.*limit|plan limit|quota exceeded",
     re.I,
 )
 _TRANSIENT_COOLDOWN_VIBES_ERR_RE = re.compile(
@@ -2884,12 +2889,12 @@ def _prepare_retry_or_raise(
             rewrite_tried = bool(node.get("llm_rewrite_tried"))
             chatgpt_tries = int(node.get("chatgpt_rewrite_count", 0))
             transient_used_pre = int(node.get("transient_retry_count", 0))
-        if spillover_origin is not None and _is_vibes_generation_limit_error(batch) and not batch.get("take_urls"):
+        if spillover_origin is not None and is_rate_limit and not batch.get("take_urls"):
             _record_replacement_and_clear(path, state, n, batch["id"])
             rewritten = _rewrite_motion_prompt_from_approved(
                 scene, plan, compiled, state, current_prompt, provider_err, llm_fn=llm_rewrite_fn, allow_live_llm=allow_live_llm
             )
-            raise _SpilloverScene(scene, spillover_origin, rewritten, provider_err or "generation limit")
+            raise _SpilloverScene(scene, spillover_origin, rewritten, provider_err or "rate limit")
         should_skip_rewrite_for_throttle = bool(
             (is_rate_limit or (is_transient and not is_moderation and transient_used_pre == 0 and not batch.get("take_urls")))
             and chatgpt_rewrite_fn is not None
@@ -2986,6 +2991,12 @@ def _prepare_retry_or_raise(
                 node["moderation_retry_count"] = mod_used + 1
                 _record_replacement_and_clear(path, state, n, batch["id"])
                 return _next_retry_motion_prompt(scene, current_prompt, batch)
+    if spillover_origin is not None and plan is not None:
+        _record_replacement_and_clear(path, state, n, batch["id"])
+        rewritten = _rewrite_motion_prompt_from_approved(
+            scene, plan, compiled, state, current_prompt, provider_err, llm_fn=llm_rewrite_fn, allow_live_llm=allow_live_llm
+        )
+        raise _SpilloverScene(scene, spillover_origin, rewritten, provider_err or "all takes rejected")
     raise RuntimeError(_format_rejection_error(n, max_replacements, batch))
 
 
@@ -3607,6 +3618,7 @@ def _run_pipelined_vibes(
     spillover_origin: str | None = None,
     spillover_items: list | None = None,
     account_stats: dict | None = None,
+    account_gen_limited: dict[str, bool] | None = None,
     llm_rewrite_fn=None,
     chatgpt_rewrite_fn=None,
     fresh_retry_budget: bool = False,
@@ -3623,6 +3635,19 @@ def _run_pipelined_vibes(
     in_review: dict = {}
     deferred_failures: list[tuple[int, str]] = []
     stats_key = spillover_origin or ("secondary" if "2" in worker_label else "primary")
+    peer_key = "secondary" if stats_key == "primary" else "primary"
+
+    def _peer_healthy() -> bool:
+        return bool(
+            spillover_origin is not None
+            and spillover_items is not None
+            and not (account_gen_limited or {}).get(peer_key)
+        )
+
+    def _effective_in_flight_limit() -> int:
+        if consecutive_rl_hits >= 2 and float(submit_gap_seconds) >= 5.0 and max_in_flight > 2:
+            return 2
+        return max_in_flight
 
     def _emit_status(detail: str) -> None:
         if on_status_change is not None:
@@ -3914,7 +3939,7 @@ def _run_pipelined_vibes(
             _submit_vibes_batch is not _ORIG_SUBMIT_VIBES_BATCH
             or float(submit_gap_seconds) < 5.0
             or not to_submit
-            or len(in_flight) >= max_in_flight
+            or len(in_flight) >= _effective_in_flight_limit()
             or needs_cooldown_reload
         ):
             return False
@@ -3971,8 +3996,8 @@ def _run_pipelined_vibes(
         return True
 
     def maybe_submit_one() -> bool:
-        nonlocal last_submit_mono, rate_limit_until, needs_cooldown_reload, staged_req_key, prestage_attempted_key
-        if not to_submit or len(in_flight) >= max_in_flight:
+        nonlocal last_submit_mono, rate_limit_until, needs_cooldown_reload, staged_req_key, prestage_attempted_key, consecutive_rl_hits, current_gap
+        if not to_submit or len(in_flight) >= _effective_in_flight_limit():
             return False
         prompt_retry_now = bool(to_submit[0].get("prompt_retry_now"))
         now_mono = time.monotonic()
@@ -4041,15 +4066,49 @@ def _run_pipelined_vibes(
                 _clear_unsubmitted_new_batch(path, state, scene["scene"])
                 _bump_stat("errors")
                 is_gen_limit = bool(getattr(rl_err, "generation_limit", False))
-                if spillover_origin is not None and spillover_items is not None and (is_gen_limit or consecutive_rl_hits >= 3):
+                if is_gen_limit and account_gen_limited is not None:
+                    account_gen_limited[stats_key] = True
+                if _peer_healthy():
                     with _PROGRESS_LOCK:
                         spillover_items.append(
                             _SpilloverScene(scene, spillover_origin, req["motion_prompt"], str(rl_err) or "rate limit")
                         )
-                    print(
-                        f"[{worker_label}] Moving Scene {scene['scene']} to healthy peer Chrome after rate/generation limit.",
-                        flush=True,
-                    )
+                        if is_gen_limit or consecutive_rl_hits >= 3:
+                            remaining_items = list(to_submit)
+                            to_submit.clear()
+                            for rem_req in remaining_items:
+                                spillover_items.append(
+                                    _SpilloverScene(
+                                        rem_req["scene"],
+                                        spillover_origin,
+                                        rem_req["motion_prompt"],
+                                        f"account-queue-transfer: {str(rl_err) or 'account rate/generation limit'}",
+                                    )
+                                )
+                        else:
+                            remaining_items = []
+                    if remaining_items:
+                        print(
+                            f"[{worker_label}] Hit account {'generation' if is_gen_limit else 'rate'} limit; "
+                            f"moving Scene {scene['scene']} + {len(remaining_items)} queued scene(s) to peer Chrome.",
+                            flush=True,
+                        )
+                    else:
+                        consecutive_rl_hits += 1
+                        if float(submit_gap_seconds) >= 5.0:
+                            current_gap = min(95.0, max(current_gap, float(submit_gap_seconds)) + 15.0)
+                            rate_limit_until = max(rate_limit_until, time.monotonic() + 15.0)
+                        print(
+                            f"[{worker_label}] Moving Scene {scene['scene']} to healthy peer Chrome after rate limit.",
+                            flush=True,
+                        )
+                    needs_cooldown_reload = True
+                    _emit_status(f"Sc{scene['scene']} spillover")
+                    if project_base:
+                        try:
+                            submit_page.goto(project_base, wait_until="domcontentloaded")
+                        except Exception:
+                            pass
                     return False
                 req["prompt_retry_now"] = False
                 to_submit.insert(0, req)
@@ -4653,6 +4712,8 @@ def run_vibes(
             "primary": {"errors": 0, "success": 0},
             "secondary": {"errors": 0, "success": 0},
         }
+        account_gen_limited: dict[str, bool] = {"primary": False, "secondary": False}
+        non_recoverable_workers: set[str] = set()
         allow_live_llm = float(submit_gap_seconds) >= 5.0
 
         def _bump_account_stat(account_key: str, field: str) -> None:
@@ -4671,10 +4732,12 @@ def run_vibes(
             fresh_retry_budget: bool = False,
         ) -> None:
             stats_key = spillover_origin or ("secondary" if "2" in worker_label else "primary")
+            peer_key = "secondary" if stats_key == "primary" else "primary"
             scenes_to_run = worker_scenes if worker_scenes is not None else pending_scenes
             last_seq_submit = 0.0
             seq_rl_hits = 0
             skip_next_seq_gap = False
+            seq_ui_tries: dict[int, int] = {}
             seq_attempts_used = {
                 s["scene"]: (
                     0 if fresh_retry_budget else len((state.get("replacement_batches") or {}).get(str(s["scene"]), []))
@@ -4682,7 +4745,7 @@ def run_vibes(
                 for s in scenes_to_run
             }
             seq_deferred: list[tuple[int, str]] = []
-            for scene in scenes_to_run:
+            for seq_idx, scene in enumerate(scenes_to_run):
                 n = scene["scene"]
                 opening_file = c.checked_file(path, state["assets"][f"opening-{n:03}"])
                 batches = state.get("vibes_batches", {}).get(str(n), {})
@@ -4722,16 +4785,36 @@ def run_vibes(
                         _bump_account_stat(stats_key, "errors")
                         seq_rl_hits += 1
                         is_gen_limit = bool(getattr(rl_err, "generation_limit", False))
-                        if spillover_origin is not None and (is_gen_limit or seq_rl_hits >= 1):
+                        if is_gen_limit:
+                            account_gen_limited[stats_key] = True
+                        if spillover_origin is not None and not account_gen_limited.get(peer_key):
                             with _PROGRESS_LOCK:
                                 spillover_items.append(
                                     _SpilloverScene(scene, spillover_origin, motion_prompt, str(rl_err) or "rate limit")
                                 )
+                                if is_gen_limit:
+                                    for rem_sc in scenes_to_run[seq_idx + 1 :]:
+                                        rn = rem_sc["scene"]
+                                        rem_batches = state.get("vibes_batches", {}).get(str(rn), {})
+                                        rem_repl = (state.get("replacement_batches") or {}).get(str(rn), [])
+                                        rem_mp = _resume_scene_motion_prompt(
+                                            rem_sc, rem_batches, compiled["motions"][str(rn)]["prompt"], rem_repl
+                                        )
+                                        spillover_items.append(
+                                            _SpilloverScene(
+                                                rem_sc,
+                                                spillover_origin,
+                                                rem_mp,
+                                                f"account-queue-transfer: {str(rl_err) or 'generation limit'}",
+                                            )
+                                        )
                             print(
                                 f"[{worker_label}] Moving Scene {n} to healthy peer Chrome after rate/generation limit.",
                                 flush=True,
                             )
                             _set_worker_status(worker_label, f"Sc{n} spillover")
+                            if is_gen_limit:
+                                return
                             break
                         cooldown = _rate_limit_cooldown_seconds(
                             submit_gap_seconds,
@@ -4747,6 +4830,46 @@ def run_vibes(
                         if vibes_project_url:
                             page.goto(vibes_project_url, wait_until="domcontentloaded")
                         continue
+                    except Exception as sub_exc:
+                        with _STATE_LOCK:
+                            sc_node = (state.get("vibes_batches") or {}).get(str(n)) or {}
+                            cur_aid = sc_node.get("active_batch_id")
+                            cur_batch = (sc_node.get("batches") or {}).get(cur_aid or "") or {}
+                            is_unsubmitted_new = cur_batch.get("phase", "new") == "new" and not cur_batch.get("provider_batch_id")
+                        can_retry_seq = (
+                            _configure_and_submit_batch is _ORIG_CONFIGURE_AND_SUBMIT_BATCH
+                            and is_unsubmitted_new
+                            and not _is_non_recoverable_worker_error(sub_exc)
+                            and not _page_closed(page)
+                        )
+                        if not can_retry_seq:
+                            raise
+                        _clear_unsubmitted_new_batch(path, state, n)
+                        _bump_account_stat(stats_key, "errors")
+                        ui_try = seq_ui_tries.get(n, 0) + 1
+                        seq_ui_tries[n] = ui_try
+                        if ui_try <= 2:
+                            _sleep_with_page_check(
+                                page,
+                                8.0 if float(submit_gap_seconds) >= 5.0 else 0.15,
+                                "Automation browser closed while retrying Vibes composer.",
+                                poll_step=0.2,
+                            )
+                            if vibes_project_url:
+                                page.goto(vibes_project_url, wait_until="domcontentloaded")
+                            continue
+                        if spillover_origin is not None and not account_gen_limited.get(peer_key):
+                            with _PROGRESS_LOCK:
+                                spillover_items.append(
+                                    _SpilloverScene(scene, spillover_origin, motion_prompt, str(sub_exc) or "composer error")
+                                )
+                            print(
+                                f"[{worker_label}] Moving Scene {n} to healthy peer Chrome after repeated composer errors: {sub_exc}",
+                                flush=True,
+                            )
+                            _set_worker_status(worker_label, f"Sc{n} spillover")
+                            break
+                        raise
                     batch_wait_started.setdefault(last_batch["id"], call_started)
                     if pre_phase not in ("submitted", "generated"):
                         last_seq_submit = time.monotonic()
@@ -4899,6 +5022,7 @@ def run_vibes(
                                 spillover_origin=spillover_origin,
                                 spillover_items=spillover_items,
                                 account_stats=account_stats,
+                                account_gen_limited=account_gen_limited,
                                 llm_rewrite_fn=llm_rewrite_fn,
                                 chatgpt_rewrite_fn=effective_chatgpt_rewrite_fn,
                                 fresh_retry_budget=fresh_retry_budget,
@@ -4926,16 +5050,35 @@ def run_vibes(
 
         def _rewrite_for_spillover(scene_obj: dict, failed_prompt: str, reason_msg: str) -> str:
             sn = scene_obj["scene"]
+            if str(reason_msg or "").startswith("account-queue-transfer:"):
+                if re.search(r"SCENE\s+ACTION|CLIP\s+LENGTH", failed_prompt or "", re.I):
+                    return diagnose_vibes_prompt(
+                        failed_prompt,
+                        audio_mode=scene_obj.get("audio_mode", "narration"),
+                        apply_fix=True,
+                    )["fixed_prompt"]
+                return failed_prompt
+            winning_examples = _approved_prompt_examples(plan, compiled, state, sn, limit=3)
             with _STATE_LOCK:
                 node = state.setdefault("vibes_batches", {}).setdefault(str(sn), {})
                 chatgpt_tries = int(node.get("chatgpt_rewrite_count", 0))
             if effective_chatgpt_rewrite_fn is not None and llm_rewrite_fn is None and chatgpt_tries < 2:
                 rewritten_cg = _try_chatgpt_rewrite(
-                    failed_prompt, effective_chatgpt_rewrite_fn, worker_label="Spillover"
+                    failed_prompt,
+                    effective_chatgpt_rewrite_fn,
+                    winning_examples=winning_examples,
+                    failure_reason=reason_msg,
+                    worker_label="Spillover",
                 )
                 if rewritten_cg:
                     if _is_prompt_moderation_error(reason_msg):
                         rewritten_cg = _normalize_chatgpt_moderation_rewrite(rewritten_cg, scene=scene_obj) or rewritten_cg
+                    elif re.search(r"SCENE\s+ACTION|CLIP\s+LENGTH", rewritten_cg, re.I):
+                        rewritten_cg = diagnose_vibes_prompt(
+                            rewritten_cg,
+                            audio_mode=scene_obj.get("audio_mode", "narration"),
+                            apply_fix=True,
+                        )["fixed_prompt"]
                     with _STATE_LOCK:
                         node = state.setdefault("vibes_batches", {}).setdefault(str(sn), {})
                         node["chatgpt_rewrite_count"] = chatgpt_tries + 1
@@ -4943,7 +5086,7 @@ def run_vibes(
                         node["last_rewritten_prompt"] = rewritten_cg
                         _save_state(path, state)
                     return rewritten_cg
-            return _rewrite_motion_prompt_from_approved(
+            rewritten = _rewrite_motion_prompt_from_approved(
                 scene_obj,
                 plan,
                 compiled,
@@ -4953,6 +5096,9 @@ def run_vibes(
                 llm_fn=llm_rewrite_fn,
                 allow_live_llm=allow_live_llm,
             )
+            if _norm_text(rewritten) != _norm_text(failed_prompt):
+                return rewritten
+            return _soft_approved_style_fallback(scene_obj)
 
         secondary_dl_dir = dl_dir / "account-2"
 
@@ -5029,6 +5175,10 @@ def run_vibes(
                         except Exception as exc:
                             print(f"[{w_label}] Worker failed: {exc}", flush=True)
                             worker_failures[role_key] = exc
+                            if _is_non_recoverable_worker_error(exc):
+                                non_recoverable_workers.add(role_key)
+                            if _is_vibes_generation_limit_error({"provider_error": str(exc)}):
+                                account_gen_limited[role_key] = True
                             phase1_errors.append(exc)
             else:
                 single_origin = "primary" if secondary_profile is not None else None
@@ -5046,7 +5196,13 @@ def run_vibes(
                         spillover_origin=single_origin,
                     )
                 except Exception as exc:
-                    if single_origin is not None and (max_replacements > 0 or float(submit_gap_seconds) >= 5.0):
+                    if _is_non_recoverable_worker_error(exc):
+                        non_recoverable_workers.add("primary")
+                    if _is_vibes_generation_limit_error({"provider_error": str(exc)}):
+                        account_gen_limited["primary"] = True
+                    if single_origin is not None and not _is_non_recoverable_worker_error(exc) and (
+                        max_replacements > 0 or float(submit_gap_seconds) >= 5.0
+                    ):
                         spilled_nums = {sp.scene["scene"] for sp in spillover_items}
                         for sc in pending_scenes:
                             sn = sc["scene"]
@@ -5066,11 +5222,17 @@ def run_vibes(
                     else:
                         phase1_errors.append(exc)
 
-            if spillover_items and secondary_profile is not None:
+            unroutable_spills: list[_SpilloverScene] = []
+            max_spill_rounds = 2 if secondary_profile is not None else 0
+            for spill_round in range(1, max_spill_rounds + 1):
+                if not spillover_items:
+                    break
                 secondary_dl_dir.mkdir(parents=True, exist_ok=True)
+                pending_spills = list(spillover_items)
+                spillover_items.clear()
                 unique_spills: list[_SpilloverScene] = []
                 seen_spill_scenes: set[int] = set()
-                for sp in spillover_items:
+                for sp in pending_spills:
                     sn = sp.scene["scene"]
                     if sn in seen_spill_scenes:
                         continue
@@ -5079,71 +5241,117 @@ def run_vibes(
                     seen_spill_scenes.add(sn)
                     unique_spills.append(sp)
 
-                if unique_spills:
-                    routed_targets: dict[str, list[dict]] = {"primary": [], "secondary": []}
-                    for sp in unique_spills:
-                        sn = sp.scene["scene"]
-                        target_key = "secondary" if sp.origin_account == "primary" else "primary"
-                        if target_key in worker_failures:
-                            continue
-                        fresh_prompt = _rewrite_for_spillover(sp.scene, sp.prompt, sp.reason)
-                        with _STATE_LOCK:
-                            node = state.setdefault("vibes_batches", {}).setdefault(str(sn), {})
-                            node["active_batch_id"] = None
-                            node["spillover_prompt"] = fresh_prompt
-                            for counter in (
-                                "transient_retry_count",
-                                "rate_limit_retry_count",
-                                "wrong_frame_retry_count",
-                                "moderation_retry_count",
-                            ):
-                                node[counter] = 0
-                            _save_state(path, state)
-                        routed_targets[target_key].append(sp.scene)
+                if not unique_spills:
+                    break
 
-                    for target_key in ("secondary", "primary"):
-                        target_scenes = routed_targets[target_key]
-                        if not target_scenes:
+                routed_targets: dict[str, list[dict]] = {"primary": [], "secondary": []}
+                for sp in unique_spills:
+                    sn = sp.scene["scene"]
+                    target_key = "secondary" if sp.origin_account == "primary" else "primary"
+                    if target_key in non_recoverable_workers or account_gen_limited.get(target_key):
+                        alt_key = "primary" if target_key == "secondary" else "secondary"
+                        if alt_key not in non_recoverable_workers and not account_gen_limited.get(alt_key):
+                            target_key = alt_key
+                        else:
+                            unroutable_spills.append(sp)
                             continue
-                        origin_key = "primary" if target_key == "secondary" else "secondary"
-                        target_label = "Account 2" if target_key == "secondary" else "Account 1"
-                        print(
-                            f"[Spillover] Main batch finished; moving {_format_scene_range(target_scenes)} "
-                            f"to {target_label} ({account_stats[target_key]['errors']} error(s) vs "
-                            f"{account_stats[origin_key]['errors']} on {origin_key}) using rewritten prompt...",
-                            flush=True,
+                    fresh_prompt = _rewrite_for_spillover(sp.scene, sp.prompt, sp.reason)
+                    with _STATE_LOCK:
+                        node = state.setdefault("vibes_batches", {}).setdefault(str(sn), {})
+                        node["active_batch_id"] = None
+                        node["spillover_prompt"] = fresh_prompt
+                        for counter in (
+                            "transient_retry_count",
+                            "rate_limit_retry_count",
+                            "wrong_frame_retry_count",
+                            "moderation_retry_count",
+                        ):
+                            node[counter] = 0
+                        _save_state(path, state)
+                    routed_targets[target_key].append(sp.scene)
+
+                for target_key in ("secondary", "primary"):
+                    target_scenes = routed_targets[target_key]
+                    if not target_scenes:
+                        continue
+                    origin_key = "primary" if target_key == "secondary" else "secondary"
+                    target_label = "Account 2" if target_key == "secondary" else "Account 1"
+                    can_bounce_again = (
+                        spill_round < max_spill_rounds
+                        and origin_key not in non_recoverable_workers
+                        and not account_gen_limited.get(origin_key)
+                    )
+                    next_spill_origin = target_key if can_bounce_again else None
+                    print(
+                        f"[Spillover] Moving {_format_scene_range(target_scenes)} "
+                        f"to {target_label} ({account_stats[target_key]['errors']} error(s) vs "
+                        f"{account_stats[origin_key]['errors']} on {origin_key}) using rewritten prompt...",
+                        flush=True,
+                    )
+                    try:
+                        if target_key == "secondary":
+                            _execute_profile_session(
+                                worker_index=1,
+                                worker_profile=secondary_profile,
+                                worker_dl_dir=secondary_dl_dir,
+                                url_key="vibes_project_url_2",
+                                id_key="vibes_project_id_2",
+                                profile_label=str(secondary_profile),
+                                assigned_scenes=target_scenes,
+                                worker_label="Account 2",
+                                force_pipeline=(
+                                    len(target_scenes) > 1
+                                    and max_in_flight > 1
+                                    and _configure_and_submit_batch is _ORIG_CONFIGURE_AND_SUBMIT_BATCH
+                                ),
+                                spillover_origin=next_spill_origin,
+                                fresh_retry_budget=True,
+                            )
+                        else:
+                            _execute_profile_session(
+                                worker_index=0,
+                                worker_profile=profile_dir,
+                                worker_dl_dir=dl_dir,
+                                url_key="vibes_project_url",
+                                id_key="vibes_project_id",
+                                profile_label=str(profile_dir or ".local/chrome-profile"),
+                                assigned_scenes=target_scenes,
+                                worker_label="Account 1",
+                                force_pipeline=(
+                                    len(target_scenes) > 1
+                                    and max_in_flight > 1
+                                    and _configure_and_submit_batch is _ORIG_CONFIGURE_AND_SUBMIT_BATCH
+                                ),
+                                spillover_origin=next_spill_origin,
+                                fresh_retry_budget=True,
+                            )
+                    except Exception as spill_exc:
+                        if _is_non_recoverable_worker_error(spill_exc):
+                            non_recoverable_workers.add(target_key)
+                        if _is_vibes_generation_limit_error({"provider_error": str(spill_exc)}):
+                            account_gen_limited[target_key] = True
+                        phase1_errors.append(spill_exc)
+
+            if unroutable_spills:
+                completed_cnt = sum(
+                    1
+                    for sc in plan["scenes"]
+                    if state.get("selections", {}).get(str(sc["scene"]), {}).get("plan_sha256") == current_hash
+                )
+                rem_nums = [sp.scene["scene"] for sp in unroutable_spills]
+                if account_gen_limited.get("primary") and account_gen_limited.get("secondary"):
+                    phase1_errors.append(
+                        RuntimeError(
+                            f"Both Chrome Vibes accounts reached their generation limit after completing {completed_cnt} / {len(plan['scenes'])} scenes "
+                            f"(remaining scenes: {rem_nums}). Progress is saved — resume once limits reset or sign in with another Google account on .local/chrome-profile-2."
                         )
-                        try:
-                            if target_key == "secondary":
-                                _execute_profile_session(
-                                    worker_index=1,
-                                    worker_profile=secondary_profile,
-                                    worker_dl_dir=secondary_dl_dir,
-                                    url_key="vibes_project_url_2",
-                                    id_key="vibes_project_id_2",
-                                    profile_label=str(secondary_profile),
-                                    assigned_scenes=target_scenes,
-                                    worker_label="Account 2",
-                                    force_pipeline=False,
-                                    spillover_origin=None,
-                                    fresh_retry_budget=True,
-                                )
-                            else:
-                                _execute_profile_session(
-                                    worker_index=0,
-                                    worker_profile=profile_dir,
-                                    worker_dl_dir=dl_dir,
-                                    url_key="vibes_project_url",
-                                    id_key="vibes_project_id",
-                                    profile_label=str(profile_dir or ".local/chrome-profile"),
-                                    assigned_scenes=target_scenes,
-                                    worker_label="Account 1",
-                                    force_pipeline=False,
-                                    spillover_origin=None,
-                                    fresh_retry_budget=True,
-                                )
-                        except Exception as spill_exc:
-                            phase1_errors.append(spill_exc)
+                    )
+                else:
+                    phase1_errors.append(
+                        RuntimeError(
+                            f"Scenes {rem_nums} could not complete on either Chrome account ({unroutable_spills[0].reason})."
+                        )
+                    )
 
             if len(worker_failures) == 1 and len(dual_worker_specs) == 2:
                 failed_key, failed_exc = next(iter(worker_failures.items()))

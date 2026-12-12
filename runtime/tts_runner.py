@@ -630,6 +630,42 @@ def _compact_excess_pauses(audio_file: Path, clip_budget: float) -> bool:
     return False
 
 
+def _maybe_auto_retime_scene(
+    project_path: Path,
+    plan: dict,
+    state: dict,
+    scene_num: int,
+    vdur: float,
+    *,
+    target_max_words: int,
+) -> tuple[dict, dict, str] | None:
+    """Condense an overlong non-supplied narrator/offscreen line in place preserving verified Flow/Vibes assets."""
+    if plan.get("script_source") == "supplied":
+        return None
+    line, scene = c.line_for(plan, scene_num)
+    if scene.get("audio_mode") not in ("narration", "offscreen"):
+        return None
+    old_txt = " ".join(str(line.get("text") or "").split())
+    old_words = len(old_txt.split())
+    if old_words <= target_max_words:
+        return None
+
+    from runtime import chatgpt_prompts as cp
+
+    condensed = cp.condense_hindi_line(old_txt, max_words=target_max_words, allow_llm=True)
+    new_words = len(condensed.split())
+    min_floor = 2 if vdur <= 2.8 else 3
+    if not condensed or new_words >= old_words or new_words < min_floor:
+        return None
+    c.retime_scene_text(project_path, plan, state, scene_num, condensed)
+    _, fresh_plan, fresh_state = c.project(project_path)
+    print(
+        f"Scene {scene_num}: auto-trimmed narration from {old_words} to {new_words} words for {vdur:.2f}s clip at 1.0x speed.",
+        flush=True,
+    )
+    return fresh_plan, fresh_state, condensed
+
+
 def _generate_aistudio_with_pace_fit(
     page,
     text: str,
@@ -638,8 +674,10 @@ def _generate_aistudio_with_pace_fit(
     project_path: Path,
     state: dict,
     scene_num: int,
+    *,
+    auto_retime_fn=None,
 ) -> Path:
-    """Generate AI Studio WAV, compact dead pauses, and retry brisker up to 2x if speech exceeds 1.0x clip duration."""
+    """Generate AI Studio WAV, compact dead pauses, retry brisker, and trim overlong scratch lines cleanly if needed."""
     vdur_hint = _clip_budget_seconds(project_path, state, scene_num)
     initial_direction = voice_direction
     if voice_direction == DEFAULT_VOICE_DIRECTION and vdur_hint >= 3.5:
@@ -668,15 +706,34 @@ def _generate_aistudio_with_pace_fit(
         if not fit_comp2:
             return out_wav
 
+    active_text = text
+    if auto_retime_fn is not None and len(active_text.split()) > 8:
+        tight_words = max(6, min(9, int(round(vdur * 1.75)))) if vdur > 0 else 8
+        retimed = auto_retime_fn(vdur, tight_words)
+        if retimed and len(retimed.split()) < len(active_text.split()):
+            active_text = retimed
+
     _archive_stale_narration(out_wav)
     fast_target = max(1.8, vdur * 0.85) if vdur > 0 else 4.0
     fast_direction = (
         f"Calm, focused North Indian Hinglish horror storyteller, steady connected delivery fitting cleanly inside {fast_target:.1f} seconds with minimal pauses"
     )
-    generate_narration(page, text, fast_direction, out_wav)
+    generate_narration(page, active_text, fast_direction, out_wav)
     fit_err3, _ = _speech_exceeds_video_budget(out_wav, project_path, state, scene_num)
     if fit_err3 and _compact_excess_pauses(out_wav, vdur):
         fit_err3, _ = _speech_exceeds_video_budget(out_wav, project_path, state, scene_num)
+    min_rescue_words = 2 if (vdur > 0 and vdur <= 2.8) else 3
+    if fit_err3 and auto_retime_fn is not None and len(active_text.split()) > min_rescue_words:
+        base_ultra = max(min_rescue_words, min(6, int(round(vdur * 1.15)))) if vdur > 0 else 5
+        ultra_tight = max(min_rescue_words, min(base_ultra, len(active_text.split()) - 2))
+        retimed4 = auto_retime_fn(vdur, ultra_tight)
+        if retimed4 and len(retimed4.split()) < len(active_text.split()):
+            active_text = retimed4
+            _archive_stale_narration(out_wav)
+            generate_narration(page, active_text, fast_direction, out_wav)
+            fit_err3, _ = _speech_exceeds_video_budget(out_wav, project_path, state, scene_num)
+            if fit_err3 and _compact_excess_pauses(out_wav, vdur):
+                fit_err3, _ = _speech_exceeds_video_budget(out_wav, project_path, state, scene_num)
     if fit_err3:
         raise RuntimeError(
             f"Scene {scene_num}: regenerated narration still exceeds the selected clip's 1.0x natural velocity limit ({fit_err3})."
@@ -1161,14 +1218,30 @@ def run_tts(
                 existing[n] = candidate
                 break
 
+        retimed_any = False
         if len(existing) < len(speech_rows):
-            for line, scene in speech_rows:
+            for idx, (line, scene) in enumerate(list(speech_rows)):
                 n = scene["scene"]
                 if n in existing or chunk_mode != "scene":
                     continue
                 vdur = _clip_budget_seconds(path, state, n)
                 if vdur > 0:
                     words = len((line.get("text") or "").split())
+                    soft_cap = max(13, int(round(vdur * 2.5)))
+                    if (
+                        plan.get("script_source") != "supplied"
+                        and scene.get("audio_mode") in ("narration", "offscreen")
+                        and words > soft_cap
+                    ):
+                        target_w = max(7, min(11, int(round(vdur * 2.1))))
+                        reloaded = _maybe_auto_retime_scene(path, plan, state, n, vdur, target_max_words=target_w)
+                        if reloaded is not None:
+                            plan, state, new_txt = reloaded
+                            current_hash = c.plan_hash(plan)
+                            speech_rows[idx] = (plan["script"][n - 1], plan["scenes"][n - 1])
+                            line = speech_rows[idx][0]
+                            words = len(new_txt.split())
+                            retimed_any = True
                     if words > max(20, int(round(vdur * 4.0))):
                         raise RuntimeError(
                             f"Scene {n} script text ({words} words) cannot fit at 1.0x speed inside its {vdur:.2f}s video clip; "
@@ -1268,8 +1341,31 @@ def run_tts(
                                     if live_voice and live_voice != locked_voice:
                                         raise RuntimeError("AI Studio narrator voice changed during generation; restore locked voice before continuing.")
                                 out_wav = narration_dir / f"narration-{n:04}.wav"
-                                _generate_aistudio_with_pace_fit(page, line["text"], voice_direction, out_wav, path, state, n)
-                                save_narration_identity(out_wav, narration_identity(line["text"], identity_direction, chosen_voice))
+                                runtime_trimmed: dict[str, str] = {}
+
+                                def _runtime_retime(clip_dur: float, tight_w: int, *, _n=n) -> str | None:
+                                    nonlocal plan, state, current_hash, retimed_any
+                                    reloaded = _maybe_auto_retime_scene(path, plan, state, _n, clip_dur, target_max_words=tight_w)
+                                    if reloaded is None:
+                                        return None
+                                    plan, state, new_txt = reloaded
+                                    current_hash = c.plan_hash(plan)
+                                    retimed_any = True
+                                    runtime_trimmed["text"] = new_txt
+                                    return new_txt
+
+                                _generate_aistudio_with_pace_fit(
+                                    page,
+                                    line["text"],
+                                    voice_direction,
+                                    out_wav,
+                                    path,
+                                    state,
+                                    n,
+                                    auto_retime_fn=_runtime_retime,
+                                )
+                                final_line_text = runtime_trimmed.get("text") or line["text"]
+                                save_narration_identity(out_wav, narration_identity(final_line_text, identity_direction, chosen_voice))
                                 existing[n] = out_wav
                                 aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
                 else:
@@ -1286,6 +1382,15 @@ def run_tts(
                         aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
             aud_progress.update("Voiceover ready.")
 
+        if retimed_any:
+            _, plan, state = c.project(path)
+            current_hash = c.plan_hash(plan)
+            speech_rows = [
+                (plan["script"][sc["scene"] - 1], sc)
+                for sc in plan["scenes"]
+                if sc["audio_mode"] not in ("native", "ambient")
+                or (sc["audio_mode"] == "native" and _native_clip_needs_tts_fallback(path, state, sc["scene"]))
+            ]
         final_voice_name = chosen_voice or "selected-ui-voice"
         if chosen_voice and not voice_lock_file.exists():
             store.save(voice_lock_file, {"voice_name": final_voice_name})

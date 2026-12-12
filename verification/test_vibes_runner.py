@@ -4680,6 +4680,258 @@ class VibesRunnerIntegrationTests(unittest.TestCase):
         self.assertIn("Ravi raises his lantern.", sent_thread_msgs[0])
         self.assertIn("Leaves sway softly.", rewritten_thread)
 
+    def test_scene24_rate_limit_switches_to_peer_chrome_and_rewrites_matching_winning_prompts(self):
+        prof2 = self.root / ".local/chrome-profile-2"
+        (prof2 / "Default").mkdir(parents=True, exist_ok=True)
+        plan_obj = plan(shots=24)
+        st_obj = c.read(self.proj.with_name("state.json"))
+        c.accept_plan(plan_obj, st_obj, "option-a")
+        c.save(self.proj, plan_obj)
+        c.save(self.proj.with_name("semantic-review.json"), review(plan_obj))
+        current_hash = c.plan_hash(plan_obj)
+        for key in ("CHAR-01-MEERA", "BG-01-ROOM") + tuple(f"opening-{i:03}" for i in range(1, 25)):
+            img = _png_file(self.proj.parent / f"{key}.png")
+            item = c.import_file(self.proj, img, "assets", key)
+            item.update(
+                plan_sha256=current_hash,
+                provider_asset_id=f"media-{key}",
+                provenance={
+                    "status": "verified-original",
+                    "sha256": item["sha256"],
+                    "provider_project_id": "p1",
+                    "provider_media_id": f"media-{key}",
+                    "submission_receipt": f"job-{key}",
+                },
+            )
+            st_obj["assets"][key] = item
+        for idx in range(1, 24):
+            st_obj.setdefault("selections", {})[str(idx)] = {"take": 1, "plan_sha256": current_hash}
+            st_obj.setdefault("vibes_batches", {})[str(idx)] = {
+                "active_batch_id": f"b-ok-{idx}",
+                "batches": {
+                    f"b-ok-{idx}": {
+                        "id": f"b-ok-{idx}",
+                        "phase": "generated",
+                        "take_urls": [f"https://vibes.ai/projects/acct-1/content/{idx}-0"],
+                        "submitted_prompt": f"SCENE {idx:02d} — Proven Winner\nSCENE ACTION: Meera raises lantern smoothly as mist drifts.\nMOUTH / DIALOGUE RULE: All characters keep relaxed closed mouths in quiet silence.\nCAMERA MOVEMENT: Slow push-in.",
+                    }
+                },
+            }
+        st_obj["gallery"] = {"id": "gal-24", "status": "continued"}
+        c.save(self.proj.with_name("state.json"), st_obj)
+        visual_prompts.compile_plan(self.proj)
+        c.save(
+            self.proj.with_name("browser-context.json"),
+            {
+                "vibes_project_url": "https://vibes.ai/projects/acct-1",
+                "vibes_project_id": "acct-1",
+                "vibes_project_url_2": "https://vibes.ai/projects/acct-2",
+                "vibes_project_id_2": "acct-2",
+            },
+        )
+
+        submit_log = []
+        cg_calls = []
+
+        @contextmanager
+        def fake_open(profile_dir=None, *, headless=False, download_dir=None):
+            acct = "acct-2" if profile_dir is not None and Path(profile_dir).resolve() == prof2.resolve() else "acct-1"
+            ctx = MagicMock()
+            pg = MagicMock(url=f"https://vibes.ai/projects/{acct}")
+            pg.is_closed.return_value = False
+            ctx.pages = [pg]
+            ctx.new_page.return_value = pg
+            yield ctx, Path(download_dir or self.root / "dl")
+
+        def fake_ensure(page, path_arg, ctx_arg, *, url_key="vibes_project_url", id_key="vibes_project_id", profile_label=""):
+            acct = "acct-2" if url_key == "vibes_project_url_2" else "acct-1"
+            return {url_key: f"https://vibes.ai/projects/{acct}", id_key: acct}
+
+        def fake_seq_submit(page, path_arg, scene_num, opening_file, motion_prompt, st, **kwargs):
+            acct = "acct-2" if "acct-2" in page.url else "acct-1"
+            submit_log.append((acct, scene_num, motion_prompt))
+            if acct == "acct-1":
+                raise vibes_runner._VibesRateLimited("Too many requests. Please wait before generating again.")
+            bid = f"b-win-{acct}-{scene_num}"
+            b = {
+                "id": bid,
+                "phase": "generated",
+                "submitted_prompt": motion_prompt,
+                "take_urls": [f"https://vibes.ai/projects/{acct}/content/{scene_num}-0"],
+            }
+            node = st.setdefault("vibes_batches", {}).setdefault(str(scene_num), {"batches": {}})
+            node.setdefault("batches", {})[bid] = b
+            node["active_batch_id"] = bid
+            return b
+
+        def fake_seq_review(page, path_arg, plan_arg, sc, batch, st, dl_dir, vfn, **kwargs):
+            if batch.get("take_urls"):
+                st.setdefault("selections", {})[str(sc["scene"])] = {"take": 1, "plan_sha256": current_hash}
+                vibes_runner._save_state(path_arg, st)
+                return True
+            return False
+
+        def fake_cg_rewrite(prompt_text: str, *, winning_examples=None, failure_reason: str = "") -> str:
+            cg_calls.append((prompt_text, list(winning_examples or ()), failure_reason))
+            return (
+                "SCENE 24 — Calm Finale\n"
+                "SCENE ACTION: Meera holds the lantern calmly as cool mist drifts across the threshold.\n"
+                "MOUTH / DIALOGUE RULE: All characters keep relaxed closed mouths in quiet silence.\n"
+                "CAMERA MOVEMENT: Slow gentle push-in."
+            )
+
+        with patch("studio.gallery.manifest", return_value={"id": "gal-24"}), \
+             patch("runtime.vibes_runner.open_session", fake_open), \
+             patch("runtime.vibes_runner._ensure_vibes_project", side_effect=fake_ensure), \
+             patch("runtime.vibes_runner._wait_for_vibes_composer", return_value=None), \
+             patch("runtime.vibes_runner._on_vibes_project_root", return_value=True), \
+             patch("runtime.vibes_runner._configure_and_submit_batch", side_effect=fake_seq_submit), \
+             patch("runtime.vibes_runner._review_and_download_batch", side_effect=fake_seq_review):
+            res = vibes_runner.run_vibes(
+                self.proj,
+                download_dir=self.root / "dl",
+                submit_gap_seconds=0.0,
+                max_in_flight=2,
+                poll_seconds=0.02,
+                timeout_seconds=10,
+                chatgpt_rewrite_fn=fake_cg_rewrite,
+            )
+
+        self.assertEqual(24, res["selected_scenes"])
+        self.assertEqual("acct-2", submit_log[-1][0])
+        self.assertEqual(24, submit_log[-1][1])
+        self.assertEqual(1, len(cg_calls))
+        self.assertTrue(any("Meera raises lantern smoothly as mist drifts." in ex for ex in cg_calls[0][1]))
+        self.assertIn("Too many requests", cg_calls[0][2])
+        self.assertIn("Calm Finale", submit_log[-1][2])
+
+    def test_daily_limit_flushes_queued_scenes_without_wasting_rewrites_and_detects_both_exhausted(self):
+        prof2 = self.root / ".local/chrome-profile-2"
+        (prof2 / "Default").mkdir(parents=True, exist_ok=True)
+        plan_obj = plan(shots=6)
+        st_obj = c.read(self.proj.with_name("state.json"))
+        c.accept_plan(plan_obj, st_obj, "option-a")
+        c.save(self.proj, plan_obj)
+        c.save(self.proj.with_name("semantic-review.json"), review(plan_obj))
+        current_hash = c.plan_hash(plan_obj)
+        for key in ("CHAR-01-MEERA", "BG-01-ROOM") + tuple(f"opening-{i:03}" for i in range(1, 7)):
+            img = _png_file(self.proj.parent / f"{key}.png")
+            item = c.import_file(self.proj, img, "assets", key)
+            item.update(
+                plan_sha256=current_hash,
+                provider_asset_id=f"media-{key}",
+                provenance={
+                    "status": "verified-original",
+                    "sha256": item["sha256"],
+                    "provider_project_id": "p1",
+                    "provider_media_id": f"media-{key}",
+                    "submission_receipt": f"job-{key}",
+                },
+            )
+            st_obj["assets"][key] = item
+        st_obj["gallery"] = {"id": "gal-6", "status": "continued"}
+        c.save(self.proj.with_name("state.json"), st_obj)
+        visual_prompts.compile_plan(self.proj)
+        c.save(
+            self.proj.with_name("browser-context.json"),
+            {
+                "vibes_project_url": "https://vibes.ai/projects/acct-1",
+                "vibes_project_id": "acct-1",
+                "vibes_project_url_2": "https://vibes.ai/projects/acct-2",
+                "vibes_project_id_2": "acct-2",
+            },
+        )
+
+        # Verify new daily/credit limit banners are detected accurately.
+        self.assertTrue(vibes_runner._is_vibes_generation_limit_error({"provider_error": "Daily limit reached"}))
+        self.assertTrue(vibes_runner._is_vibes_rate_limit_error({"provider_error": "429 Slow down"}))
+
+        submit_calls = []
+        cg_rewrite_scenes = []
+        lock = threading.Lock()
+
+        @contextmanager
+        def fake_open(profile_dir=None, *, headless=False, download_dir=None):
+            acct = "acct-2" if profile_dir is not None and Path(profile_dir).resolve() == prof2.resolve() else "acct-1"
+            ctx = MagicMock()
+            pg = MagicMock(url=f"https://vibes.ai/projects/{acct}")
+            pg.is_closed.return_value = False
+            ctx.pages = [pg]
+            ctx.new_page.return_value = pg
+            yield ctx, Path(download_dir or self.root / "dl")
+
+        def fake_ensure(page, path_arg, ctx_arg, *, url_key="vibes_project_url", id_key="vibes_project_id", profile_label=""):
+            acct = "acct-2" if url_key == "vibes_project_url_2" else "acct-1"
+            return {url_key: f"https://vibes.ai/projects/{acct}", id_key: acct}
+
+        def fake_submit(page, path_arg, scene_num, opening_file, motion_prompt, st, **kwargs):
+            acct = "acct-2" if "acct-2" in page.url else "acct-1"
+            with lock:
+                submit_calls.append((acct, scene_num))
+            if acct == "acct-1":
+                raise vibes_runner._VibesRateLimited("Daily limit reached for this account", generation_limit=True)
+            bid = f"b-ok-{acct}-{scene_num}"
+            batch = {
+                "id": bid,
+                "phase": "submitted",
+                "url": f"https://vibes.ai/projects/{acct}",
+                "submitted_prompt": motion_prompt,
+                "take_urls": [f"https://vibes.ai/projects/{acct}/content/{scene_num}-0"],
+            }
+            with vibes_runner._STATE_LOCK:
+                node = st.setdefault("vibes_batches", {}).setdefault(str(scene_num), {"batches": {}})
+                node.setdefault("batches", {})[bid] = batch
+                node["active_batch_id"] = bid
+            return batch
+
+        def fake_sync(page, path_arg, st, inf, *a, **k):
+            done = []
+            for e in list(inf):
+                e["batch"]["phase"] = "generated"
+                done.append(e)
+            return done
+
+        def fake_dl(page, path_arg, sc, batch, st, dl_dir, winner, take_urls, chash):
+            with vibes_runner._STATE_LOCK:
+                st.setdefault("selections", {})[str(sc["scene"])] = {"take": winner, "plan_sha256": chash}
+                vibes_runner._save_state(path_arg, st)
+
+        pass_rev = {
+            "takes": {"1": {"verdict": "pass", "start": "ok", "middle": "ok", "end": "ok", "motion": "ok", "speech": "N/A", "continuity": "ok"}},
+            "selected_take": 1,
+        }
+
+        def fake_cg(prompt_text: str, **kw) -> str:
+            cg_rewrite_scenes.append(prompt_text)
+            return "SCENE ACTION: Gentle lantern glow and mist.\nCAMERA MOVEMENT: Slow push-in."
+
+        with patch("studio.gallery.manifest", return_value={"id": "gal-6"}), \
+             patch("runtime.vibes_runner.open_session", fake_open), \
+             patch("runtime.vibes_runner._ensure_vibes_project", side_effect=fake_ensure), \
+             patch("runtime.vibes_runner._wait_for_vibes_composer", return_value=None), \
+             patch("runtime.vibes_runner._on_vibes_project_root", return_value=True), \
+             patch("runtime.vibes_runner._submit_vibes_batch", side_effect=fake_submit), \
+             patch("runtime.vibes_runner._sync_batch_takes", side_effect=fake_sync), \
+             patch("runtime.vibes_runner._capture_take_contact_sheets", return_value=({}, {})), \
+             patch("runtime.vision_fallback.review_vibes_takes", return_value=pass_rev), \
+             patch("runtime.vibes_runner._download_and_select_winner", side_effect=fake_dl):
+            res = vibes_runner.run_vibes(
+                self.proj,
+                download_dir=self.root / "dl",
+                submit_gap_seconds=0.0,
+                max_in_flight=2,
+                poll_seconds=0.02,
+                timeout_seconds=10,
+                chatgpt_rewrite_fn=fake_cg,
+            )
+
+        self.assertEqual(6, res["selected_scenes"])
+        # Account 1 hit daily limit ONCE on its first attempt and flushed its queued scenes cleanly without extra retries!
+        acct1_calls = [sc for acct, sc in submit_calls if acct == "acct-1"]
+        self.assertEqual(1, len(acct1_calls))
+        # ChatGPT rewrite ran ONLY once for the actively blocked scene, NOT for untouched queued scenes 2..3!
+        self.assertEqual(1, len(cg_rewrite_scenes))
+
 
 if __name__ == "__main__":
     unittest.main()

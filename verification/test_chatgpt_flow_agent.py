@@ -363,7 +363,7 @@ class _FakeChatGPTPage:
                 self.turns.append(SAMPLE_STORY_REPLY)
             elif "REFERENCE-SHEET IMAGE PROMPT" in text:
                 self.turns.append(SAMPLE_CHARS_REPLY)
-            elif "Break the script into 6" in text:
+            elif "Break the script into ~5" in text or "Break the script into 6" in text:
                 self.continue_pending = True
                 self.turns.append(SAMPLE_ANIM_PART1)
 
@@ -960,7 +960,7 @@ class ChatGPTAndFlowAgentTests(unittest.IsolatedAsyncioTestCase):
             built = chatgpt_runner.build_from_chatgpt(plan_path, idea_choice="idea-1", timeout_seconds=12, poll_seconds=0.01)
 
         self.assertEqual(1, len(sent_prompts))
-        self.assertIn("Break the script into 6", sent_prompts[0])
+        self.assertIn("Break the script into ~5", sent_prompts[0])
         self.assertEqual(4, built["scenes"])
         steps_saved = c.read(proj_dir / "chatgpt-steps.json")
         self.assertTrue(steps_saved.get("animation_complete"))
@@ -1695,3 +1695,386 @@ class ChatGPTAndFlowAgentTests(unittest.IsolatedAsyncioTestCase):
              patch("runtime.chatgpt_runner._is_streaming", return_value=False):
             with self.assertRaisesRegex(TimeoutError, "signed in; transient UI stall"):
                 chatgpt_runner._send_and_wait_reply(stall_page, "Test", timeout_seconds=1, poll_seconds=0.05)
+
+    def test_step6_prompt_uses_5s_clips_and_condense_tightens_oversized_hindi_lines(self):
+        anim_prompt = cp.render_animation_prompt(duration_seconds=60)
+        self.assertIn("~5 second scenes", anim_prompt)
+        self.assertIn("CLIP LENGTH: 5 seconds", anim_prompt)
+        self.assertIn("NEVER exceed 13 words", anim_prompt)
+
+        student_23w = "सुबह रवि गायब था। कमरे में सिर्फ एक लाल चूड़ी मिली और दीवार पर लिखा था... अब अगली सुहागरात तुम्हारी पत्नी की होगी!"
+        condensed_det = cp.condense_hindi_line(student_23w, max_words=12, allow_llm=False)
+        self.assertLessEqual(len(condensed_det.split()), 12)
+        self.assertIn("रवि", condensed_det)
+        self.assertIn("सुहागरात", condensed_det)
+
+        condensed_llm = cp.condense_hindi_line(
+            student_23w,
+            max_words=12,
+            allow_llm=True,
+            llm_fn=lambda _txt, **_kw: {"text": "सुबह रवि गायब था। दीवार पर लिखा था—अगली सुहागरात तुम्हारी पत्नी की!"},
+        )
+        self.assertLessEqual(len(condensed_llm.split()), 12)
+
+        scenes = [
+            {"scene": 1, "audio_mode": "narration", "speech_text": "रात को ठंडी हवा चली।"},
+            {"scene": 2, "audio_mode": "native", "speech_text": student_23w},
+            {"scene": 3, "audio_mode": "narration", "speech_text": student_23w},
+        ]
+        cp.tighten_oversized_scenes(scenes, max_words=12, trigger_words=13, allow_llm=False)
+        self.assertEqual("रात को ठंडी हवा चली।", scenes[0]["speech_text"])
+        self.assertEqual(student_23w, scenes[1]["speech_text"])  # native speech untouched
+        self.assertLessEqual(len(scenes[2]["speech_text"].split()), 12)
+
+    def test_ten_minute_wave_batching_context_rollover_and_flow_partial_zip_recovery(self):
+        from unittest.mock import MagicMock
+
+        # 1. Verify 10-minute wave prompt preserves full worked-example quality for 20-scene waves & fresh context handoff.
+        wave1 = cp.render_animation_batch_prompt(
+            duration_seconds=600,
+            start_scene=1,
+            end_scene=20,
+            target_scenes=120,
+        )
+        wave2_fresh = cp.render_animation_batch_prompt(
+            duration_seconds=600,
+            start_scene=21,
+            end_scene=40,
+            target_scenes=120,
+            characters=[{"id": "CHAR-01-KABIR", "tag": "@CHAR-01-KABIR", "name": "Kabir", "look_summary": "Glasses, brown jacket"}],
+            story_text="रात के बारह बजे कबीर पुरानी हवेली के बाहर पहुँचा।",
+            fresh_thread=True,
+        )
+        self.assertIn("SCENE 01 through SCENE 20 (of 120 total scenes)", wave1)
+        self.assertIn("WORKED EXAMPLES", wave1)
+        self.assertIn("LOCKED CHARACTERS", wave2_fresh)
+        self.assertIn("@CHAR-01-KABIR", wave2_fresh)
+        self.assertIn("SCENE 21 through SCENE 40 (of 120 total scenes)", wave2_fresh)
+
+        # 2. Verify build_from_chatgpt batches long builds AND recovers automatically from _ChatGPTContextFullError
+        #    during both Step 6 generation AND _simplify_all_scenes_in_chat!
+        proj_dir = self.projects / "long-rollover-proj"
+        proj_dir.mkdir(parents=True)
+        plan_path = proj_dir / "plan.json"
+        picked = {"id": "idea-1", "index": 1, "title": "हवेली का रहस्य", "hook": "Midnight mist", "monster": "Chudail"}
+        plan = {
+            "format": "antigravity.horror.v1",
+            "title": "Haveli Mystery",
+            "target_seconds": 240,  # 48 target scenes (>25 triggers wave batching!)
+            "script_source": "scratch",
+            "video_provider": "vibes",
+            "workflow_mode": "chatgpt",
+            "script_options": [picked],
+            "script": [],
+            "characters": [],
+            "backgrounds": [],
+            "scenes": [],
+        }
+        c.save(plan_path, plan)
+        c.save(proj_dir / "state.json", {"created_at": c.now()})
+        lifecycle.bind_new_project(plan_path)
+
+        def _make_scenes_text(start_n: int, end_n: int) -> str:
+            blocks = []
+            for n in range(start_n, end_n + 1):
+                blocks.append(
+                    f"### SCENE {n:02d} — Whisper {n}\n"
+                    f"**TIMESTAMP:** 00:00 – 00:05 (5 sec)\n"
+                    f"**ASSETS:** Misty stone courtyard + @CHAR-01-KABIR\n"
+                    f"**SPEAKER:** NARRATOR (layer in edit)\n"
+                    f"**STILL IMAGE PROMPT:**\n"
+                    f"2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, misty stone courtyard at night, @CHAR-01-KABIR standing with warm iron lantern, cold teal moonlight, flat 2D vector art, no text, no watermark, --ar 16:9.\n"
+                    f"**ANIMATION + AUDIO PROMPT:**\n"
+                    f"CLIP LENGTH: 5 seconds\n"
+                    f"SCENE ACTION: @CHAR-01-KABIR raises his lantern calmly as mist drifts across the yard.\n"
+                    f"MOUTH / DIALOGUE RULE: All characters keep relaxed closed mouths in quiet silence.\n"
+                    f"CAMERA MOVEMENT: Slow push-in toward @CHAR-01-KABIR.\n"
+                    f"**SOUND DESIGN:** Soft night wind. *(Narrator VO \"रात के अंधेरे में हवेली का दरवाज़ा कांप उठा।\" layered in editing.)*"
+                )
+            return "\n\n---\n\n".join(blocks)
+
+        fake_page = MagicMock(url="https://chatgpt.com/c/conv-old-main")
+        fake_page.is_closed.return_value = False
+        fake_ctx = MagicMock()
+        fake_ctx.pages = [fake_page]
+
+        @contextmanager
+        def _fake_open(*args, **kwargs):
+            dl = self.local / "dl-long"
+            dl.mkdir(parents=True, exist_ok=True)
+            yield fake_ctx, dl
+
+        chat_calls = []
+
+        def _fake_send_reload(pg, target_url, prompt_text, **kwargs):
+            chat_calls.append((target_url, prompt_text))
+            idx = len(chat_calls)
+            if idx == 1:
+                return SAMPLE_STORY_REPLY, "https://chatgpt.com/c/conv-long-1"
+            if idx == 2:
+                return SAMPLE_CHARS_REPLY, "https://chatgpt.com/c/conv-long-1"
+            if idx == 3:
+                return _make_scenes_text(1, 20), "https://chatgpt.com/c/conv-long-1"
+            if idx == 4:
+                # Simulate ChatGPT hitting conversation context limit mid-long build!
+                raise chatgpt_runner._ChatGPTContextFullError("ChatGPT conversation reached its context window limit.")
+            if idx == 5:
+                return _make_scenes_text(21, 40), "https://chatgpt.com/c/conv-long-2-fresh"
+            return _make_scenes_text(41, 48), "https://chatgpt.com/c/conv-long-2-fresh"
+
+        with patch("runtime.chatgpt_runner.open_session", side_effect=_fake_open), \
+             patch("runtime.chatgpt_runner.select_page", return_value=fake_page), \
+             patch("runtime.chatgpt_runner._ensure_chatgpt_ready"), \
+             patch("runtime.chatgpt_runner._send_with_transient_reload", side_effect=_fake_send_reload):
+            built = chatgpt_runner.build_from_chatgpt(
+                plan_path, idea_choice="idea-1", timeout_seconds=12, poll_seconds=0.01, simplify_prompts=False
+            )
+
+        self.assertEqual(48, built["scenes"])
+        saved_ctx = c.read(proj_dir / "browser-context.json")
+        self.assertEqual("https://chatgpt.com/c/conv-long-2-fresh", saved_ctx["chatgpt_thread_url"])
+        # Confirm handoff context carried story + locked character tag into fresh chat!
+        self.assertIn("CONTEXT HANDOFF FOR CONTINUING STORYBOARD", chat_calls[4][1])
+        self.assertIn("@CHAR-01-KABIR", chat_calls[4][1])
+        self.assertIn("SCENE 21 through SCENE 40", chat_calls[4][1])
+
+        # 3. Verify _simplify_all_scenes_in_chat rotates to a fresh chat cleanly upon _ChatGPTContextFullError!
+        simp_rows = [{"scene": i, "title": f"S{i}", "motion_prompt": f"Legacy prompt {i}"} for i in (1, 2)]
+        simp_page = MagicMock(url="https://chatgpt.com/c/conv-simp-1")
+        simp_page.is_closed.return_value = False
+        simp_calls = []
+
+        def _fake_simp_send(pg, msg, **kw):
+            simp_calls.append(msg[:50])
+            if len(simp_calls) == 2:
+                raise chatgpt_runner._ChatGPTContextFullError("Context window full")
+            sc_num = 1 if len(simp_calls) == 1 else 2
+            return (
+                f"SCENE {sc_num:02d}\nCLIP LENGTH: 5 seconds\nSCENE ACTION\n@CHAR-01-KABIR stands calmly.\nCAMERA MOVEMENT\nSlow push-in.",
+                f"https://chatgpt.com/c/conv-simp-{'1' if len(simp_calls) == 1 else '2'}",
+            )
+
+        with patch("runtime.chatgpt_runner._ensure_chatgpt_ready"), \
+             patch("runtime.chatgpt_runner._send_and_wait_reply", side_effect=_fake_simp_send):
+            final_url, final_map = chatgpt_runner._simplify_all_scenes_in_chat(
+                MagicMock(new_page=lambda: simp_page),
+                fake_page,
+                plan_path,
+                simp_rows,
+                {},
+                simplify_url="https://chatgpt.com/c/conv-simp-1",
+                timeout_seconds=12,
+                poll_seconds=0.01,
+            )
+        self.assertEqual("https://chatgpt.com/c/conv-simp-2", final_url)
+        self.assertEqual({"1", "2"}, set(final_map.keys()))
+
+        # 4. Verify Flow Agent imports partial ZIP images FIRST and recovers missing scene 4 without losing @CHAR PNG!
+        flow_dir = self.projects / "flow-partial-rec"
+        flow_dir.mkdir(parents=True)
+        fp_path = flow_dir / "plan.json"
+        small_plan = {
+            "format": "antigravity.horror.v1",
+            "title": "Flow Partial Recovery",
+            "target_seconds": 60,
+            "script_source": "scratch",
+            "video_provider": "vibes",
+            "workflow_mode": "chatgpt",
+            "script_options": [
+                {"id": "idea-1", "title": "Flow Partial Recovery", "text": " ".join(["रात के अंधेरे में हवा चली।"] * 4)},
+                {"id": "idea-2", "title": "Flow Alt", "text": " ".join(["पीपल के नीचे सन्नाटा था।"] * 4)},
+            ],
+            "script": [{"scene": i, "speaker": "NARRATOR", "text": "रात के अंधेरे में हवा चली।"} for i in range(1, 5)],
+            "characters": [{"id": "CHAR-01-KABIR", "tag": "@CHAR-01-KABIR", "name": "Kabir", "reference_prompt": "2D Kabir sheet"}],
+            "backgrounds": [],
+            "scenes": [
+                {
+                    "scene": i,
+                    "title": f"S{i}",
+                    "opening": f"Misty yard {i}",
+                    "action": "Mist drifts",
+                    "camera": "Slow push-in",
+                    "ending": "Hold",
+                    "effects": "Fog",
+                    "image_prompt": f"2D courtyard {i}",
+                    "still_image_prompt": f"2D courtyard {i} with @CHAR-01-KABIR",
+                    "motion_prompt": f"SCENE {i:02d}\nCLIP LENGTH: 5 seconds\nSCENE ACTION\n@CHAR-01-KABIR stands.\nCAMERA MOVEMENT\nSlow push-in.",
+                    "opening_characters": ["CHAR-01-KABIR"],
+                    "characters": ["CHAR-01-KABIR"],
+                    "background": "",
+                    "audio_mode": "narration",
+                    "continuity_from_previous": "Opening beat" if i == 1 else f"Continues from scene {i - 1}",
+                    "sound_cues": [],
+                }
+                for i in range(1, 5)
+            ],
+        }
+        st_fp = {"created_at": c.now()}
+        c.accept_plan(small_plan, st_fp, "idea-1")
+        c.save(fp_path, small_plan)
+        c.save(flow_dir / "state.json", st_fp)
+        c.save(
+            flow_dir / "semantic-review.json",
+            {"format": "hermes.semantic-review.v1", "plan_sha256": c.plan_hash(small_plan), "scenes": [{"scene": i, "setting_consistent": True, "missing_characters": [], "camera_safe": True} for i in range(1, 5)]},
+        )
+        lifecycle.control_file().unlink(missing_ok=True)
+        lifecycle.bind_new_project(fp_path)
+
+        zip1 = self.root / "partial1.zip"
+        zip2 = self.root / "partial2.zip"
+        src_p = self.root / "zip_partial"
+        _make_png(src_p / "@CHAR-01-KABIR.png", (15, 25, 35))
+        for n in (1, 2, 3):
+            _make_png(src_p / f"scene {n}.png", (20 * n, 30, 40))
+        with zipfile.ZipFile(zip1, "w") as zf:
+            for nm in ("@CHAR-01-KABIR.png", "scene 1.png", "scene 2.png", "scene 3.png"):
+                zf.write(src_p / nm, arcname=nm)
+        _make_png(src_p / "scene 4.png", (90, 80, 70))
+        with zipfile.ZipFile(zip2, "w") as zf:
+            zf.write(src_p / "scene 4.png", arcname="scene 4.png")
+
+        fake_fl = _FakeFlowAgentPage(zip1)
+        orig_on_click = fake_fl.on_click
+
+        def _recovery_aware_click(selector: str) -> None:
+            before_len = len(fake_fl.sent_prompts)
+            orig_on_click(selector)
+            if len(fake_fl.sent_prompts) > before_len and "scene 4 (" in fake_fl.sent_prompts[-1].lower() and "scene 1 (" not in fake_fl.sent_prompts[-1].lower():
+                fake_fl.media_items.append({"media_id": "m-s4-rec", "src": "https://flow.google.com/s4r", "src_key": "s4r", "label": "scene 4"})
+
+        fake_fl.on_click = _recovery_aware_click
+        zip_calls = []
+
+        def _dl_seq(pg, dl_dir, **kw):
+            zip_calls.append(1)
+            return zip1 if len(zip_calls) == 1 else zip2
+
+        @contextmanager
+        def _fake_fl_open(*a, **kw):
+            dl = self.local / "dl-fl-rec"
+            dl.mkdir(parents=True, exist_ok=True)
+            yield NS(pages=[fake_fl]), dl
+
+        with patch("runtime.flow_agent_runner.open_session", _fake_fl_open), \
+             patch("runtime.flow_agent_runner.select_page", return_value=fake_fl), \
+             patch("runtime.flow_agent_runner._click_download_project_zip", side_effect=_dl_seq), \
+             patch("runtime.flow_agent_runner.Telegram.call", return_value={"message_id": 10}):
+            res_fl = flow_agent_runner.run_flow_agent(fp_path, timeout_seconds=12, poll_seconds=0.01, send_gallery=False)
+
+        self.assertEqual(2, len(zip_calls))
+        self.assertEqual(4, res_fl["assets"])
+        st_final = c.read(flow_dir / "state.json")
+        # Crucial check: @CHAR-01-KABIR retained its verified PNG file across the recovery import!
+        self.assertIsNotNone(st_final["assets"]["CHAR-01-KABIR"]["file"])
+        self.assertTrue(all(f"opening-{i:03}" in st_final["assets"] for i in range(1, 5)))
+
+    def test_flow_agent_side_panel_rightmost_submit_and_automatic_standard_flow_fallback(self):
+        from playwright.sync_api import sync_playwright
+
+        # 1. Verify Playwright targets ONLY the <aside> right-side Flow Agent contenteditable input and Send button
+        #    (even when the bottom canvas has a disabled 'Start generation' + 'What do you want to create?' box).
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+            context = browser.new_context(viewport={"width": 1280, "height": 720})
+            page = context.new_page()
+            try:
+                page.set_content(
+                    """<!doctype html><html><body style="margin:0">
+                    <div id="bottom" style="position:fixed;left:220px;bottom:20px;width:500px">
+                        <textarea aria-label="What do you want to create?" style="width:360px;height:40px"></textarea>
+                        <button aria-label="Start generation" disabled>Start generation</button>
+                    </div>
+                    <aside style="position:fixed;right:0;top:0;width:380px;height:700px">
+                        <button aria-label="Close">right_panel_close</button>
+                        <div id="agent-box" contenteditable="true" role="textbox" aria-label="Ask Flow..." style="width:320px;height:60px"></div>
+                        <button id="agent-send" aria-label="Send" style="width:40px;height:40px"
+                            onclick="window._sentText = document.getElementById('agent-box').innerText.trim(); document.getElementById('agent-box').innerText='';">Send</button>
+                    </aside>
+                    </body></html>"""
+                )
+                flow_agent_runner._fill_and_send_side_panel(page, "Create @CHAR-01-KABIR sheet in 16:9")
+                sent_val = page.evaluate("() => window._sentText || ''")
+                bottom_val = page.eval_on_selector("#bottom textarea", "el => el.value")
+                self.assertIn("@CHAR-01-KABIR", sent_val)
+                self.assertEqual("", bottom_val)
+            finally:
+                context.close()
+                browser.close()
+
+        # 2. When Flow Agent side panel fails or times out, run_flow_agent releases lock cleanly and falls back
+        #    automatically to runtime.flow_runner.run_flow instead of telling students to click manually.
+        fb_dir = self.projects / "flow-auto-fallback"
+        fb_dir.mkdir(parents=True)
+        fb_plan = fb_dir / "plan.json"
+        p_obj = {
+            "format": "antigravity.horror.v1",
+            "title": "Auto Fallback",
+            "target_seconds": 60,
+            "script_source": "scratch",
+            "video_provider": "vibes",
+            "workflow_mode": "chatgpt",
+            "script_options": [
+                {"id": "idea-1", "title": "Auto Fallback", "text": "रात को ठंडी हवा चली।"},
+                {"id": "idea-2", "title": "Alt", "text": "पीपल के नीचे सन्नाटा था।"},
+            ],
+            "script": [{"scene": 1, "speaker": "NARRATOR", "text": "रात को ठंडी हवा चली।"}],
+            "characters": [{"id": "CHAR-01-KABIR", "tag": "@CHAR-01-KABIR", "name": "Kabir", "reference_prompt": "2D Kabir"}],
+            "backgrounds": [],
+            "scenes": [
+                {
+                    "scene": 1,
+                    "title": "S1",
+                    "opening": "Misty yard",
+                    "action": "Mist drifts",
+                    "camera": "Slow push-in",
+                    "ending": "Hold",
+                    "effects": "Fog",
+                    "image_prompt": "2D courtyard",
+                    "still_image_prompt": "2D courtyard with @CHAR-01-KABIR",
+                    "motion_prompt": "SCENE 01\nCLIP LENGTH: 5 seconds\nSCENE ACTION\n@CHAR-01-KABIR stands.\nCAMERA MOVEMENT\nSlow push-in.",
+                    "opening_characters": ["CHAR-01-KABIR"],
+                    "characters": ["CHAR-01-KABIR"],
+                    "background": "",
+                    "audio_mode": "narration",
+                    "continuity_from_previous": "Opening beat",
+                    "sound_cues": [],
+                }
+            ],
+        }
+        st_fb = {"created_at": c.now()}
+        c.accept_plan(p_obj, st_fb, "idea-1")
+        c.save(fb_plan, p_obj)
+        c.save(fb_dir / "state.json", st_fb)
+        c.save(
+            fb_dir / "semantic-review.json",
+            {"format": "hermes.semantic-review.v1", "plan_sha256": c.plan_hash(p_obj), "scenes": [{"scene": 1, "setting_consistent": True, "missing_characters": [], "camera_safe": True}]},
+        )
+        lifecycle.control_file().unlink(missing_ok=True)
+        lifecycle.bind_new_project(fb_plan)
+
+        fake_pg = _FakeFlowAgentPage(self.root / "unused.zip")
+        fake_pg.url = "https://flow.google.com/project/fb-proj-1"
+        run_flow_calls = []
+
+        @contextmanager
+        def _fake_open_fb(*a, **kw):
+            dl = self.local / "dl-fb"
+            dl.mkdir(parents=True, exist_ok=True)
+            yield NS(pages=[fake_pg]), dl
+
+        def _fake_std_flow(proj_arg, **kwargs):
+            # Acquire lock inside run_flow to verify run_flow_agent released store.lock before fallback!
+            with flow_agent_runner.store.lock(Path(proj_arg).parent):
+                run_flow_calls.append((str(proj_arg), kwargs))
+            return {"project": str(proj_arg), "flow_project_url": "https://flow.google.com/project/fb-proj-1", "assets_ready": 2, "gallery": {"sent": True}}
+
+        with patch("runtime.flow_agent_runner.open_session", _fake_open_fb), \
+             patch("runtime.flow_agent_runner.select_page", return_value=fake_pg), \
+             patch("runtime.flow_agent_runner._open_flow_agent_side_panel", side_effect=RuntimeError("Could not open Google Flow Agent side panel ('Flow agent' -> 'Use side panel').")), \
+             patch("runtime.flow_runner.run_flow", side_effect=_fake_std_flow):
+            res = flow_agent_runner.run_flow_agent(fb_plan, timeout_seconds=5, poll_seconds=0.01, send_gallery=True)
+
+        self.assertEqual("standard-fallback", res["flow_mode"])
+        self.assertEqual(2, res["assets"])
+        self.assertEqual(1, len(run_flow_calls))
+        self.assertTrue(run_flow_calls[0][1]["send_gallery"])

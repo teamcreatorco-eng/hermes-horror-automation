@@ -116,12 +116,51 @@ class PlanChecks(unittest.TestCase):
         self.assertTrue(approved_res['quality_warnings'])
 
     def test_large_durations_enforce_minimum_scenes_and_words(self):
+        import contextlib
+        import io
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from studio import cli, core as c
+
         p_short = plan(seconds=600, shots=20)
         res_short = check_plan(p_short, review(p_short), pre_approval=True)
         self.assertFalse(res_short['ready'])
         errs = '\n'.join(res_short['structural_errors'])
+        warns = '\n'.join(res_short['quality_warnings'])
         self.assertIn('109 scenes (got 20)', errs)
-        self.assertIn('545 words', errs)
+        self.assertIn('545 words', warns)
+
+        # Shorter Hindi word counts below target word heuristic warn without blocking check_plan or accept-script.
+        p_few_words = plan(seconds=600, shots=110)
+        for row in p_few_words['script']:
+            row['text'] = 'रात सुनसान।'
+        p_few_words['script_options'][0]['text'] = ' '.join(row['text'] for row in p_few_words['script'])
+        res_few = check_plan(p_few_words, review(p_few_words), pre_approval=True)
+        self.assertTrue(res_few['ready'])
+        self.assertEqual([], res_few['structural_errors'])
+        self.assertIn('545 words', '\n'.join(res_few['quality_warnings']))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / 'projects' / 'short-words-ok'
+            proj_dir.mkdir(parents=True)
+            proj = proj_dir / 'plan.json'
+            c.save(proj, p_few_words)
+            c.save(proj_dir / 'state.json', {'created_at': '2026-01-01T00:00:00Z'})
+            c.save(proj_dir / 'semantic-review.json', review(p_few_words))
+            buf = io.StringIO()
+            with patch.object(c, 'ROOT', root), \
+                 patch.object(c, 'LOCAL', root / '.local'), \
+                 patch.object(c, 'PROJECTS', root / 'projects'), \
+                 patch('runtime.run_lifecycle.require_active'), \
+                 patch.object(sys, 'argv', ['studio.py', 'accept-script', '--project', str(proj), '--source', 'option-a']), \
+                 contextlib.redirect_stdout(buf):
+                cli.main()
+            import json
+            self.assertEqual('option-a', json.loads(buf.getvalue())['accepted_script'])
+            self.assertEqual(c.plan_hash(c.read(proj)), c.read(proj.with_name('state.json'))['approval']['plan_sha256'])
 
         # Post-approval check softens duration gaps to warnings so in-flight legacy runs remain runnable.
         res_post = check_plan(p_short, review(p_short), pre_approval=False)

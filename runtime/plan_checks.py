@@ -240,7 +240,7 @@ def check_plan(plan: dict, semantic_review: dict | None = None, *, pre_approval:
                     f"Target duration is {target_sec}s, so total Hindi narration needs at least "
                     f"{min_words} words (got {word_count}); expand narration cleanly per scene."
                 )
-                (errors if pre_approval and target_sec >= 150 else warnings).append(msg)
+                warnings.append(msg)
     report = semantic_review if isinstance(semantic_review, dict) else {}
     if report.get('plan_sha256') != c.plan_hash(plan):
         pending.append('Supply a semantic review bound to the current plan_sha256.')

@@ -24,7 +24,9 @@ _CHATGPT_THREAD_RE = re.compile(r"https?://(?:chat\.openai\.com|chatgpt\.com)/c/
 _HUMAN_GATE_RE = re.compile(r"verify you are human|just a moment|checking your browser|cloudflare|turnstile|captcha", re.I)
 _CONTEXT_FULL_RE = re.compile(
     r"context\s+window\s+full|start\s+a\s+new\s+chat\s+with\s+an\s+automatic\s+summary|"
-    r"reached\s+(?:the|your)\s+(?:maximum|context|conversation)\s+length",
+    r"reached\s+(?:the|your)\s+(?:maximum|context|conversation)\s+length|"
+    r"this\s+conversation\s+(?:is\s+too\s+long|has\s+reached)|"
+    r"maximum\s+length\s+for\s+this\s+conversation",
     re.I,
 )
 
@@ -486,6 +488,68 @@ def _send_with_transient_reload(
         )
 
 
+def _build_context_rollover_prompt(
+    idea: dict,
+    story_raw: str,
+    characters: list[dict],
+    next_prompt: str,
+) -> str:
+    """Build a self-contained handoff prompt when opening a fresh ChatGPT chat after context exhaustion."""
+    parts = [f"STORY IDEA: {idea.get('title', 'Hindi Horror')} — {idea.get('hook') or idea.get('brief') or ''}"]
+    if story_raw:
+        trimmed_story = story_raw.strip()
+        if len(trimmed_story) > 5500:
+            trimmed_story = f"{trimmed_story[:2500]}\n...\n{trimmed_story[-2800:]}"
+        parts.append(f"FULL STORY SO FAR:\n{trimmed_story}")
+    if characters:
+        char_summary = "\n".join(
+            f"- {ch.get('tag') or '@' + ch['id']} ({ch.get('name', '')}): {ch.get('look_summary', '')}"
+            for ch in characters
+            if isinstance(ch, dict) and ch.get("id")
+        )
+        if char_summary:
+            parts.append(f"LOCKED CHARACTER TAGS:\n{char_summary}")
+    parts.append(f"CONTINUE IN THIS NEW THREAD NOW:\n{next_prompt}")
+    return "\n\n".join(parts)
+
+
+def _send_with_context_rollover(
+    page,
+    target_url: str,
+    prompt_text: str,
+    *,
+    timeout_seconds: int,
+    poll_seconds: float,
+    ready_pred=None,
+    rollover_builder=None,
+) -> tuple[str, str]:
+    """Run a ChatGPT turn and seamlessly open a fresh thread on context-window exhaustion."""
+    try:
+        return _send_with_transient_reload(
+            page,
+            target_url,
+            prompt_text,
+            timeout_seconds=timeout_seconds,
+            poll_seconds=poll_seconds,
+            ready_pred=ready_pred,
+        )
+    except _ChatGPTContextFullError:
+        fresh_prompt = rollover_builder(prompt_text) if callable(rollover_builder) else prompt_text
+        _ensure_chatgpt_ready(
+            page,
+            selectors.CHATGPT_URL,
+            timeout_ms=max(5000, timeout_seconds * 1000),
+        )
+        return _send_with_transient_reload(
+            page,
+            selectors.CHATGPT_URL,
+            fresh_prompt,
+            timeout_seconds=timeout_seconds,
+            poll_seconds=poll_seconds,
+            ready_pred=ready_pred,
+        )
+
+
 def _resolve_thread_url(proj_dir: Path) -> str:
     """Return saved ChatGPT conversation URL for this project, preferring active rewrite/simplify threads."""
     candidates = (
@@ -684,6 +748,17 @@ def _simplify_all_scenes_in_chat(
     owns_page = simplify_page is not source_page
     cur_url = dest
     thread_started = bool(_CHATGPT_THREAD_RE.match(dest) and any(_is_valid_simplified_prompt(v) for v in simplified_map.values()))
+    turns_in_thread = 0
+
+    def _roll_simplify_thread() -> None:
+        nonlocal cur_url, thread_started, turns_in_thread
+        _ensure_chatgpt_ready(simplify_page, selectors.CHATGPT_URL, timeout_ms=max(5000, timeout_seconds * 1000))
+        if timeout_seconds >= 20:
+            simplify_page.wait_for_timeout(400)
+        cur_url = selectors.CHATGPT_URL
+        thread_started = False
+        turns_in_thread = 0
+
     try:
         _ensure_chatgpt_ready(simplify_page, dest, timeout_ms=max(5000, timeout_seconds * 1000))
         if timeout_seconds >= 20:
@@ -692,26 +767,46 @@ def _simplify_all_scenes_in_chat(
             skey = str(row["scene"])
             if _is_valid_simplified_prompt(str(simplified_map.get(skey) or "")):
                 continue
+            if turns_in_thread >= 25:
+                _roll_simplify_thread()
+
+            def _send_simplify_turn(prompt_msg: str, is_retry: bool = False) -> tuple[str, str]:
+                nonlocal turns_in_thread
+                try:
+                    return _send_and_wait_reply(
+                        simplify_page,
+                        prompt_msg,
+                        timeout_seconds=timeout_seconds,
+                        poll_seconds=poll_seconds,
+                        ready_pred=_simplify_reply_ready,
+                    )
+                except _ChatGPTContextFullError:
+                    _roll_simplify_thread()
+                    fresh_msg = _build_simplify_prompt_message(row, is_first=True)
+                    if is_retry:
+                        fresh_msg = (
+                            f"{fresh_msg}\n\n"
+                            "Return the COMPLETE simplified prompt (SCENE title, CLIP LENGTH, SCENE ACTION, and CAMERA MOVEMENT) — "
+                            "do not stop after the SCENE header."
+                        )
+                    return _send_and_wait_reply(
+                        simplify_page,
+                        fresh_msg,
+                        timeout_seconds=timeout_seconds,
+                        poll_seconds=poll_seconds,
+                        ready_pred=_simplify_reply_ready,
+                    )
+
             msg = _build_simplify_prompt_message(row, is_first=not thread_started)
-            raw_reply, cur_url = _send_and_wait_reply(
-                simplify_page,
-                msg,
-                timeout_seconds=timeout_seconds,
-                poll_seconds=poll_seconds,
-                ready_pred=_simplify_reply_ready,
-            )
+            raw_reply, cur_url = _send_simplify_turn(msg)
+            turns_in_thread += 1
             if (
                 not thread_started
                 and re.search(r"do you want me to|shall i regenerate|would you like me to", raw_reply, re.I)
                 and not re.search(r"SCENE\s+ACTION|CAMERA\s+MOVEMENT", raw_reply, re.I)
             ):
-                raw_reply, cur_url = _send_and_wait_reply(
-                    simplify_page,
-                    _SIMPLIFY_FIRST_LINE,
-                    timeout_seconds=timeout_seconds,
-                    poll_seconds=poll_seconds,
-                    ready_pred=_simplify_reply_ready,
-                )
+                raw_reply, cur_url = _send_simplify_turn(_SIMPLIFY_FIRST_LINE)
+                turns_in_thread += 1
             simplified = _extract_rewritten_prompt(raw_reply)
             if not _is_valid_simplified_prompt(simplified) and timeout_seconds >= 20:
                 for _ in range(3):
@@ -728,13 +823,8 @@ def _simplify_all_scenes_in_chat(
                     "Return the COMPLETE simplified prompt (SCENE title, CLIP LENGTH, SCENE ACTION, and CAMERA MOVEMENT) — "
                     "do not stop after the SCENE header."
                 )
-                raw_reply, cur_url = _send_and_wait_reply(
-                    simplify_page,
-                    retry_msg,
-                    timeout_seconds=timeout_seconds,
-                    poll_seconds=poll_seconds,
-                    ready_pred=_simplify_reply_ready,
-                )
+                raw_reply, cur_url = _send_simplify_turn(retry_msg, is_retry=True)
+                turns_in_thread += 1
                 simplified = _extract_rewritten_prompt(raw_reply)
             if not _is_valid_simplified_prompt(simplified):
                 raise ValueError(
@@ -1123,10 +1213,24 @@ def build_from_chatgpt(
                 if need_main_steps:
                     _ensure_chatgpt_ready(page, thread_url, timeout_ms=max(5000, timeout_seconds * 1000))
 
+                from runtime.plan_checks import duration_requirements
+
+                dur_req = duration_requirements({"target_seconds": target_sec})
+                mins = max(1, round(target_sec / 60.0))
+                min_expected = dur_req[0] if dur_req else max(6, mins * 7)
+                target_scenes = max(min_expected, round(max(15, target_sec) / 5.0))
+                wave_size = 20
+                use_batched_step6 = target_scenes > 25
+
                 # Step 3: Hinglish story generation
                 if not story_raw:
-                    story_raw, thread_url = _send_with_transient_reload(
-                        page, thread_url, story_prompt, timeout_seconds=timeout_seconds, poll_seconds=poll_seconds
+                    story_raw, thread_url = _send_with_context_rollover(
+                        page,
+                        thread_url,
+                        story_prompt,
+                        timeout_seconds=timeout_seconds,
+                        poll_seconds=poll_seconds,
+                        rollover_builder=lambda p: _build_context_rollover_prompt(picked, "", [], p),
                     )
                     _save_context(path, {"chatgpt_thread_url": thread_url})
                     _save_chatgpt_steps(
@@ -1143,8 +1247,13 @@ def build_from_chatgpt(
 
                 # Step 4: Character reference sheet prompts
                 if not chars_raw or not characters:
-                    chars_raw, thread_url = _send_and_wait_reply(
-                        page, char_prompt, timeout_seconds=timeout_seconds, poll_seconds=poll_seconds
+                    chars_raw, thread_url = _send_with_context_rollover(
+                        page,
+                        thread_url,
+                        char_prompt,
+                        timeout_seconds=timeout_seconds,
+                        poll_seconds=poll_seconds,
+                        rollover_builder=lambda p: _build_context_rollover_prompt(picked, story_raw, [], p),
                     )
                     characters = cp.parse_character_prompts(chars_raw)
                     _save_context(path, {"chatgpt_thread_url": thread_url})
@@ -1163,30 +1272,66 @@ def build_from_chatgpt(
 
                 # Skip Step 5 (background plates) per owner workflow — proceed directly to Step 6!
                 if parsed_anim is None:
-                    anim_raw, thread_url = _send_and_wait_reply(
-                        page, anim_prompt, timeout_seconds=timeout_seconds, poll_seconds=poll_seconds
+                    first_step6_prompt = (
+                        cp.render_animation_batch_prompt(
+                            duration_seconds=target_sec,
+                            start_scene=1,
+                            end_scene=min(wave_size, target_scenes),
+                            target_scenes=target_scenes,
+                            characters=characters,
+                            story_text=story_raw,
+                            fresh_thread=False,
+                        )
+                        if use_batched_step6
+                        else anim_prompt
+                    )
+                    anim_raw, thread_url = _send_with_context_rollover(
+                        page,
+                        thread_url,
+                        first_step6_prompt,
+                        timeout_seconds=timeout_seconds,
+                        poll_seconds=poll_seconds,
+                        rollover_builder=lambda _p: (
+                            cp.render_animation_batch_prompt(
+                                duration_seconds=target_sec,
+                                start_scene=1,
+                                end_scene=min(wave_size, target_scenes),
+                                target_scenes=target_scenes,
+                                characters=characters,
+                                story_text=story_raw,
+                                fresh_thread=True,
+                            )
+                            if use_batched_step6
+                            else _build_context_rollover_prompt(picked, story_raw, characters, anim_prompt)
+                        ),
                     )
                     if not re.search(r"(?im)^(?:#{1,4}\s*)?(?:\*\*)?SCENE\s+\d+\b", anim_raw):
-                        anim_raw, thread_url = _send_and_wait_reply(
+                        confirm_msg = (
+                            "Yes — proceed immediately right now without asking questions. Separate #BGD background plates are skipped: describe each 2D environment inline inside STILL IMAGE PROMPT and ACTIVE ENVIRONMENT using the @CHAR character tags from above, and output ALL complete scenes start-to-finish starting strictly from SCENE 1."
+                        )
+                        anim_raw, thread_url = _send_with_context_rollover(
                             page,
-                            "Yes — proceed immediately right now without asking questions. Separate #BGD background plates are skipped: describe each 2D environment inline inside STILL IMAGE PROMPT and ACTIVE ENVIRONMENT using the @CHAR character tags from above, and output ALL complete scenes start-to-finish starting strictly from SCENE 1.",
+                            thread_url,
+                            confirm_msg,
                             timeout_seconds=timeout_seconds,
                             poll_seconds=poll_seconds,
+                            rollover_builder=lambda p: _build_context_rollover_prompt(picked, story_raw, characters, f"{anim_prompt}\n\n{p}"),
                         )
                     parsed_anim = cp.parse_animation_prompts(anim_raw, characters=characters, story_text=story_raw)
+                    _save_context(path, {"chatgpt_thread_url": thread_url})
                     _save_chatgpt_steps(
                         path,
                         {
                             "thread_url": thread_url,
-                            "animation_prompt": anim_prompt,
+                            "animation_prompt": first_step6_prompt,
                             "animation_raw": anim_raw,
                             "parsed_scenes": parsed_anim["scenes"],
                         },
                     )
 
-                mins = max(1, round(target_sec / 60.0))
-                min_expected = max(6, mins * 7)
-                for _cont in range(4):
+                max_cont_waves = 12 if use_batched_step6 else 4
+                stalled_waves = 0
+                for _cont in range(max_cont_waves):
                     if not need_main_steps:
                         break
                     got = len(parsed_anim["scenes"])
@@ -1197,20 +1342,55 @@ def build_from_chatgpt(
                             re.I,
                         )
                     )
-                    too_short_for_duration = got < max(4, int(min_expected * 0.6))
+                    required_floor = max(min_expected, int(target_scenes * 0.92)) if use_batched_step6 else max(4, int(min_expected * 0.6))
+                    too_short_for_duration = got < required_floor
                     if not ends_midway and not too_short_for_duration:
                         break
                     next_scene = got + 1
-                    more_raw, thread_url = _send_and_wait_reply(
+                    wave_end = min(next_scene + wave_size - 1, target_scenes)
+                    cont_msg = (
+                        cp.render_animation_batch_prompt(
+                            duration_seconds=target_sec,
+                            start_scene=next_scene,
+                            end_scene=wave_end,
+                            target_scenes=target_scenes,
+                            characters=characters,
+                            story_text=story_raw,
+                            fresh_thread=False,
+                        )
+                        if use_batched_step6
+                        else f"Continue generating the remaining scenes cleanly in the EXACT same format starting strictly from SCENE {next_scene} up to the final scene of the story."
+                    )
+                    more_raw, thread_url = _send_with_context_rollover(
                         page,
-                        f"Continue generating the remaining scenes cleanly in the EXACT same format starting strictly from SCENE {next_scene} up to the final scene of the story.",
+                        thread_url,
+                        cont_msg,
                         timeout_seconds=timeout_seconds,
                         poll_seconds=poll_seconds,
+                        rollover_builder=lambda _p, ns=next_scene, we=wave_end: cp.render_animation_batch_prompt(
+                            duration_seconds=target_sec,
+                            start_scene=ns,
+                            end_scene=we,
+                            target_scenes=target_scenes,
+                            characters=characters,
+                            story_text=story_raw,
+                            fresh_thread=True,
+                        ),
                     )
-                    if f"SCENE {next_scene}" not in more_raw.upper() and f"SCENE  {next_scene}" not in more_raw.upper():
-                        break
+                    if not re.search(rf"SCENE\s+0*{next_scene}\b", more_raw, re.I):
+                        stalled_waves += 1
+                        if stalled_waves >= 2 or not use_batched_step6:
+                            break
+                        continue
                     anim_raw = anim_raw + "\n\n" + more_raw
                     parsed_anim = cp.parse_animation_prompts(anim_raw, characters=characters, story_text=story_raw)
+                    if len(parsed_anim["scenes"]) <= got:
+                        stalled_waves += 1
+                        if stalled_waves >= 2:
+                            break
+                    else:
+                        stalled_waves = 0
+                    _save_context(path, {"chatgpt_thread_url": thread_url})
                     _save_chatgpt_steps(
                         path,
                         {
@@ -1249,6 +1429,9 @@ def build_from_chatgpt(
 
         if do_simplify and parsed_anim is not None and simplified_map:
             _apply_simplified_prompts(parsed_anim["scenes"], simplified_map)
+
+        if parsed_anim is not None and parsed_anim.get("scenes"):
+            cp.tighten_oversized_scenes(parsed_anim["scenes"], max_words=12, trigger_words=13, allow_llm=True)
 
         plan, review_rows, _ = cp.build_chatgpt_plan_from_outputs(
             plan,

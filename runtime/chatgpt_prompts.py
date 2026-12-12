@@ -375,6 +375,58 @@ def render_animation_prompt(*, duration_seconds: int) -> str:
     )
 
 
+def render_animation_batch_prompt(
+    *,
+    duration_seconds: int,
+    start_scene: int,
+    end_scene: int,
+    target_scenes: int,
+    characters: list[dict] | None = None,
+    story_text: str = "",
+    fresh_thread: bool = False,
+) -> str:
+    """Render one chunked Step 6 prompt wave (e.g. Scenes 1..20 of 120) preserving full 2-minute prompt quality."""
+    s_start = max(1, int(start_scene))
+    s_end = max(s_start, int(end_scene))
+    total = max(s_end, int(target_scenes))
+    base = render_animation_prompt(duration_seconds=duration_seconds)
+    wave_rule = (
+        f"IMPORTANT WAVE RULE FOR THIS {format_duration_label(duration_seconds)} VIDEO: "
+        f"Output ONLY scenes SCENE {s_start:02d} through SCENE {s_end:02d} (of {total} total scenes) right now — "
+        f"give EVERY single scene in this range the EXACT same vivid 2D STILL IMAGE PROMPT richness, "
+        f"calm ~5s ANIMATION + AUDIO PROMPT quality, and crisp <=12 spoken Hindi word SOUND DESIGN VO "
+        f"as a 2-minute video (never compress, skip, or summarize scenes; stop cleanly after SCENE {s_end:02d})."
+    )
+    if s_start == 1 and not fresh_thread:
+        return re.sub(
+            r"Generate ALL scenes start to finish in order right now in one response[^\n]*",
+            wave_rule,
+            base,
+            count=1,
+        )
+    if not fresh_thread:
+        return (
+            f"Now continue cleanly with the NEXT batch using the EXACT same ### SCENE NN format, "
+            f"@CHAR tags, inline vivid 2D STILL IMAGE PROMPTs, calm <=420-char ANIMATION + AUDIO PROMPTs, "
+            f"and crisp 7–12 Hindi word Narrator VO lines: output ONLY scenes SCENE {s_start:02d} through "
+            f"SCENE {s_end:02d} (of {total} total scenes), covering the next chronological part of the story without repeating earlier scenes or compressing details."
+        )
+    char_lines = "\n".join(
+        f"- {ch.get('tag') or '@' + ch['id']} ({ch.get('name', ch['id'])}): {ch.get('look_summary', '')}"
+        for ch in (characters or [])
+        if isinstance(ch, dict) and ch.get("id")
+    )
+    clean_story = " ".join(_strip_story_headers(story_text).split())
+    if len(clean_story) > 5500:
+        clean_story = f"{clean_story[:2500]} ... {clean_story[-2800:]}"
+    return (
+        f"CONTEXT HANDOFF FOR CONTINUING STORYBOARD ({format_duration_label(duration_seconds)}):\n"
+        f"LOCKED CHARACTERS:\n{char_lines or 'Use existing @CHAR tags.'}\n\n"
+        f"STORY SCRIPT:\n{clean_story}\n\n"
+        f"{re.sub(r'Generate ALL scenes start to finish in order right now in one response[^\\n]*', wave_rule, base, count=1)}"
+    )
+
+
 def _strip_code_fences(text: str) -> str:
     lines = [ln for ln in (text or "").splitlines() if not re.match(r"^\s*```", ln)]
     while lines and re.match(r"^\s*(?:copy\s+code|plain\s*text|plaintext|markdown|text)\s*$", lines[0], re.I):
@@ -455,6 +507,139 @@ def _split_story_sentences(story_text: str) -> list[str]:
         return []
     parts = [p.strip() for p in re.split(r"(?<=[।.!?])\s+", clean) if p.strip()]
     return parts or [clean]
+
+
+_STOP_FILLERS = {
+    "सिर्फ", "केवल", "ही", "तो", "फिर", "कि", "और", "लेकिन", "मगर", "जबकि", "क्योंकि", "अचानक", "बिल्कुल",
+}
+
+
+def _deterministic_condense_line(text: str, *, max_words: int = 12) -> str:
+    """Shorten an overlong spoken line at sentence/clause boundaries without chopping mid-phrase awkwardly."""
+    clean = " ".join(str(text or "").split()).strip()
+    words = clean.split()
+    if len(words) <= max_words:
+        return clean
+
+    # Split into natural Hindi/English sentences or dramatic clauses keeping terminal punctuation.
+    clauses = [
+        p.strip()
+        for p in re.split(r"(?<=[।!?])\s+|(?:\.\.\.|…|—|;)\s*", clean)
+        if p.strip()
+    ]
+    if len(clauses) >= 2:
+        first_c = clauses[0]
+        last_c = clauses[-1]
+        if first_c != last_c:
+            pair = f"{first_c} {last_c}".strip()
+            if len(pair.split()) <= max_words:
+                return pair
+        if len(last_c.split()) <= max_words:
+            # Prefer adding the crispest preceding clause if it still fits within budget.
+            acc = last_c
+            for cand in reversed(clauses[:-1]):
+                merged = f"{cand} {acc}".strip()
+                if len(merged.split()) <= max_words:
+                    acc = merged
+                    break
+            if len(acc.split()) >= 4:
+                return acc
+        if len(first_c.split()) <= max_words and len(first_c.split()) >= 4:
+            return first_c
+
+    # Try sub-clause comma splits cleanly.
+    sub = [s.strip(" ,") for s in clean.split(",") if s.strip(" ,")]
+    if len(sub) >= 2:
+        picked = sub[0]
+        for s in sub[1:]:
+            if len(f"{picked}, {s}".split()) <= max_words:
+                picked = f"{picked}, {s}"
+        if 4 <= len(picked.split()) <= max_words:
+            if not re.search(r"[।!?]$", picked) and re.search(r"[।!?]$", clean):
+                picked += clean[-1]
+            return picked
+
+    # Trim non-essential connecting fillers first, then cap cleanly at max_words.
+    pruned = [w for w in words if w.strip("।,!?;:\"'…-") not in _STOP_FILLERS]
+    base = pruned if len(pruned) >= max(4, min(len(words), max_words)) else words
+    sliced = base[:max_words]
+    out = " ".join(sliced).rstrip(" ,;:-")
+    if re.search(r"[।!?]$", clean) and not re.search(r"[।!?]$", out):
+        out += clean[-1]
+    return out
+
+
+def condense_hindi_line(
+    text: str,
+    *,
+    max_words: int = 12,
+    allow_llm: bool = True,
+    llm_fn=None,
+) -> str:
+    """Condense an overlong spoken narration/offscreen line into <= max_words crisp natural Hindi words."""
+    clean = " ".join(str(text or "").split()).strip()
+    if len(clean.split()) <= max_words:
+        return clean
+
+    had_dev = bool(_DEVANAGARI_RE.search(clean))
+    if allow_llm:
+        try:
+            if llm_fn is not None:
+                data = llm_fn(clean, max_words=max_words)
+            else:
+                from runtime import settings, storyboard_builder as sb
+
+                if (settings.credentials().get("NVIDIA_API_KEY") or "").strip():
+                    prompt = (
+                        f"Condense this Hindi horror voiceover line cleanly so it stays strictly <= {max_words} spoken words "
+                        f"(ideal 7–{max_words} words), fits smoothly in a 5-second video clip at 1.0x speed, and keeps ALL key plot/twist meaning intact.\n"
+                        f"Return ONLY JSON: {{\"text\": \"...\"}}\n\n"
+                        f"Original ({len(clean.split())} words):\n{clean}"
+                    )
+                    data = sb.call_nvidia_json(
+                        prompt,
+                        system="Write crisp, complete, dramatic North Indian Hinglish/Hindi in Devanagari.",
+                        max_tokens=220,
+                        temperature=0.25,
+                        timeout=25.0,
+                        max_retries=2,
+                    )
+                else:
+                    data = None
+            cand = " ".join(str((data or {}).get("text") or "").split()).strip('"\'“” ')
+            if (
+                cand
+                and 3 <= len(cand.split()) <= max_words
+                and (not had_dev or bool(_DEVANAGARI_RE.search(cand)))
+            ):
+                return cand
+        except Exception:
+            pass
+
+    return _deterministic_condense_line(clean, max_words=max_words)
+
+
+def tighten_oversized_scenes(
+    scenes: list[dict],
+    *,
+    max_words: int = 12,
+    trigger_words: int = 13,
+    allow_llm: bool = True,
+    llm_fn=None,
+) -> list[dict]:
+    """Ensure every narration/offscreen scene line produced by ChatGPT fits a 5s clip at 1.0x voice speed."""
+    for row in scenes or []:
+        if row.get("audio_mode") not in ("narration", "offscreen"):
+            continue
+        raw_txt = " ".join(str(row.get("speech_text") or "").split())
+        if len(raw_txt.split()) > trigger_words:
+            row["speech_text"] = condense_hindi_line(
+                raw_txt,
+                max_words=max_words,
+                allow_llm=allow_llm,
+                llm_fn=llm_fn,
+            )
+    return scenes
 
 
 def parse_animation_prompts(
@@ -664,6 +849,8 @@ def parse_animation_prompts(
                 if not all_narr_missing:
                     slice_sents = slice_sents[:2]
                 chunk = " ".join(slice_sents).strip()
+                if len(chunk.split()) > 12:
+                    chunk = condense_hindi_line(chunk, max_words=12, allow_llm=False)
                 if chunk:
                     row["speech_text"] = chunk
         for row in narr_missing:

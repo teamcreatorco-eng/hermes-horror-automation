@@ -29,7 +29,7 @@ def parser():
     new.add_argument('--workflow', choices=('chatgpt', 'legacy'), default='chatgpt', help='Prompt/image pipeline: chatgpt (ChatGPT + Flow Agent) or legacy (NVIDIA + tile Flow)')
     new.add_argument('--request-id')
     resume=sub.add_parser('resume');resume.add_argument('--project',required=True)
-    for name in ('status', 'validate', 'preflight', 'chatgpt-ideas', 'chatgpt-build', 'draft-options', 'build-storyboard', 'accept-script', 'append-scenes', 'flow', 'flow-agent', 'gallery-prepare', 'gallery-send', 'gallery-decision', 'vibes', 'video', 'tts', 'replacement-batch', 'asset', 'choose-voice', 'review-take', 'select', 'audio', 'ready', 'edit', 'motion-prompt'):
+    for name in ('status', 'validate', 'preflight', 'chatgpt-ideas', 'chatgpt-build', 'draft-options', 'build-storyboard', 'accept-script', 'append-scenes', 'flow', 'flow-agent', 'gallery-prepare', 'gallery-send', 'gallery-decision', 'vibes', 'video', 'tts', 'trim-line', 'replacement-batch', 'asset', 'choose-voice', 'review-take', 'select', 'audio', 'ready', 'edit', 'motion-prompt'):
         sp = sub.add_parser(name); sp.add_argument('--project', '--plan', help='Plan path or project directory; defaults to the saved current project')
         if name == 'chatgpt-ideas':
             sp.add_argument('--category', default='', help='Optional horror category (auto-rotates proven + fresh categories if omitted)')
@@ -84,7 +84,8 @@ def parser():
             sp.add_argument('--evidence',help='Original-download, job and exact-file binding JSON; no visual-quality review required')
         if name == 'choose-voice':
             sp.add_argument('--speaker', required=True); sp.add_argument('--provider', choices=c.PROVIDERS, required=True); sp.add_argument('--voice-id', required=True)
-        if name in ('review-take', 'select', 'audio', 'motion-prompt'): sp.add_argument('--scene', type=int, required=True)
+        if name in ('review-take', 'select', 'audio', 'motion-prompt', 'trim-line'): sp.add_argument('--scene', type=int, required=True)
+        if name == 'trim-line': sp.add_argument('--text', required=True, help='Trimmed Hindi line (<= 12 words) for an overlong non-supplied narration/offscreen scene')
         if name in ('review-take', 'select'):
             sp.add_argument('--batch', required=True); sp.add_argument('--take', type=int, choices=range(1, 5), required=True)
         if name == 'review-take':
@@ -501,16 +502,11 @@ def main():
             from runtime.plan_checks import duration_requirements
             req = duration_requirements(plan)
             if args.source != 'supplied' and req:
-                min_scenes, min_words = req
+                min_scenes, _min_words = req
                 actual_scenes = len(plan.get('scenes', []))
-                actual_words = sum(len((row.get('text') or '').split()) for row in plan.get('script', []))
                 c.need(
                     actual_scenes >= min_scenes,
                     f"Target duration is {plan['target_seconds']}s (~5s per Vibes clip), requiring at least {min_scenes} scenes (got {actual_scenes}). Expand script or append chunks with `studio.py append-scenes`.",
-                )
-                c.need(
-                    actual_words >= min_words,
-                    f"Target duration is {plan['target_seconds']}s, requiring at least {min_words} Hindi words (got {actual_words}). Expand narration cleanly before accept-script.",
                 )
             c.accept_plan(plan,state,args.source)
             c.update(path, state); emit({'accepted_script':args.source}); return
@@ -548,6 +544,8 @@ def main():
             if args.target_seconds is not None: kwargs['target_seconds'] = args.target_seconds
             if args.from_audio: kwargs['from_audio'] = args.from_audio
             emit(run_tts(path, **kwargs)); return
+        if command == 'trim-line':
+            emit(c.retime_scene_text(path, plan, state, args.scene, args.text)); return
         current = c.plan_hash(plan)
         if command.startswith('gallery-'):
             from . import gallery

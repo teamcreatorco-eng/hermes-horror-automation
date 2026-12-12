@@ -17,12 +17,17 @@ if (Get-Command py -ErrorAction SilentlyContinue) {
         try { $pythonCandidates += (& py $version -c 'import sys;print(sys.executable)' 2>$null) } catch { }
     }
 }
-if (Get-Command python -ErrorAction SilentlyContinue) { $pythonCandidates += (Get-Command python).Source }
+if (Get-Command python -ErrorAction SilentlyContinue) {
+    $pyCmd = (Get-Command python).Source
+    if ($pyCmd -and $pyCmd -notlike '*\WindowsApps\*') { $pythonCandidates += $pyCmd }
+}
 $pythonPath = $null
 foreach ($candidate in $pythonCandidates) {
-    if (-not $candidate) { continue }
-    & $candidate -c 'import sys;sys.exit(0 if (3,11)<=sys.version_info[:2]<(3,14) else 1)' 2>$null
-    if ($LASTEXITCODE -eq 0) { $pythonPath=$candidate; break }
+    if (-not $candidate -or ($candidate -like '*\WindowsApps\*')) { continue }
+    try {
+        & $candidate -c 'import sys;sys.exit(0 if (3,11)<=sys.version_info[:2]<(3,14) else 1)' 2>$null
+        if ($LASTEXITCODE -eq 0) { $pythonPath=$candidate; break }
+    } catch { }
 }
 if (-not $pythonPath) {
     if ($CheckOnly) { throw 'Python 3.11-3.13 is required.' }

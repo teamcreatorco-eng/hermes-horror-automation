@@ -155,8 +155,10 @@ def configure():
         "python studio.py vibes, python studio.py tts, and python studio.py edit "
         "using the persistent .local/chrome-profile (and optional .local/chrome-profile-2 for Vibes).\n"
         "Vibes.ai is the sole video generator. Only Idea selection (3 ChatGPT ideas) and the numbered Telegram scene gallery are creative checkpoints. "
-        "studio.py tts generates per-scene narration by default (--chunk-mode scene, or --chunk-mode full when continuous audio is requested; never loop retries or switch providers on fit error). "
-        "When a CLI stage already updated Telegram (ideas card, LiveProgress, scene gallery, or final video), output ONLY [[SILENT]] so no extra chat message is sent. "
+        "studio.py flow-agent automatically opens Flow Agent and falls back to standard studio.py flow on side-panel/batch failure — NEVER ask the user to manually open Flow Agent or manually paste prompts in Chrome. "
+        "studio.py tts generates per-scene narration by default (--chunk-mode scene) and auto-trims overlong non-supplied narrator lines to fit 1.0x clip speed preserving Flow/Vibes assets; use studio.py trim-line if manual adjustment is ever needed (never ask the user to edit plan.json on fit errors). "
+        "Never edit, patch, or rewrite runtime/*.py, studio/*.py, prompts/*, or plan.json directly during a video run; if any CLI stage hits a blocker, report the exact CLI error cleanly. "
+        "When a CLI stage already updated Telegram (ideas card, LiveProgress, scene gallery, or final video), output strictly [[SILENT]] alone with NO extra text so no duplicate chat message is sent. "
         "Never print .env or secrets. Resume saved projects without duplicating queued jobs.\n"
         + telegram_policy
         + "\n"
