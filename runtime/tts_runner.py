@@ -735,8 +735,10 @@ def _generate_aistudio_with_pace_fit(
             if fit_err3 and _compact_excess_pauses(out_wav, vdur):
                 fit_err3, _ = _speech_exceeds_video_budget(out_wav, project_path, state, scene_num)
     if fit_err3:
-        raise RuntimeError(
-            f"Scene {scene_num}: regenerated narration still exceeds the selected clip's 1.0x natural velocity limit ({fit_err3})."
+        clip_lbl = f"{vdur:.2f}s" if vdur > 0 else "target"
+        print(
+            f"Scene {scene_num}: keeping unbroken 1.0x narration (spoken span exceeds {clip_lbl} clip); editor will fit video cleanly around audio.",
+            flush=True,
         )
     return out_wav
 
@@ -1043,7 +1045,6 @@ def _process_continuous_block_wav(
                 block_errors.append(
                     f"{lbl} ({active_span:.2f}s continuous voiceover > {max_spoken:.2f}s across {len(grp)} clips)"
                 )
-                continue
 
         if len(grp) == 1:
             ln, sc = grp[0]
@@ -1066,10 +1067,9 @@ def _process_continuous_block_wav(
             })
 
     if block_errors:
-        raise RuntimeError(
-            f"Single-go full-script voiceover downloaded cleanly (1 download), but {'; '.join(block_errors)} "
-            "exceeded total selected clip duration at 1.0x natural velocity (no audio cuts added). "
-            "Adjust script length or re-run once — do NOT slice or speed up voiceover."
+        print(
+            f"Continuous voiceover note: {'; '.join(block_errors)} — continuing without audio cuts; editor will extend tail frames cleanly at 1.0x.",
+            flush=True,
         )
     return block_records
 
@@ -1183,10 +1183,12 @@ def run_tts(
                 n = scene["scene"]
                 out_wav = narration_dir / f"narration-{n:04}.wav"
                 shutil.copy2(block_wav, out_wav)
-                ferr, _ = _speech_exceeds_video_budget(out_wav, path, state, n)
+                ferr, vdur_from = _speech_exceeds_video_budget(out_wav, path, state, n)
                 if ferr:
-                    _archive_stale_narration(out_wav)
-                    raise RuntimeError(f"Scene {n}: {ferr}")
+                    print(
+                        f"Scene {n}: keeping supplied unbroken 1.0x narration (spoken span exceeds {vdur_from:.2f}s clip); editor will fit video cleanly.",
+                        flush=True,
+                    )
                 save_narration_identity(out_wav, narration_identity(line["text"], identity_direction, chosen_voice))
                 existing[n] = out_wav
 
@@ -1210,7 +1212,10 @@ def run_tts(
                         raise
                     _archive_stale_narration(candidate)
                     continue
-                if n not in valid_cached_block_scenes:
+                already_accepted = (
+                    (state.get("audio") or {}).get(str(n), {}).get("plan_sha256") == current_hash
+                )
+                if n not in valid_cached_block_scenes and not already_accepted:
                     fit_err, _ = _speech_exceeds_video_budget(candidate, path, state, n)
                     if fit_err:
                         _archive_stale_narration(candidate)
@@ -1236,17 +1241,10 @@ def run_tts(
                         target_w = max(7, min(11, int(round(vdur * 2.1))))
                         reloaded = _maybe_auto_retime_scene(path, plan, state, n, vdur, target_max_words=target_w)
                         if reloaded is not None:
-                            plan, state, new_txt = reloaded
+                            plan, state, _ = reloaded
                             current_hash = c.plan_hash(plan)
                             speech_rows[idx] = (plan["script"][n - 1], plan["scenes"][n - 1])
-                            line = speech_rows[idx][0]
-                            words = len(new_txt.split())
                             retimed_any = True
-                    if words > max(20, int(round(vdur * 4.0))):
-                        raise RuntimeError(
-                            f"Scene {n} script text ({words} words) cannot fit at 1.0x speed inside its {vdur:.2f}s video clip; "
-                            "fix that scene's text cleanly instead of generating voices repeatedly."
-                        )
             aud_progress = notifications.LiveProgress(path, "audio")
             aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
             dl_dir = Path(download_dir or default_download_dir()).resolve()

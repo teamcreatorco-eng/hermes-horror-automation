@@ -1019,7 +1019,8 @@ class TTSRunnerTests(unittest.TestCase):
         self.assertEqual(1, len(saved_state.get("audio_blocks", [])))
         self.assertEqual([1, 2], saved_state["audio_blocks"][0]["scenes"])
 
-        # True total overflow (>6.00s) fails after strictly 1 download without retrying or chopping pauses.
+        # True total overflow (>6.00s) completes with strictly 1 download without failing or chopping pauses,
+        # and editor cleanly extends the tail video frames around the unbroken 1.0x narration.
         seen_calls.clear()
 
         def fake_generate_over(_page, text, direction, target):
@@ -1041,12 +1042,20 @@ class TTSRunnerTests(unittest.TestCase):
              patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
              patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
              patch("runtime.tts_runner.generate_narration", side_effect=fake_generate_over):
-            with self.assertRaisesRegex(RuntimeError, r"1 download.*exceeded total selected clip duration"):
-                tts_runner.run_tts(proj, voice_name="Riko", chunk_mode="full", force=True)
+            res_over = tts_runner.run_tts(proj, voice_name="Riko", chunk_mode="full", force=True)
 
         self.assertEqual(1, len(seen_calls))  # Strictly 1 go, 1 download — zero retries!
+        self.assertEqual(2, res_over["narrated_scenes"])
+        p_over, st_over = c.read(proj), c.read(proj.with_name("state.json"))
+        with patch.object(c, "ready"), patch("studio.core.config", return_value={"preferences": {"skip_intro": True, "skip_logo": True, "skip_bgm": True, "skip_sfx": True}}):
+            dlv_over = editor.render(proj, p_over, st_over)
+        rep_over = c.read(dlv_over["edit_report"])
+        self.assertTrue(Path(dlv_over["video_path"]).is_file())
+        self.assertGreater(rep_over["inserted_story_holds"], 0)
+        self.assertGreaterEqual(dlv_over["duration_seconds"], 7.9)
+        self.assertEqual(1.0, rep_over["scenes"][0]["tempo_multiplier"])
 
-        # 3. Supplied scripts preserve verbatim lines (never auto-trimmed) and reject oversized >20w pre-Chrome.
+        # 3. Supplied scripts preserve verbatim lines (even 23-65 words!) without blocking pre-Chrome or in editor.
         p["script_source"] = "supplied"
         p["target_seconds"] = None
         p["script"][0]["text"] = " ".join(["शब्द"] * 65)
@@ -1059,10 +1068,33 @@ class TTSRunnerTests(unittest.TestCase):
         c.accept_plan(p, state, "supplied")
         c.save(proj, p)
         c.save(proj.with_name("state.json"), state)
-        with patch("runtime.tts_runner.open_session") as open_mock:
-            with self.assertRaisesRegex(RuntimeError, r"Scene 1 script text \(65 words\).*cannot fit"):
-                tts_runner.run_tts(proj, voice_name="Riko")
-        open_mock.assert_not_called()
+
+        def fake_sup_long(_page, _text, _dir, target):
+            editor.ff(["-v", "error", "-f", "lavfi", "-i", "sine=frequency=380:sample_rate=24000:duration=6.40", "-c:a", "pcm_s16le", str(target)])
+            return Path(target)
+
+        with patch("runtime.tts_runner.open_session", return_value=cm), \
+             patch("runtime.tts_runner.select_page", return_value=fake_page), \
+             patch("runtime.tts_runner._open_aistudio_composer"), \
+             patch("runtime.tts_runner._wait_for_ready_input"), \
+             patch("runtime.tts_runner._select_aistudio_voice", return_value="Riko"), \
+             patch("runtime.tts_runner._read_selected_voice", return_value="Riko"), \
+             patch("runtime.tts_runner.generate_narration", side_effect=fake_sup_long):
+            res_sup = tts_runner.run_tts(proj, voice_name="Riko", force=True)
+        # Re-running resume with already-accepted 6.40s audio does not re-open Chrome or archive valid WAVs.
+        with patch("runtime.tts_runner.open_session") as resume_open:
+            res_resume = tts_runner.run_tts(proj, voice_name="Riko")
+        resume_open.assert_not_called()
+        self.assertEqual(2, res_resume["narrated_scenes"])
+        self.assertEqual(2, res_sup["narrated_scenes"])
+        p_sup, st_sup = c.read(proj), c.read(proj.with_name("state.json"))
+        self.assertEqual(65, len(p_sup["script"][0]["text"].split()))
+        with patch.object(c, "ready"), patch("studio.core.config", return_value={"preferences": {"skip_intro": True, "skip_logo": True, "skip_bgm": True, "skip_sfx": True}}):
+            dlv_sup = editor.render(proj, p_sup, st_sup)
+        rep_sup = c.read(dlv_sup["edit_report"])
+        self.assertTrue(Path(dlv_sup["video_path"]).is_file())
+        self.assertGreater(rep_sup["inserted_story_holds"], 0)
+        self.assertEqual(0.0, rep_sup["dead_tail_trimmed_seconds"])
 
     def test_default_scene_chunk_mode_generates_paced_per_scene_audio_and_clears_blocks(self):
         proj = self.root / "projects/default-scene-tts/plan.json"

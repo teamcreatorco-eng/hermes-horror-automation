@@ -59,23 +59,46 @@ def logo_layout(canvas_width: int, canvas_height: int, logo_width: int, logo_hei
     }
 
 
-def _trim_scene_clip(src, dest, kept_frames, fps, enc_args, sig):
-    """Trim dead silent tail frames from a non-native scene while preserving exact source video signature."""
+def _reencode_scene_frame_count(src, dest, target_frames, fps, enc_args, sig, *, vf=None, label='Adjusted'):
+    """Trim or tail-extend a scene clip cleanly to target_frames while preserving exact source video format."""
     timescale, profile, level = enc_args
-    ff([
-        '-v', 'error', '-i', src, '-map', '0:v:0', '-an',
-        '-r', str(fps), '-frames:v', str(kept_frames),
+    cmd = ['-v', 'error', '-i', src, '-map', '0:v:0', '-an']
+    if vf:
+        cmd.extend(['-vf', vf])
+    cmd.extend([
+        '-r', str(fps), '-frames:v', str(target_frames),
         '-c:v', 'libx264', '-preset', 'fast', '-profile:v', profile, '-level:v', level,
         '-pix_fmt', 'yuv420p', '-video_track_timescale', str(timescale), '-crf', '16', dest,
     ])
-    _, trimmed_stream, _ = c.media(dest, 'video')
-    c.need(signature(trimmed_stream) == sig, f'Trimmed scene {dest.name} encoder cannot match source format')
+    ff(cmd)
+    _, out_stream, _ = c.media(dest, 'video')
+    c.need(signature(out_stream) == sig, f'{label} scene {dest.name} encoder cannot match source format')
     hashes = frame_hashes(dest)
-    c.need(len(hashes) == kept_frames, f'Trimmed scene {dest.name} produced {len(hashes)} frames, expected {kept_frames}')
-    return dest, kept_frames / float(fps), hashes
+    c.need(len(hashes) == target_frames, f'{label} scene {dest.name} produced {len(hashes)} frames, expected {target_frames}')
+    return dest, target_frames / float(fps), hashes
 
 
-def clean_speech(source, output, seconds, *, trim_to_speech: bool = False, fps: Fraction | None = None, min_trim_excess: float = 0.10):
+def _trim_scene_clip(src, dest, kept_frames, fps, enc_args, sig):
+    """Trim dead silent tail frames from a non-native scene while preserving exact source video signature."""
+    return _reencode_scene_frame_count(src, dest, kept_frames, fps, enc_args, sig, label='Trimmed')
+
+
+def _extend_scene_clip(src, dest, needed_frames, orig_frames, fps, enc_args, sig):
+    """Hold the last frame gently when untouched 1.0x narration exceeds source clip length."""
+    extra_sec = max(0.25, (int(needed_frames) - int(orig_frames)) / float(fps) + 0.5)
+    return _reencode_scene_frame_count(
+        src,
+        dest,
+        needed_frames,
+        fps,
+        enc_args,
+        sig,
+        vf=f'tpad=stop_mode=clone:stop_duration={extra_sec:.6f}',
+        label='Extended',
+    )
+
+
+def clean_speech(source, output, seconds, *, trim_to_speech: bool = False, fps: Fraction | None = None, min_trim_excess: float = 0.10, allow_extend: bool = False):
     raw = output.with_name(output.stem + '-raw.wav')
     ff(['-v', 'error', '-i', source, '-vn', '-af', 'aresample=48000,loudnorm=I=-14:TP=-2:LRA=7,aresample=48000', '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le', raw])
     _, _, duration = c.media(raw, 'audio')
@@ -107,17 +130,28 @@ def clean_speech(source, output, seconds, *, trim_to_speech: bool = False, fps: 
 
     rate = 1.0
     req = active_seconds / max_spoken
-    c.need(
-        active_seconds <= max_spoken,
-        f'{source.name}: narration requires {req:.2f}x speed (exceeds 1.0x natural velocity limit; '
-        f'{active_seconds:.2f}s > {max_spoken:.2f}s fit budget for {seconds:.2f}s clip). '
-        f'Re-record shorter/faster or generate a longer take; no voice speedup or video hold was added.',
-    )
+    orig_frames = max(1, round(seconds * float(fps))) if fps is not None else None
+    if active_seconds > max_spoken and not allow_extend:
+        c.need(
+            False,
+            f'{source.name}: narration requires {req:.2f}x speed (exceeds 1.0x natural velocity limit; '
+            f'{active_seconds:.2f}s > {max_spoken:.2f}s fit budget for {seconds:.2f}s clip). '
+            f'Re-record shorter/faster or generate a longer take; no voice speedup or video hold was added.',
+        )
 
     kept_frames = None
     lead_delay_ms = 100 if (seconds - active_seconds) >= 0.25 else 15
     lead_sec = lead_delay_ms / 1000.0
-    if trim_to_speech:
+    if active_seconds > max_spoken and allow_extend:
+        lead_delay_ms = 50
+        lead_sec = 0.050
+        natural = active_seconds + lead_sec + 0.12
+        if fps is not None and orig_frames is not None:
+            kept_frames = max(orig_frames + 1, math.ceil(natural * float(fps)))
+            out_seconds = kept_frames / float(fps)
+        else:
+            out_seconds = natural
+    elif trim_to_speech:
         # Keep voiceover completely unbroken and cap total dead air cleanly at <= 1.0s (no forced 3.6s silent floor).
         max_dead_air = 0.85
         tail_pad = min(0.70, max(0.12, max_dead_air - lead_sec))
@@ -130,8 +164,7 @@ def clean_speech(source, output, seconds, *, trim_to_speech: bool = False, fps: 
         excess = max(0.0, seconds - natural)
         untrimmed_dead = max(0.0, seconds - (active_seconds + lead_sec))
         should_trim = excess >= max(0.0, float(min_trim_excess)) or (untrimmed_dead > 1.0 and excess > 0.04)
-        if fps is not None:
-            orig_frames = max(1, round(seconds * float(fps)))
+        if fps is not None and orig_frames is not None:
             min_cut_frames = max(3, round(.10 * float(fps)))
             want_frames = min(orig_frames, max(6, math.ceil(natural * float(fps))))
             kept_frames = want_frames if (should_trim and (orig_frames - want_frames) >= min_cut_frames) else orig_frames
@@ -256,17 +289,16 @@ def _render_continuous_audio_block(
     orig_frames_list = [len(original_hashes[idx]) for idx in group_indices]
     block_raw_video = sum(durations[idx] for idx in group_indices)
     max_spoken = max(0.10, block_raw_video - 0.025)
-    req = active_span / max_spoken
-    c.need(
-        active_span <= max_spoken,
-        f'{blk_src.name}: continuous narration requires {req:.2f}x speed (exceeds 1.0x natural velocity limit; '
-        f'{active_span:.2f}s > {max_spoken:.2f}s across {len(group_indices)} clips={block_raw_video:.2f}s). '
-        f'Generate slightly brisker once in AI Studio or lengthen/adjust clips; no audio speedup, internal cut, or video hold was added.',
-    )
 
     should_trim = bool(trim_to_speech and not keep_full_scenes)
     total_orig_frames = sum(orig_frames_list)
-    if should_trim:
+    block_extended = False
+    if active_span > max_spoken:
+        block_extended = True
+        want_total_frames = max(total_orig_frames + 1, math.ceil((active_span + 0.050 + 0.12) * float(fps)))
+        kept_frames_list = list(orig_frames_list)
+        kept_frames_list[-1] += want_total_frames - total_orig_frames
+    elif should_trim:
         natural = min(block_raw_video, active_span + 0.65) if (active_span + 0.65 <= block_raw_video) else min(block_raw_video, active_span + 0.15)
         excess = max(0.0, block_raw_video - natural)
         min_cut_frames = max(3, round(max(0.0, float(min_trim_excess)) * float(fps)))
@@ -288,7 +320,7 @@ def _render_continuous_audio_block(
     s_b = plan['scenes'][group_indices[-1]]['scene']
     blk_out = work / f'block-{s_a:03}-{s_b:03}.wav'
     samples_out = round(block_used_dur * 48000)
-    lead_delay_ms = 100 if (active_span + 0.25 <= block_used_dur) else 15
+    lead_delay_ms = 50 if block_extended else (100 if (active_span + 0.25 <= block_used_dur) else 15)
     ff([
         '-v', 'error', '-i', str(blk_src), '-vn',
         '-af', (
@@ -343,7 +375,7 @@ def _render_continuous_audio_block(
         kf = kept_frames_list[j]
         used_d = kf / float(fps)
         orig_d = durations[idx]
-        if kf < orig_frames_list[j]:
+        if kf != orig_frames_list[j]:
             trim_targets[idx] = kf
         mode = 'native-tts-fallback' if plan['scenes'][idx]['audio_mode'] == 'native' else plan['scenes'][idx]['audio_mode']
         audits.append({
@@ -489,7 +521,9 @@ def render(path, plan, state, *, trim_to_speech: bool = True, keep_full_scenes: 
                 used_durations[g_idx] = g_audit['output_seconds']
                 if g_idx in trim_targets:
                     g_scene_num = plan['scenes'][g_idx]['scene']
-                    trim_jobs.append((g_idx, sources[g_idx], work / f'scene-{g_scene_num:03}-trim.mp4', trim_targets[g_idx]))
+                    g_kf = trim_targets[g_idx]
+                    g_suffix = 'ext' if g_kf > len(original_hashes[g_idx]) else 'trim'
+                    trim_jobs.append((g_idx, sources[g_idx], work / f'scene-{g_scene_num:03}-{g_suffix}.mp4', g_kf))
                 records.append({'scene': plan['scenes'][g_idx]['scene'], 'source': str(sources[g_idx]), 'duration': g_audit['output_seconds'], **g_audit})
             continue
         n = scene['scene']; wav = work/f'line-{n:03}.wav'
@@ -512,6 +546,7 @@ def render(path, plan, state, *, trim_to_speech: bool = True, keep_full_scenes: 
                 trim_to_speech=(False if keep_full_scenes else trim_to_speech),
                 fps=fps,
                 min_trim_excess=min_trim_excess,
+                allow_extend=True,
             )
             audit['mode'] = 'native-tts-fallback' if scene['audio_mode'] == 'native' else scene['audio_mode']
             kept_frames = audit.get('kept_frames')
@@ -532,13 +567,21 @@ def render(path, plan, state, *, trim_to_speech: bool = True, keep_full_scenes: 
                     audit['mixed_ambient_bed'] = True
                 except Exception:
                     pass
-            if kept_frames is not None and kept_frames < len(original_hashes[idx]):
-                trim_jobs.append((idx, src, work / f'scene-{n:03}-trim.mp4', kept_frames))
+            if kept_frames is not None and kept_frames != len(original_hashes[idx]):
+                suffix = 'ext' if kept_frames > len(original_hashes[idx]) else 'trim'
+                trim_jobs.append((idx, src, work / f'scene-{n:03}-{suffix}.mp4', kept_frames))
         used_durations[idx] = used_dur
         story_audio_entries.append((wav, used_dur)); records.append({'scene': n, 'source': str(src), 'duration': used_dur, **audit})
     if trim_jobs:
+        def _adjust_scene(item):
+            idx_j, src_j, dest_j, kf_j = item
+            orig_j = len(original_hashes[idx_j])
+            if kf_j > orig_j:
+                return _extend_scene_clip(src_j, dest_j, kf_j, orig_j, fps, enc_args, sig)
+            return _trim_scene_clip(src_j, dest_j, kf_j, fps, enc_args, sig)
+
         with ThreadPoolExecutor(max_workers=min(4, len(trim_jobs))) as pool:
-            futs = {pool.submit(_trim_scene_clip, src, dest, kf, fps, enc_args, sig): idx for idx, src, dest, kf in trim_jobs}
+            futs = {pool.submit(_adjust_scene, job): job[0] for job in trim_jobs}
             for fut, idx in futs.items():
                 dest, trim_dur, trim_hashes = fut.result()
                 used_sources[idx] = dest
@@ -638,11 +681,12 @@ def render(path, plan, state, *, trim_to_speech: bool = True, keep_full_scenes: 
     verified_duration = float(c.probe(final)['format']['duration'])
     expected_duration = intro_length + sum(used_durations)
     c.need(abs(verified_duration - expected_duration) < .12, 'Export duration mismatch')
-    trimmed_dead_total = round(sum(orig - used for orig, used in zip(durations, used_durations)), 3)
+    trimmed_dead_total = round(sum(max(0.0, orig - used) for orig, used in zip(durations, used_durations)), 3)
+    inserted_holds = sum(max(0, len(used_hashes[i]) - len(original_hashes[i])) for i in range(len(used_hashes)))
     report = {'output': str(final), 'plan_sha256': c.plan_hash(plan), 'duration_seconds': verified_duration,
               'intro_seconds': intro_length, 'logo': logo_report, 'story_frames': len(expected), 'source_story_frames_identical': (not trim_jobs and not logo_report),
               'dead_tail_trimmed_seconds': trimmed_dead_total,
-              'native_frame_rate': str(fps), 'inserted_story_holds': 0, 'captions': False, 'title': False,
+              'native_frame_rate': str(fps), 'inserted_story_holds': inserted_holds, 'captions': False, 'title': False,
               'added_music': bool(soundtrack_summary.get('music')), 'added_sfx': bool(soundtrack_summary.get('beds') or soundtrack_summary.get('spots')),
               'sfx_gain_db': soundtrack_summary.get('sfx_gain_db'), 'soundtrack': soundtrack_summary, 'audio_mix_plan': str(mix_plan_path) if mix_plan_path else None,
               'speech_only': 'Required; native tracks attested by listening reviewer, not machine-isolated', 'scenes': records,
