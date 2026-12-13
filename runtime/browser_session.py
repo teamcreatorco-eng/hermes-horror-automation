@@ -772,6 +772,29 @@ def _find_installed_chrome() -> str | None:
     return None
 
 
+def _find_playwright_chromium(*, auto_install: bool = False) -> str | None:
+    """Locate Playwright's bundled Chromium executable (optionally installing it automatically when missing)."""
+    def _probe() -> str | None:
+        try:
+            from playwright.sync_api import sync_playwright
+
+            with sync_playwright() as pw:
+                exe = getattr(pw.chromium, "executable_path", None)
+                if exe and Path(exe).is_file():
+                    return str(Path(exe))
+        except Exception:
+            return None
+        return None
+
+    found = _probe()
+    if found or not auto_install:
+        return found
+    result = subprocess.run([sys.executable, "-m", "playwright", "install", "chromium"], check=False)
+    if result.returncode != 0:
+        return None
+    return _probe()
+
+
 def _profile_chrome_pids(profile: Path) -> list[int]:
     """Return running Chrome PIDs whose command line targets this exact automation profile."""
     try:
@@ -880,9 +903,12 @@ def launch_login_sessions(
                 "Close only that profile's windows, then rerun login."
             )
 
-    chrome_exe = _find_installed_chrome()
+    chrome_exe = _find_installed_chrome() or _find_playwright_chromium(auto_install=True)
     if (len(specs) > 1 or detach) and not chrome_exe:
-        raise RuntimeError("Installed Google Chrome executable is required for multi-window or detached login.")
+        raise RuntimeError(
+            "Google Chrome or Playwright Chromium is required for multi-window or detached login, "
+            "and automatic Chromium download did not finish cleanly."
+        )
 
     if chrome_exe:
         popen_kwargs = _windows_visible_popen_kwargs(new_group=bool(detach))

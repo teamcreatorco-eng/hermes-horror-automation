@@ -855,6 +855,86 @@ class BrowserSessionTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             cli.parser().parse_args(["upscale"])
 
+    def test_fresh_pc_onboarding_fallbacks_for_chromium_ffmpeg_git_bash_and_partial_clone(self):
+        import subprocess
+        from setup import onboard
+        from runtime import windows_shell
+
+        # 1. Fresh PC without stock Google Chrome falls back cleanly to Playwright Chromium for dual detached login.
+        with patch("runtime.browser_session._find_installed_chrome", return_value=None), \
+             patch("runtime.browser_session._find_playwright_chromium", return_value="C:/ms-playwright/chrome.exe"), \
+             patch("runtime.browser_session._profile_chrome_pids", return_value=[]), \
+             patch("runtime.browser_session.subprocess.Popen", side_effect=[MagicMock(), MagicMock()]) as popen, \
+             patch("runtime.browser_session._wait_for_visible_profile_windows", return_value=True), \
+             patch("runtime.browser_session._surface_profile_window"):
+            res = browser_session.launch_login_sessions(count=2, detach=True)
+        self.assertTrue(res["opened"])
+        self.assertEqual(2, res["count"])
+        self.assertEqual("C:/ms-playwright/chrome.exe", popen.call_args_list[0][0][0][0])
+
+        # 2. Portable FFmpeg under .local/tools/ffmpeg/bin is discovered even without global PATH.
+        ff_dir = self.root / ".local/tools/ffmpeg/bin"
+        ff_dir.mkdir(parents=True, exist_ok=True)
+        (ff_dir / "ffmpeg.exe").write_text("exe", encoding="utf-8")
+        with patch.object(c, "_is_windows", return_value=True), \
+             patch("studio.core.shutil.which", return_value=None), \
+             patch.dict("os.environ", {"LOCALAPPDATA": ""}, clear=False):
+            self.assertEqual(str(ff_dir / "ffmpeg.exe"), c.binary("ffmpeg"))
+
+        # 3. Incomplete .local/runtime/hermes-agent clone from an interrupted download is wiped and re-cloned cleanly.
+        pins_file = self.root / "versions.json"
+        pins_file.write_text('{"hermes_repository":"https://example.invalid/hermes.git","hermes_commit":"abc123","playwright":"1.65.2"}', encoding="utf-8")
+        (self.root / ".env.example").write_text("NVIDIA_API_KEY=\nTELEGRAM_BOT_TOKEN=\n", encoding="utf-8")
+        (self.root / ".env").write_text("NVIDIA_API_KEY=k\nTELEGRAM_BOT_TOKEN=t\n", encoding="utf-8")
+        broken_source = self.root / ".local/runtime/hermes-agent"
+        broken_source.mkdir(parents=True, exist_ok=True)
+        (broken_source / "partial.tmp").write_text("half", encoding="utf-8")
+        fake_venv_py = broken_source / ("venv/Scripts/python.exe" if onboard._is_windows() else "venv/bin/python")
+
+        def _fake_subprocess_run(args, **_kw):
+            if args[:3] == ["git", "rev-parse", "HEAD"]:
+                return subprocess.CompletedProcess(args, 128, "", "fatal: not a git repository")
+            return subprocess.CompletedProcess(args, 0, "pip 25.0", "")
+
+        def _fake_onboard_run(args, cwd=None, env=None):
+            if args[:2] == ["git", "clone"]:
+                broken_source.mkdir(parents=True, exist_ok=True)
+                (broken_source / ".git").mkdir(exist_ok=True)
+                (broken_source / "pyproject.toml").write_text("[project]\nname='hermes'\n", encoding="utf-8")
+                fake_venv_py.parent.mkdir(parents=True, exist_ok=True)
+                fake_venv_py.write_text("py", encoding="utf-8")
+
+        with patch.object(onboard, "ROOT", self.root), \
+             patch.object(onboard, "LOCAL", self.root / ".local"), \
+             patch.object(onboard, "prerequisites", return_value={"python_supported": True, "git": True, "ffmpeg": True, "ffprobe": True}), \
+             patch("runtime.bootstrap_tls.dependency_environment", return_value={}), \
+             patch.object(onboard, "_has_chrome_installed", return_value=True), \
+             patch.object(onboard, "create_desktop_shortcut", return_value=None), \
+             patch.object(onboard.subprocess, "run", side_effect=_fake_subprocess_run), \
+             patch.object(onboard, "run", side_effect=_fake_onboard_run) as run_mock:
+            onboard.install()
+        self.assertTrue((broken_source / "pyproject.toml").is_file())
+        self.assertFalse((broken_source / "partial.tmp").exists())
+        self.assertTrue(any(call.args[0][:2] == ["git", "clone"] for call in run_mock.call_args_list))
+
+        # 4. macOS /usr/bin/git shim without Xcode CLT is reported as git=False.
+        with patch.object(onboard.sys, "platform", "darwin"), \
+             patch.object(onboard, "_which_tool", return_value="/usr/bin/git"), \
+             patch.object(onboard.subprocess, "run", return_value=subprocess.CompletedProcess(["xcode-select", "-p"], 2)):
+            self.assertFalse(onboard._working_git())
+
+        # 5. PortableGit in .local/tools/git resolves cleanly on Windows when PATH lacks Git.
+        pgit = self.root / ".local/tools/git"
+        (pgit / "bin").mkdir(parents=True, exist_ok=True)
+        (pgit / "usr/bin").mkdir(parents=True, exist_ok=True)
+        (pgit / "cmd").mkdir(parents=True, exist_ok=True)
+        (pgit / "bin/bash.exe").write_text("exe", encoding="utf-8")
+        (pgit / "usr/bin/msys-2.0.dll").write_text("dll", encoding="utf-8")
+        (pgit / "cmd/git.exe").write_text("exe", encoding="utf-8")
+        with patch("runtime.windows_shell.shutil.which", return_value=None), \
+             patch.dict("os.environ", {"ProgramFiles": "", "ProgramFiles(x86)": "", "LOCALAPPDATA": ""}, clear=False):
+            self.assertEqual(str((pgit / "bin/bash.exe").resolve()), windows_shell.find_git_bash())
+
 
 if __name__ == "__main__":
     unittest.main()

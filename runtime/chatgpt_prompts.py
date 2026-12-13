@@ -397,13 +397,14 @@ def render_animation_batch_prompt(
         f"calm ~5s ANIMATION + AUDIO PROMPT quality, and crisp <=12 spoken Hindi word SOUND DESIGN VO "
         f"as a 2-minute video (never compress, skip, or summarize scenes; stop cleanly after SCENE {s_end:02d})."
     )
+    base_with_wave = re.sub(
+        r"Generate ALL scenes start to finish in order right now in one response[^\n]*",
+        wave_rule,
+        base,
+        count=1,
+    )
     if s_start == 1 and not fresh_thread:
-        return re.sub(
-            r"Generate ALL scenes start to finish in order right now in one response[^\n]*",
-            wave_rule,
-            base,
-            count=1,
-        )
+        return base_with_wave
     if not fresh_thread:
         return (
             f"Now continue cleanly with the NEXT batch using the EXACT same ### SCENE NN format, "
@@ -423,7 +424,7 @@ def render_animation_batch_prompt(
         f"CONTEXT HANDOFF FOR CONTINUING STORYBOARD ({format_duration_label(duration_seconds)}):\n"
         f"LOCKED CHARACTERS:\n{char_lines or 'Use existing @CHAR tags.'}\n\n"
         f"STORY SCRIPT:\n{clean_story}\n\n"
-        f"{re.sub(r'Generate ALL scenes start to finish in order right now in one response[^\\n]*', wave_rule, base, count=1)}"
+        f"{base_with_wave}"
     )
 
 

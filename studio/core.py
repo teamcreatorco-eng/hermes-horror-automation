@@ -81,6 +81,21 @@ def binary(name):
     found = os.environ.get(key) or settings.get(key) or shutil.which(name)
     if not found and not _is_windows():
         found = shutil.which(name, path='/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin')
+    if not found and _is_windows():
+        exe_name = name if name.lower().endswith('.exe') else f'{name}.exe'
+        candidates = [LOCAL / 'tools/ffmpeg/bin' / exe_name]
+        local_app = os.environ.get('LOCALAPPDATA') or ''
+        if local_app:
+            la = Path(local_app)
+            candidates.append(la / 'Microsoft/WinGet/Links' / exe_name)
+            wg_pkgs = la / 'Microsoft/WinGet/Packages'
+            if wg_pkgs.is_dir():
+                for pkg_dir in sorted(wg_pkgs.glob('Gyan.FFmpeg*')):
+                    candidates.extend(sorted(pkg_dir.glob(f'*/bin/{exe_name}')))
+        for cand in candidates:
+            if cand.is_file():
+                found = str(cand)
+                break
     return found
 
 

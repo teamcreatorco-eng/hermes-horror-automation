@@ -38,10 +38,24 @@ def _which_tool(name: str) -> str | None:
     return found
 
 
+def _working_git() -> bool:
+    git_exe = _which_tool("git")
+    if not git_exe:
+        return False
+    if sys.platform == "darwin" and git_exe == "/usr/bin/git":
+        try:
+            if subprocess.run(["xcode-select", "-p"], capture_output=True, check=False).returncode != 0:
+                return False
+        except OSError:
+            return False
+    return True
+
+
 def prerequisites():
     return {
         "python_supported": (3, 11) <= sys.version_info[:2] < (3, 14),
-        **{tool: bool(_which_tool(tool)) for tool in ["git", "ffmpeg", "ffprobe"]},
+        "git": _working_git(),
+        **{tool: bool(_which_tool(tool)) for tool in ["ffmpeg", "ffprobe"]},
     }
 
 
@@ -89,25 +103,41 @@ def install():
 
     download_env = dependency_environment(source / "venv", LOCAL)
     source.parent.mkdir(parents=True, exist_ok=True)
+    if source.exists():
+        rev_proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=source,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if rev_proc.returncode != 0 or not (source / "pyproject.toml").is_file():
+            shutil.rmtree(source)
+        else:
+            revision = rev_proc.stdout.strip()
+            if revision != pins["hermes_commit"]:
+                raise RuntimeError(
+                    "Existing private runtime has a different revision. Do not overwrite it; review versions.json and migrate explicitly."
+                )
     if not source.exists():
         run(["git", "clone", "--filter=blob:none", "--no-checkout", pins["hermes_repository"], source], env=download_env)
         run(["git", "checkout", "--detach", pins["hermes_commit"]], cwd=source, env=download_env)
-    else:
-        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
-        if revision != pins["hermes_commit"]:
-            raise RuntimeError(
-                "Existing private runtime has a different revision. Do not overwrite it; review versions.json and migrate explicitly."
-            )
+    venv_dir = source / "venv"
+    if venv_dir.exists() and not python.exists():
+        shutil.rmtree(venv_dir)
     if not python.exists():
-        venv.EnvBuilder(with_pip=True).create(source / "venv")
-    download_env = dependency_environment(source / "venv", LOCAL)
+        venv.EnvBuilder(with_pip=True).create(venv_dir)
+    if subprocess.run([str(python), "-m", "pip", "--version"], capture_output=True, check=False).returncode != 0:
+        run([python, "-m", "ensurepip", "--upgrade"], env=download_env)
+    download_env = dependency_environment(venv_dir, LOCAL)
     marker = LOCAL / "dependencies-installed.json"
     desired = {
         "hermes_commit": pins["hermes_commit"],
         "playwright": pins["playwright"],
-        "installer_revision": 3,
+        "installer_revision": 4,
     }
     if not marker.exists() or json.loads(marker.read_text(encoding="utf-8")) != desired:
+        run([python, "-m", "pip", "install", "--upgrade", "pip", "setuptools>=77.0,<83", "wheel"], env=download_env)
         run(
             [python, "-m", "pip", "install", *required_pip_packages(pins["playwright"], source)],
             env=download_env,

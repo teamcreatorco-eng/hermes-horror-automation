@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import shutil
 
+from runtime import settings as _settings
+
 
 def find_git_bash(preferred=None):
     candidates = []
@@ -19,6 +21,7 @@ def find_git_bash(preferred=None):
     local = os.environ.get("LOCALAPPDATA")
     if local:
         candidates.append(Path(local) / "Programs/Git/bin/bash.exe")
+    candidates.append(_settings.LOCAL / "tools/git/bin/bash.exe")
     for candidate in candidates:
         # Require the Git/MSYS runtime layout, not just an executable named bash.
         if candidate.name.lower() != "bash.exe" or not candidate.is_file():

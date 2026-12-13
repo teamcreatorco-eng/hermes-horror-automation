@@ -2078,3 +2078,42 @@ class ChatGPTAndFlowAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(2, res["assets"])
         self.assertEqual(1, len(run_flow_calls))
         self.assertTrue(run_flow_calls[0][1]["send_gallery"])
+
+    def test_all_python_files_avoid_python312_only_fstring_syntax_for_python311_students(self):
+        import ast
+
+        root = Path(__file__).resolve().parents[1]
+        violations = []
+        for py_file in sorted(root.rglob("*.py")):
+            if any(part in py_file.parts for part in (".local", "__pycache__", ".git", "projects")):
+                continue
+            src = py_file.read_text(encoding="utf-8")
+            tree = ast.parse(src, str(py_file))
+            for node in ast.walk(tree):
+                if hasattr(ast, "TypeAlias") and isinstance(node, ast.TypeAlias):
+                    violations.append((str(py_file), node.lineno, "PEP 695 type alias"))
+                if not isinstance(node, ast.JoinedStr):
+                    continue
+                seg = (ast.get_source_segment(src, node) or "").lstrip("fFrRuU")
+                outer_q = next((q for q in ('"""', "'''", '"', "'") if seg.startswith(q)), None)
+                for val in node.values:
+                    if not isinstance(val, ast.FormattedValue):
+                        continue
+                    expr_src = ast.get_source_segment(src, val) or ""
+                    if chr(92) in expr_src:
+                        violations.append((str(py_file), val.lineno, f"backslash in f-string: {expr_src}"))
+                    elif outer_q and len(outer_q) == 1 and outer_q in expr_src:
+                        violations.append((str(py_file), val.lineno, f"same quote in f-string: {expr_src}"))
+        self.assertEqual([], violations)
+
+        wave = cp.render_animation_batch_prompt(
+            duration_seconds=300,
+            start_scene=21,
+            end_scene=40,
+            target_scenes=60,
+            characters=[{"id": "CHAR-01-KABIR", "name": "Kabir", "look_summary": "Tired guard"}],
+            story_text="रात को अस्पताल के गलियारे में घंटी बजी।",
+            fresh_thread=True,
+        )
+        self.assertIn("IMPORTANT WAVE RULE FOR THIS 5 min VIDEO", wave)
+        self.assertNotIn("Generate ALL scenes start to finish in order right now", wave)
