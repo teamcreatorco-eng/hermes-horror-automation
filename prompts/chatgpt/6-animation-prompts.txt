@@ -1,16 +1,16 @@
 Break the script into ~5 second scenes covering the ENTIRE video. State at the top:
 "Duration: {DURATION} | Minimum Scenes: {MIN_SCENES} | Generating: {TARGET_SCENES}"
-Separate background plates (#BGD-XX-NAME) are intentionally skipped — use ONLY my uploaded character tags (@CHAR-XX-NAME) from the previous step, and describe each scene's 2D environment vividly inline inside STILL IMAGE PROMPT (do NOT wait for #BGD assets or ask clarifying questions). Keep each scene's spoken dialogue or Narrator VO line crisp and tight (7–12 spoken words per scene, strictly <= 12 spoken words, NEVER exceed 13 words in any single scene, under ~4.0 seconds at natural 1.0x speaking velocity — split any longer beat across two consecutive scenes so voice never overflows a 5s clip or needs speedup). Copy spoken lines in Devanagari or matching the story script language verbatim.
+Use ONLY my uploaded asset tags (#BGD-XX-NAME, @CHAR-XX-NAME) from the previous steps — cite the exact matching #BGD-XX-NAME background plate and active @CHAR-XX-NAME tags on ASSETS and inside STILL IMAGE PROMPT (do NOT wait for extra uploads or ask clarifying questions). Keep each scene's spoken dialogue or Narrator VO line crisp and tight (7–12 spoken words per scene, strictly <= 12 spoken words, NEVER exceed 13 words in any single scene, under ~4.0 seconds at natural 1.0x speaking velocity — split any longer beat across two consecutive scenes so voice never overflows a 5s clip or needs speedup). Copy spoken lines in Devanagari or matching the story script language verbatim.
 
 Keep each scene DIRECT, SIMPLE, and COMPACT so it matches the proven passing format in the worked examples and works straight in image-to-video on the first try without bloating context or triggering content filters. For each scene output BOTH a STILL IMAGE PROMPT and a SIMPLE ANIMATION + AUDIO PROMPT in this EXACT format:
 
 ---
 ### SCENE [N] — [2–4 word title]
 **TIMESTAMP:** [MM:SS – MM:SS] (max ~5 sec)
-**ASSETS:** [inline environment] + [@CHAR tags present, or "none"]
+**ASSETS:** [#BGD-XX-NAME] + [@CHAR tags present, or "none"]
 **SPEAKER:** [NARRATOR (layer in edit) / @CHAR-XX-NAME / none]
 **STILL IMAGE PROMPT:**
-2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, [full vivid 2D environment description], [characters by their locked look + position + expression using @CHAR tags; keep clothing modest/intact (no torn sleeves) and eyes calm/wistful (no rolling tears)], [camera angle], [lighting], flat 2D vector art, no text, no watermark, --ar 16:9.
+2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, [#BGD-XX-NAME locked 2D environment], [characters by their locked look + position + expression using @CHAR tags; keep clothing modest/intact (no torn sleeves) and eyes calm/wistful (no rolling tears)], [camera angle], [lighting], flat 2D vector art, no text, no watermark, --ar 16:9.
 **ANIMATION + AUDIO PROMPT:**
 CLIP LENGTH: [5 seconds]
 SCENE ACTION: [1 concise visual-only sentence keeping the entire ANIMATION + AUDIO PROMPT under 420 characters, matching the simple calm style of the worked examples: 1 gentle observable physical micro-motion (subtle gaze shift, lantern raise, calm slow step, head tilt) + 1 subtle atmospheric detail (drifting ground mist, swaying hanging leaves, flickering oil-lamp flame, or loose hair strands moving in the breeze); NEVER mention crying/tears/cheeks, saree pallu/dupatta/torn-blouse/clothing sway, "exposed" roots or skin, sound effects (no creaks/echoes/footsteps), panic or stillness-fear adjectives, bed/sleeping poses, dark-emergence verbs, full-body bending, trembling limbs, blood, or negative keyword lists]
@@ -25,10 +25,10 @@ WORKED EXAMPLES — copy this exact compact shape:
 
 ### SCENE 01 — Peepal Night
 **TIMESTAMP:** 00:00 – 00:05 (5 sec)
-**ASSETS:** Desolate moonlit village road under ancient peepal tree + @CHAR-01-KABIR
+**ASSETS:** #BGD-01-PEEPAL-ROAD + @CHAR-01-KABIR
 **SPEAKER:** NARRATOR (layer in edit)
 **STILL IMAGE PROMPT:**
-2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, desolate Indian village road beneath an ancient peepal tree at midnight, @CHAR-01-KABIR standing watchfully holding a warm glowing iron lantern, swirling ground fog, wide shot, cold teal-blue moonlight contrasting with warm lantern glow, flat 2D vector art, no text, no watermark, --ar 16:9.
+2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, #BGD-01-PEEPAL-ROAD desolate Indian village road beneath an ancient peepal tree at midnight, @CHAR-01-KABIR standing watchfully holding a warm glowing iron lantern, swirling ground fog, wide shot, cold teal-blue moonlight contrasting with warm lantern glow, flat 2D vector art, no text, no watermark, --ar 16:9.
 **ANIMATION + AUDIO PROMPT:**
 CLIP LENGTH: 5 seconds
 SCENE ACTION: @CHAR-01-KABIR gently holds up his flickering lantern beside the peepal tree as cool mist drifts slowly across the path and leaves sway in the breeze.
@@ -40,10 +40,10 @@ CAMERA MOVEMENT: Slow cinematic push-in toward @CHAR-01-KABIR.
 
 ### SCENE 02 — Pukaar
 **TIMESTAMP:** 00:05 – 00:10 (5 sec)
-**ASSETS:** Misty lane behind courtyard wall + @CHAR-01-KABIR, @CHAR-02-CHUDAIL
+**ASSETS:** #BGD-02-COURTYARD-LANE + @CHAR-01-KABIR, @CHAR-02-CHUDAIL
 **SPEAKER:** @CHAR-02-CHUDAIL
 **STILL IMAGE PROMPT:**
-2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, misty village lane behind a weathered courtyard wall, @CHAR-01-KABIR pausing cautiously while @CHAR-02-CHUDAIL drifts softly behind him with glowing white eyes, medium two-shot, cold teal fog and eerie under-lighting, flat 2D vector art, no text, no watermark, --ar 16:9.
+2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, #BGD-02-COURTYARD-LANE misty village lane behind a weathered courtyard wall, @CHAR-01-KABIR pausing cautiously while @CHAR-02-CHUDAIL drifts softly behind him with glowing white eyes, medium two-shot, cold teal fog and eerie under-lighting, flat 2D vector art, no text, no watermark, --ar 16:9.
 **ANIMATION + AUDIO PROMPT:**
 CLIP LENGTH: 5 seconds
 SCENE ACTION: @CHAR-02-CHUDAIL drifts gently behind @CHAR-01-KABIR as cool mist glides past the courtyard wall.

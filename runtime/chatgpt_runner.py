@@ -493,6 +493,7 @@ def _build_context_rollover_prompt(
     story_raw: str,
     characters: list[dict],
     next_prompt: str,
+    backgrounds: list[dict] | None = None,
 ) -> str:
     """Build a self-contained handoff prompt when opening a fresh ChatGPT chat after context exhaustion."""
     parts = [f"STORY IDEA: {idea.get('title', 'Hindi Horror')} — {idea.get('hook') or idea.get('brief') or ''}"]
@@ -509,6 +510,14 @@ def _build_context_rollover_prompt(
         )
         if char_summary:
             parts.append(f"LOCKED CHARACTER TAGS:\n{char_summary}")
+    if backgrounds:
+        bg_summary = "\n".join(
+            f"- {bg.get('tag') or '#BGD-' + str(bg['id']).removeprefix('BG-')} ({bg.get('name', '')}): {bg.get('look_summary', '')}"
+            for bg in backgrounds
+            if isinstance(bg, dict) and bg.get("id")
+        )
+        if bg_summary:
+            parts.append(f"LOCKED BACKGROUND TAGS:\n{bg_summary}")
     parts.append(f"CONTINUE IN THIS NEW THREAD NOW:\n{next_prompt}")
     return "\n\n".join(parts)
 
@@ -1130,7 +1139,7 @@ def build_from_chatgpt(
     poll_seconds: float = 0.8,
     simplify_prompts: bool | None = None,
 ) -> dict:
-    """Resume the ChatGPT thread for Steps 3 (Story), 4 (Characters), skip 5, and 6 (Animation Prompts)."""
+    """Resume the ChatGPT thread for Steps 3 (Story), 4 (Characters), 5 (Backgrounds), and 6 (Animation Prompts)."""
     path, plan, state = c.project(project)
     require_active(path)
     with store.lock(path.parent):
@@ -1153,6 +1162,7 @@ def build_from_chatgpt(
 
         story_prompt = cp.render_story_prompt(picked, duration_seconds=target_sec, language=language)
         char_prompt = cp.render_character_prompt()
+        bg_prompt = cp.render_background_prompt()
         anim_prompt = cp.render_animation_prompt(duration_seconds=target_sec)
 
         steps_file = path.parent / "chatgpt-steps.json"
@@ -1166,6 +1176,7 @@ def build_from_chatgpt(
 
         story_raw = str(prev_steps.get("story_raw") or "").strip() if can_reuse else ""
         chars_raw = str(prev_steps.get("characters_raw") or "").strip() if can_reuse else ""
+        bgs_raw = str(prev_steps.get("backgrounds_raw") or "").strip() if can_reuse else ""
         anim_raw = str(prev_steps.get("animation_raw") or "").strip() if can_reuse else ""
         characters: list[dict] = []
         if chars_raw:
@@ -1174,10 +1185,19 @@ def build_from_chatgpt(
             except Exception:
                 chars_raw = ""
                 characters = []
+        backgrounds: list[dict] = []
+        if bgs_raw:
+            try:
+                backgrounds = cp.parse_background_prompts(bgs_raw)
+            except Exception:
+                bgs_raw = ""
+                backgrounds = []
         parsed_anim: dict | None = None
         if anim_raw and story_raw and characters:
             try:
-                parsed_anim = cp.parse_animation_prompts(anim_raw, characters=characters, story_text=story_raw)
+                parsed_anim = cp.parse_animation_prompts(
+                    anim_raw, characters=characters, backgrounds=backgrounds, story_text=story_raw
+                )
             except Exception:
                 anim_raw = ""
                 parsed_anim = None
@@ -1284,7 +1304,44 @@ def build_from_chatgpt(
                         },
                     )
 
-                # Skip Step 5 (background plates) per owner workflow — proceed directly to Step 6!
+                # Step 5: Empty background-plate reference prompts (#BGD-XX-NAME)
+                if not bgs_raw or not backgrounds:
+                    bgs_raw, thread_url = _send_with_context_rollover(
+                        page,
+                        thread_url,
+                        bg_prompt,
+                        timeout_seconds=timeout_seconds,
+                        poll_seconds=poll_seconds,
+                        rollover_builder=lambda p: _build_context_rollover_prompt(picked, story_raw, characters, p),
+                    )
+                    if not re.search(r"#?BGD?-[A-Z0-9]+", bgs_raw, re.I):
+                        confirm_bg_msg = (
+                            "Yes — proceed immediately right now without asking questions and output ALL #BGD-XX-NAME empty background-plate prompts and the BACKGROUND TAG TABLE."
+                        )
+                        bgs_raw, thread_url = _send_with_context_rollover(
+                            page,
+                            thread_url,
+                            confirm_bg_msg,
+                            timeout_seconds=timeout_seconds,
+                            poll_seconds=poll_seconds,
+                            rollover_builder=lambda p: _build_context_rollover_prompt(picked, story_raw, characters, f"{bg_prompt}\n\n{p}"),
+                        )
+                    backgrounds = cp.parse_background_prompts(bgs_raw)
+                    _save_context(path, {"chatgpt_thread_url": thread_url})
+                    _save_chatgpt_steps(
+                        path,
+                        {
+                            "picked_idea": picked,
+                            "language": language,
+                            "target_seconds": target_sec,
+                            "thread_url": thread_url,
+                            "background_prompt": bg_prompt,
+                            "backgrounds_raw": bgs_raw,
+                            "backgrounds": backgrounds,
+                        },
+                    )
+
+                # Step 6: Scene stills + animation + audio prompts referencing #BGD + @CHAR
                 if parsed_anim is None:
                     first_step6_prompt = (
                         cp.render_animation_batch_prompt(
@@ -1293,6 +1350,7 @@ def build_from_chatgpt(
                             end_scene=min(wave_size, target_scenes),
                             target_scenes=target_scenes,
                             characters=characters,
+                            backgrounds=backgrounds,
                             story_text=story_raw,
                             fresh_thread=False,
                         )
@@ -1312,16 +1370,17 @@ def build_from_chatgpt(
                                 end_scene=min(wave_size, target_scenes),
                                 target_scenes=target_scenes,
                                 characters=characters,
+                                backgrounds=backgrounds,
                                 story_text=story_raw,
                                 fresh_thread=True,
                             )
                             if use_batched_step6
-                            else _build_context_rollover_prompt(picked, story_raw, characters, anim_prompt)
+                            else _build_context_rollover_prompt(picked, story_raw, characters, anim_prompt, backgrounds)
                         ),
                     )
                     if not re.search(r"(?im)^(?:#{1,4}\s*)?(?:\*\*)?SCENE\s+\d+\b", anim_raw):
                         confirm_msg = (
-                            "Yes — proceed immediately right now without asking questions. Separate #BGD background plates are skipped: describe each 2D environment inline inside STILL IMAGE PROMPT and ACTIVE ENVIRONMENT using the @CHAR character tags from above, and output ALL complete scenes start-to-finish starting strictly from SCENE 1."
+                            "Yes — proceed immediately right now without asking questions. Use BOTH the locked #BGD background tags and @CHAR character tags from the previous steps on ASSETS and STILL IMAGE PROMPT, and output ALL complete scenes start-to-finish starting strictly from SCENE 1."
                         )
                         anim_raw, thread_url = _send_with_context_rollover(
                             page,
@@ -1329,9 +1388,11 @@ def build_from_chatgpt(
                             confirm_msg,
                             timeout_seconds=timeout_seconds,
                             poll_seconds=poll_seconds,
-                            rollover_builder=lambda p: _build_context_rollover_prompt(picked, story_raw, characters, f"{anim_prompt}\n\n{p}"),
+                            rollover_builder=lambda p: _build_context_rollover_prompt(picked, story_raw, characters, f"{anim_prompt}\n\n{p}", backgrounds),
                         )
-                    parsed_anim = cp.parse_animation_prompts(anim_raw, characters=characters, story_text=story_raw)
+                    parsed_anim = cp.parse_animation_prompts(
+                        anim_raw, characters=characters, backgrounds=backgrounds, story_text=story_raw
+                    )
                     _save_context(path, {"chatgpt_thread_url": thread_url})
                     _save_chatgpt_steps(
                         path,
@@ -1369,6 +1430,7 @@ def build_from_chatgpt(
                             end_scene=wave_end,
                             target_scenes=target_scenes,
                             characters=characters,
+                            backgrounds=backgrounds,
                             story_text=story_raw,
                             fresh_thread=False,
                         )
@@ -1387,6 +1449,7 @@ def build_from_chatgpt(
                             end_scene=we,
                             target_scenes=target_scenes,
                             characters=characters,
+                            backgrounds=backgrounds,
                             story_text=story_raw,
                             fresh_thread=True,
                         ),
@@ -1397,7 +1460,9 @@ def build_from_chatgpt(
                             break
                         continue
                     anim_raw = anim_raw + "\n\n" + more_raw
-                    parsed_anim = cp.parse_animation_prompts(anim_raw, characters=characters, story_text=story_raw)
+                    parsed_anim = cp.parse_animation_prompts(
+                        anim_raw, characters=characters, backgrounds=backgrounds, story_text=story_raw
+                    )
                     if len(parsed_anim["scenes"]) <= got:
                         stalled_waves += 1
                         if stalled_waves >= 2:
@@ -1452,6 +1517,7 @@ def build_from_chatgpt(
             idea=picked,
             story_text=story_raw,
             characters=characters,
+            backgrounds=backgrounds,
             parsed_scenes=parsed_anim,
             category=plan.get("category") or ctx.get("chatgpt_category", ""),
         )
@@ -1481,6 +1547,9 @@ def build_from_chatgpt(
                 "character_prompt": char_prompt,
                 "characters_raw": chars_raw,
                 "characters": characters,
+                "background_prompt": bg_prompt,
+                "backgrounds_raw": bgs_raw,
+                "backgrounds": backgrounds,
                 "animation_prompt": anim_prompt,
                 "animation_raw": anim_raw,
                 "parsed_scenes": parsed_anim["scenes"],
@@ -1493,6 +1562,7 @@ def build_from_chatgpt(
         "workflow_mode": "chatgpt",
         "title": plan["title"],
         "characters": len(plan["characters"]),
+        "backgrounds": len(plan["backgrounds"]),
         "scenes": len(plan["scenes"]),
         "compiled": compiled,
         "ready_for_flow": True,

@@ -570,9 +570,14 @@ def compile_plan(project):
         for asset in plan['characters']:
             images[asset['id']]={'kind':'character','tag':tag(asset['id']),'references':[],
                 'prompt':asset['reference_prompt'],'reference_kind':'human'}
+        for asset in plan['backgrounds']:
+            images[asset['id']]={'kind':'background','tag':tag(asset['id']),'references':[],
+                'prompt':asset['empty_prompt']}
         for scene in plan['scenes']:
             number=scene['scene'];opening=f'opening-{number:03}'
-            refs=[k for k in scene.get('opening_characters',[]) if k in characters]
+            bg_refs=[scene['background']] if scene.get('background') in backgrounds else []
+            char_refs=[k for k in scene.get('opening_characters',[]) if k in characters]
+            refs=bg_refs+char_refs
             raw_still=scene.get('still_image_prompt') or scene['image_prompt']
             images[opening]={'kind':'opening','scene':number,'references':refs,'tags':[tag(k) for k in refs],
                              'prompt':sanitize_opening_still_prompt(raw_still),

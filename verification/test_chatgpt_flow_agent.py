@@ -105,12 +105,37 @@ CHARACTER TAG TABLE:
 All character sheets ready. Upload + tag in Flow, then proceed to Step 3B.
 """.strip()
 
+SAMPLE_BGS_REPLY = """
+1. LOCATION NAME: Peepal Road
+2. ASSET TAG – #BGD-01-PEEPAL-ROAD
+3. EMPTY BACKGROUND-PLATE IMAGE PROMPT:
+2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, desolate Indian village road beneath an ancient peepal tree at midnight mist, empty stone shrine base, empty set with no people, no ghosts, flat 2D vector art, no text, no watermark, --ar 16:9
+
+1. LOCATION NAME: Courtyard Lane
+2. ASSET TAG – #BGD-02-COURTYARD-LANE
+3. EMPTY BACKGROUND-PLATE IMAGE PROMPT:
+2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, misty village lane behind a weathered courtyard wall with wooden pillar and cold teal fog, empty set with no people, no characters, no silhouettes, flat 2D vector art, no text, no watermark, --ar 16:9
+
+1. LOCATION NAME: Courtyard Gate
+2. ASSET TAG – #BGD-03-COURTYARD-GATE
+3. EMPTY BACKGROUND-PLATE IMAGE PROMPT:
+2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, empty moonlit courtyard threshold and iron-barred gate at dawn mist, scattered silver pebbles near heavy wooden doorway, empty set with no people, no characters, flat 2D vector art, no text, no watermark, --ar 16:9
+
+BACKGROUND TAG TABLE:
+| Tag | Location | One-line Look |
+| #BGD-01-PEEPAL-ROAD | Peepal Road | Desolate moonlit village road under ancient peepal tree |
+| #BGD-02-COURTYARD-LANE | Courtyard Lane | Misty village lane behind weathered courtyard wall and pillar |
+| #BGD-03-COURTYARD-GATE | Courtyard Gate | Empty moonlit courtyard threshold and wooden gate |
+
+All background plates ready. Upload + tag in Flow, then proceed to Step 3C.
+""".strip()
+
 SAMPLE_ANIM_PART1 = """
 Duration: 1 min | Minimum Scenes: 7 | Generating: 3
 
 SCENE 1 — Peepal Night
 **TIMESTAMP:** 00:00 – 00:07 (7 sec)
-**ASSETS:** none + @CHAR-01-KABIR
+**ASSETS:** #BGD-01-PEEPAL-ROAD + @CHAR-01-KABIR
 **SPEAKER:** NARRATOR (layer voiceover in editing)
 ---
 STILL IMAGE PROMPT (generate first, use as first frame)
@@ -150,7 +175,7 @@ Low howling wind and distant owl hoot. *(Narrator VO "रात के बार
 SAMPLE_ANIM_PART2 = """
 SCENE 2 — The Whisper Behind
 **TIMESTAMP:** 00:07 – 00:14 (7 sec)
-**ASSETS:** none + @CHAR-01-KABIR, @CHAR-02-CHUDAIL
+**ASSETS:** #BGD-02-COURTYARD-LANE + @CHAR-01-KABIR, @CHAR-02-CHUDAIL
 **SPEAKER:** @CHAR-02-CHUDAIL
 ---
 STILL IMAGE PROMPT (generate first, use as first frame)
@@ -195,7 +220,7 @@ Soft spectral wind beneath whisper.
 
 SCENE 3 — Payal Chime
 **TIMESTAMP:** 00:14 – 00:20 (6 sec)
-**ASSETS:** none
+**ASSETS:** #BGD-03-COURTYARD-GATE
 **SPEAKER:** none
 ---
 STILL IMAGE PROMPT (generate first, use as first frame)
@@ -233,7 +258,7 @@ Sharp silver anklet jingle echoing in dark courtyard.
 
 SCENE 4 — Courtyard Dawn
 **TIMESTAMP:** 00:20 – 00:27 (7 sec)
-**ASSETS:** none + @CHAR-01-KABIR
+**ASSETS:** #BGD-03-COURTYARD-GATE + @CHAR-01-KABIR
 **SPEAKER:** NARRATOR (layer voiceover in editing)
 ---
 STILL IMAGE PROMPT (generate first, use as first frame)
@@ -363,6 +388,8 @@ class _FakeChatGPTPage:
                 self.turns.append(SAMPLE_STORY_REPLY)
             elif "REFERENCE-SHEET IMAGE PROMPT" in text:
                 self.turns.append(SAMPLE_CHARS_REPLY)
+            elif "EMPTY BACKGROUND-PLATE IMAGE PROMPT" in text:
+                self.turns.append(SAMPLE_BGS_REPLY)
             elif "Break the script into ~5" in text or "Break the script into 6" in text:
                 self.continue_pending = True
                 self.turns.append(SAMPLE_ANIM_PART1)
@@ -458,10 +485,16 @@ class _FakeFlowAgentPage:
         elif "Start generation" in selector:
             text = self.filled_text
             self.sent_prompts.append(text)
-            if "@CHAR-01-KABIR" in text and "scene 1" not in text.lower():
+            if "@CHAR-01-KABIR" in text and "scene 1" not in text.lower() and "empty background plate" not in text.lower():
                 self.media_items.extend([
                     {"media_id": "m-c1", "src": "https://flow.google.com/c1", "src_key": "c1", "label": "@CHAR-01-KABIR"},
                     {"media_id": "m-c2", "src": "https://flow.google.com/c2", "src_key": "c2", "label": "@CHAR-02-CHUDAIL"},
+                ])
+            elif "empty background plate" in text.lower() and "scene 1" not in text.lower():
+                self.media_items.extend([
+                    {"media_id": "m-b1", "src": "https://flow.google.com/b1", "src_key": "b1", "label": "#BGD-01-PEEPAL-ROAD"},
+                    {"media_id": "m-b2", "src": "https://flow.google.com/b2", "src_key": "b2", "label": "#BGD-02-COURTYARD-LANE"},
+                    {"media_id": "m-b3", "src": "https://flow.google.com/b3", "src_key": "b3", "label": "#BGD-03-COURTYARD-GATE"},
                 ])
             elif "rename every single generated scene image" in text.lower():
                 self.media_items.extend([
@@ -607,24 +640,34 @@ class ChatGPTAndFlowAgentTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(1, fake_cgpt.continue_clicks)
         self.assertEqual(2, build_res["characters"])
+        self.assertEqual(3, build_res["backgrounds"])
         self.assertEqual(4, build_res["scenes"])
 
         saved_plan = c.read(plan_path)
-        self.assertEqual([], saved_plan["backgrounds"])
+        self.assertEqual(3, len(saved_plan["backgrounds"]))
+        self.assertEqual("BG-01-PEEPAL-ROAD", saved_plan["scenes"][0]["background"])
+        self.assertEqual("BG-02-COURTYARD-LANE", saved_plan["scenes"][1]["background"])
+        self.assertEqual("BG-03-COURTYARD-GATE", saved_plan["scenes"][2]["background"])
         self.assertEqual(["narration", "native", "ambient", "narration"], [s["audio_mode"] for s in saved_plan["scenes"]])
         self.assertEqual("NARRATOR", saved_plan["script"][0]["speaker"])
         self.assertEqual("CHAR-02-CHUDAIL", saved_plan["script"][1]["speaker"])
         self.assertEqual("NONE", saved_plan["script"][2]["speaker"])
 
         compiled = c.read(proj_dir / "visual-prompts.json")
+        self.assertIn("BG-01-PEEPAL-ROAD", compiled["images"])
+        self.assertEqual(["BG-01-PEEPAL-ROAD", "CHAR-01-KABIR"], compiled["images"]["opening-001"]["references"])
+        self.assertEqual(["#BGD-01-PEEPAL-ROAD", "@CHAR-01-KABIR"], compiled["images"]["opening-001"]["tags"])
         # Verbatim ChatGPT prompts preserved (including lip-sync / negative restrictions / Narrator VO quotes).
         self.assertIn("[LIP-SYNC LOCK]", compiled["motions"]["2"]["prompt"])
         self.assertIn("कबीर... पीछे मुड़कर मत देखना।", compiled["motions"]["2"]["prompt"])
 
-        # Prepare mock Flow project export ZIP containing @CHAR-01-KABIR, scene 1..4
+        # Prepare mock Flow project export ZIP containing @CHAR-01-KABIR, #BGD-01..03, scene 1..4
         zip_file = self.root / "flow-export.zip"
         src_imgs = self.root / "zip_src"
         _make_png(src_imgs / "@CHAR-01-KABIR.png", (10, 20, 30))
+        _make_png(src_imgs / "#BGD-01-PEEPAL-ROAD.png", (12, 24, 36))
+        _make_png(src_imgs / "#BGD-02-COURTYARD-LANE.png", (14, 28, 42))
+        _make_png(src_imgs / "#BGD-03-COURTYARD-GATE.png", (16, 32, 48))
         _make_png(src_imgs / "scene 1.png", (20, 40, 60))
         _make_png(src_imgs / "scene 2.png", (50, 40, 20))
         _make_png(src_imgs / "scene 3.png", (70, 20, 20))
@@ -658,8 +701,10 @@ class ChatGPTAndFlowAgentTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual("agent", flow_res["flow_mode"])
         self.assertTrue(fake_flow.side_open)
-        self.assertEqual(2, len(fake_flow.sent_prompts))
-        self.assertIn("rename every single generated scene image strictly as scene 1", fake_flow.sent_prompts[1].lower())
+        self.assertEqual(3, len(fake_flow.sent_prompts))
+        self.assertIn("#BGD-01-PEEPAL-ROAD", fake_flow.sent_prompts[1])
+        self.assertIn("background: #BGD-01-PEEPAL-ROAD | characters: @CHAR-01-KABIR", fake_flow.sent_prompts[2])
+        self.assertIn("rename every single generated scene image strictly as scene 1", fake_flow.sent_prompts[2].lower())
 
         # Verify gallery Continue -> selective TTS (only NARRATOR Scenes 1 & 4!) -> Video Editor preserves Scenes 2 & 3 native/ambient audio!
         _, plan_doc, st = c.project(plan_path)
@@ -934,6 +979,7 @@ class ChatGPTAndFlowAgentTests(unittest.IsolatedAsyncioTestCase):
                     "thread_url": "https://chatgpt.com/c/conv-resume",
                     "story_raw": SAMPLE_STORY_REPLY,
                     "characters_raw": SAMPLE_CHARS_REPLY,
+                    "backgrounds_raw": SAMPLE_BGS_REPLY,
                 },
                 ensure_ascii=False,
             ),
@@ -996,6 +1042,7 @@ class ChatGPTAndFlowAgentTests(unittest.IsolatedAsyncioTestCase):
                     "thread_url": "https://chatgpt.com/c/conv-bgd",
                     "story_raw": SAMPLE_STORY_REPLY,
                     "characters_raw": SAMPLE_CHARS_REPLY,
+                    "backgrounds_raw": SAMPLE_BGS_REPLY,
                 },
                 ensure_ascii=False,
             ),
@@ -1742,12 +1789,15 @@ class ChatGPTAndFlowAgentTests(unittest.IsolatedAsyncioTestCase):
             end_scene=40,
             target_scenes=120,
             characters=[{"id": "CHAR-01-KABIR", "tag": "@CHAR-01-KABIR", "name": "Kabir", "look_summary": "Glasses, brown jacket"}],
+            backgrounds=[{"id": "BG-01-COURTYARD", "tag": "#BGD-01-COURTYARD", "name": "Courtyard", "look_summary": "Misty stone yard"}],
             story_text="रात के बारह बजे कबीर पुरानी हवेली के बाहर पहुँचा।",
             fresh_thread=True,
         )
         self.assertIn("SCENE 01 through SCENE 20 (of 120 total scenes)", wave1)
         self.assertIn("WORKED EXAMPLES", wave1)
         self.assertIn("LOCKED CHARACTERS", wave2_fresh)
+        self.assertIn("LOCKED BACKGROUNDS", wave2_fresh)
+        self.assertIn("#BGD-01-COURTYARD", wave2_fresh)
         self.assertIn("@CHAR-01-KABIR", wave2_fresh)
         self.assertIn("SCENE 21 through SCENE 40 (of 120 total scenes)", wave2_fresh)
 
@@ -1780,10 +1830,10 @@ class ChatGPTAndFlowAgentTests(unittest.IsolatedAsyncioTestCase):
                 blocks.append(
                     f"### SCENE {n:02d} — Whisper {n}\n"
                     f"**TIMESTAMP:** 00:00 – 00:05 (5 sec)\n"
-                    f"**ASSETS:** Misty stone courtyard + @CHAR-01-KABIR\n"
+                    f"**ASSETS:** #BGD-02-COURTYARD-LANE + @CHAR-01-KABIR\n"
                     f"**SPEAKER:** NARRATOR (layer in edit)\n"
                     f"**STILL IMAGE PROMPT:**\n"
-                    f"2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, misty stone courtyard at night, @CHAR-01-KABIR standing with warm iron lantern, cold teal moonlight, flat 2D vector art, no text, no watermark, --ar 16:9.\n"
+                    f"2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, #BGD-02-COURTYARD-LANE misty stone courtyard at night, @CHAR-01-KABIR standing with warm iron lantern, cold teal moonlight, flat 2D vector art, no text, no watermark, --ar 16:9.\n"
                     f"**ANIMATION + AUDIO PROMPT:**\n"
                     f"CLIP LENGTH: 5 seconds\n"
                     f"SCENE ACTION: @CHAR-01-KABIR raises his lantern calmly as mist drifts across the yard.\n"
@@ -1814,11 +1864,13 @@ class ChatGPTAndFlowAgentTests(unittest.IsolatedAsyncioTestCase):
             if idx == 2:
                 return SAMPLE_CHARS_REPLY, "https://chatgpt.com/c/conv-long-1"
             if idx == 3:
-                return _make_scenes_text(1, 20), "https://chatgpt.com/c/conv-long-1"
+                return SAMPLE_BGS_REPLY, "https://chatgpt.com/c/conv-long-1"
             if idx == 4:
+                return _make_scenes_text(1, 20), "https://chatgpt.com/c/conv-long-1"
+            if idx == 5:
                 # Simulate ChatGPT hitting conversation context limit mid-long build!
                 raise chatgpt_runner._ChatGPTContextFullError("ChatGPT conversation reached its context window limit.")
-            if idx == 5:
+            if idx == 6:
                 return _make_scenes_text(21, 40), "https://chatgpt.com/c/conv-long-2-fresh"
             return _make_scenes_text(41, 48), "https://chatgpt.com/c/conv-long-2-fresh"
 
@@ -1831,12 +1883,15 @@ class ChatGPTAndFlowAgentTests(unittest.IsolatedAsyncioTestCase):
             )
 
         self.assertEqual(48, built["scenes"])
+        self.assertEqual(3, built["backgrounds"])
         saved_ctx = c.read(proj_dir / "browser-context.json")
         self.assertEqual("https://chatgpt.com/c/conv-long-2-fresh", saved_ctx["chatgpt_thread_url"])
-        # Confirm handoff context carried story + locked character tag into fresh chat!
-        self.assertIn("CONTEXT HANDOFF FOR CONTINUING STORYBOARD", chat_calls[4][1])
-        self.assertIn("@CHAR-01-KABIR", chat_calls[4][1])
-        self.assertIn("SCENE 21 through SCENE 40", chat_calls[4][1])
+        # Confirm handoff context carried story + locked character + locked background tags into fresh chat!
+        self.assertIn("CONTEXT HANDOFF FOR CONTINUING STORYBOARD", chat_calls[5][1])
+        self.assertIn("@CHAR-01-KABIR", chat_calls[5][1])
+        self.assertIn("LOCKED BACKGROUNDS", chat_calls[5][1])
+        self.assertIn("#BGD-02-COURTYARD-LANE", chat_calls[5][1])
+        self.assertIn("SCENE 21 through SCENE 40", chat_calls[5][1])
 
         # 3. Verify _simplify_all_scenes_in_chat rotates to a fresh chat cleanly upon _ChatGPTContextFullError!
         simp_rows = [{"scene": i, "title": f"S{i}", "motion_prompt": f"Legacy prompt {i}"} for i in (1, 2)]
@@ -2117,3 +2172,211 @@ class ChatGPTAndFlowAgentTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("IMPORTANT WAVE RULE FOR THIS 5 min VIDEO", wave)
         self.assertNotIn("Generate ALL scenes start to finish in order right now", wave)
+
+    def test_background_plate_parser_clean_look_summary_and_tag_mapping(self):
+        # 1. Verify look_summary strips Nano Banana boilerplate instead of clipping mid-header
+        raw_chars_boilerplate = (
+            "1. NAME: Ravi\n"
+            "2. ASSET TAG – @CHAR-01-RAVI\n"
+            "3. REFERENCE-SHEET IMAGE PROMPT:\n"
+            "COPY INTO NANO BANANA / GOOGLE FLOW 2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, "
+            "28-year-old villager in cream woollen shawl over dark brown kurta and iron lantern, neutral grey studio background, --ar 16:9"
+        )
+        parsed_chars = cp.parse_character_prompts(raw_chars_boilerplate)
+        self.assertIn("28-year-old villager in cream woollen shawl", parsed_chars[0]["look_summary"])
+        self.assertNotIn("COPY INTO NANO BANANA", parsed_chars[0]["look_summary"])
+
+        # 2. Verify Step 5 parser produces valid BG-* IDs and #BGD-* tags
+        bgs = cp.parse_background_prompts(SAMPLE_BGS_REPLY)
+        self.assertEqual(["BG-01-PEEPAL-ROAD", "BG-02-COURTYARD-LANE", "BG-03-COURTYARD-GATE"], [b["id"] for b in bgs])
+        self.assertEqual(["#BGD-01-PEEPAL-ROAD", "#BGD-02-COURTYARD-LANE", "#BGD-03-COURTYARD-GATE"], [b["tag"] for b in bgs])
+
+        # 3. Verify ZIP extraction maps #BGD plates separately and never mistakes them for missing scenes
+        zp = self.root / "flow-bgd.zip"
+        src_p = self.root / "zip_bgd"
+        for nm in ("@CHAR-01-KABIR_abc123.png", "#BGD-01-PEEPAL-ROAD_def456.png", "#BGD-02-COURTYARD-LANE_7890.png", "scene_1_1111.png", "scene_2_2222.png"):
+            _make_png(src_p / nm)
+        with zipfile.ZipFile(zp, "w") as zf:
+            for nm in ("@CHAR-01-KABIR_abc123.png", "#BGD-01-PEEPAL-ROAD_def456.png", "#BGD-02-COURTYARD-LANE_7890.png", "scene_1_1111.png", "scene_2_2222.png"):
+                zf.write(src_p / nm, arcname=nm)
+        mapped = flow_agent_runner._extract_and_map_zip(
+            zp,
+            self.root / "unpack-bgd",
+            {
+                "characters": [{"id": "CHAR-01-KABIR", "name": "Kabir"}],
+                "backgrounds": bgs[:2],
+                "scenes": [{"scene": 1}, {"scene": 2}],
+            },
+        )
+        self.assertEqual("@CHAR-01-KABIR_abc123.png", mapped["CHAR-01-KABIR"].name)
+        self.assertEqual("#BGD-01-PEEPAL-ROAD_def456.png", mapped["BG-01-PEEPAL-ROAD"].name)
+        self.assertEqual("#BGD-02-COURTYARD-LANE_7890.png", mapped["BG-02-COURTYARD-LANE"].name)
+        self.assertEqual("scene_1_1111.png", mapped["opening-001"].name)
+        self.assertEqual("scene_2_2222.png", mapped["opening-002"].name)
+
+    def test_flow_agent_tags_tiles_batches_by_six_and_repairs_drifted_scenes_with_vlm_audit(self):
+        # Verify:
+        # 1) Go #1a (@CHAR) + Go #1b (#BGD) call _rename_flow_tile on unlabeled tiles
+        # 2) Go #2 chunks scenes by 6 (8 scenes -> batches of 6 + 2) referencing BOTH #BGD and @CHAR
+        # 3) Post-generation VLM audit detects bad Scene 3 background drift and regenerates ONLY Scene 3!
+        proj_dir = self.projects / "flow-bgd-audit"
+        proj_dir.mkdir(parents=True)
+        plan_path = proj_dir / "plan.json"
+        bgs = cp.parse_background_prompts(SAMPLE_BGS_REPLY)
+        chars = cp.parse_character_prompts(SAMPLE_CHARS_REPLY)
+        plan = {
+            "format": "antigravity.horror.v1",
+            "title": "Tagged Consistency Test",
+            "target_seconds": 45,
+            "script_source": "scratch",
+            "video_provider": "vibes",
+            "workflow_mode": "chatgpt",
+            "script_options": [
+                {"id": "idea-1", "title": "Tagged Consistency Test", "text": " ".join(["रात को दरवाज़ा खुला।"] * 8)},
+                {"id": "idea-2", "title": "Alt", "text": " ".join(["हवा तेज़ थी।"] * 8)},
+            ],
+            "script": [{"scene": i, "speaker": "NARRATOR", "text": "रात को दरवाज़ा खुला।"} for i in range(1, 9)],
+            "characters": chars,
+            "backgrounds": bgs,
+            "scenes": [
+                {
+                    "scene": i,
+                    "title": f"Beat {i}",
+                    "background": bgs[(i - 1) % 3]["id"],
+                    "opening": f"{bgs[(i - 1) % 3]['tag']} with @CHAR-01-KABIR",
+                    "action": "Mist drifts gently",
+                    "camera": "Slow push-in",
+                    "ending": "Hold",
+                    "effects": "Cold fog",
+                    "image_prompt": f"2D horror frame {i} inside {bgs[(i - 1) % 3]['tag']}",
+                    "still_image_prompt": f"2D frame {i} inside {bgs[(i - 1) % 3]['tag']} with @CHAR-01-KABIR",
+                    "motion_prompt": f"SCENE {i:02d}\nCLIP LENGTH: 5 seconds\nSCENE ACTION\n@CHAR-01-KABIR stands calmly.\nCAMERA MOVEMENT\nSlow push-in.",
+                    "opening_characters": ["CHAR-01-KABIR"],
+                    "characters": ["CHAR-01-KABIR"],
+                    "audio_mode": "narration",
+                    "continuity_from_previous": "Opening beat" if i == 1 else f"Continues from scene {i - 1}",
+                    "sound_cues": [],
+                }
+                for i in range(1, 9)
+            ],
+        }
+        st = {"created_at": c.now()}
+        c.accept_plan(plan, st, "idea-1")
+        c.save(plan_path, plan)
+        c.save(proj_dir / "state.json", st)
+        c.save(
+            proj_dir / "semantic-review.json",
+            {
+                "format": "hermes.semantic-review.v1",
+                "plan_sha256": c.plan_hash(plan),
+                "scenes": [{"scene": i, "setting_consistent": True, "missing_characters": [], "camera_safe": True} for i in range(1, 9)],
+            },
+        )
+        lifecycle.control_file().unlink(missing_ok=True)
+        lifecycle.bind_new_project(plan_path)
+
+        zip_initial = self.root / "audit-initial.zip"
+        zip_repair = self.root / "audit-repair.zip"
+        src_a = self.root / "zip_audit_init"
+        for fn in ("@CHAR-01-KABIR.png", "@CHAR-02-CHUDAIL.png", "#BGD-01-PEEPAL-ROAD.png", "#BGD-02-COURTYARD-LANE.png", "#BGD-03-COURTYARD-GATE.png"):
+            _make_png(src_a / fn, (10, 20, 30))
+        for n in range(1, 9):
+            _make_png(src_a / f"scene {n}.png", (20 * n, 30, 50))
+        with zipfile.ZipFile(zip_initial, "w") as zf:
+            for item in src_a.glob("*.png"):
+                zf.write(item, arcname=item.name)
+
+        src_r = self.root / "zip_audit_rep"
+        _make_png(src_r / "scene 3.png", (99, 88, 77))
+        with zipfile.ZipFile(zip_repair, "w") as zf:
+            zf.write(src_r / "scene 3.png", arcname="scene 3.png")
+
+        class _UnlabeledAgentPage(_FakeFlowAgentPage):
+            def on_click(self, selector: str) -> None:
+                if "Start generation" in selector:
+                    text = self.filled_text
+                    self.sent_prompts.append(text)
+                    if "@CHAR-01-KABIR" in text and "scene " not in text.lower() and "empty background plate" not in text.lower():
+                        # Omit labels intentionally so _tag_agent_tiles must rename them!
+                        self.media_items.extend([
+                            {"media_id": "u-c1", "src": "https://flow.google.com/uc1", "src_key": "uc1", "label": ""},
+                            {"media_id": "u-c2", "src": "https://flow.google.com/uc2", "src_key": "uc2", "label": ""},
+                        ])
+                    elif "empty background plate" in text.lower() and "scene " not in text.lower():
+                        self.media_items.extend([
+                            {"media_id": "u-b1", "src": "https://flow.google.com/ub1", "src_key": "ub1", "label": ""},
+                            {"media_id": "u-b2", "src": "https://flow.google.com/ub2", "src_key": "ub2", "label": ""},
+                            {"media_id": "u-b3", "src": "https://flow.google.com/ub3", "src_key": "ub3", "label": ""},
+                        ])
+                    elif "rename every single generated scene image" in text.lower():
+                        for m in __import__("re").finditer(r"scene\s+(\d+)\s*\(", text, __import__("re").I):
+                            sn = m.group(1)
+                            idx_n = len(self.media_items) + 1
+                            self.media_items.append(
+                                {"media_id": f"u-s{sn}-{idx_n}", "src": f"https://flow.google.com/us{sn}_{idx_n}", "src_key": f"us{sn}_{idx_n}", "label": f"scene {sn}"}
+                            )
+                else:
+                    super().on_click(selector)
+
+        fake_pg = _UnlabeledAgentPage(zip_initial)
+        rename_calls = []
+        zip_seq = []
+        vlm_calls = []
+
+        def _fake_rename(_pg, mid, tag):
+            rename_calls.append((mid, tag))
+            return True
+
+        def _seq_dl(*a, **kw):
+            zip_seq.append(1)
+            return zip_initial if len(zip_seq) == 1 else zip_repair
+
+        def _fake_vision(prompt, imgs):
+            vlm_calls.append(prompt)
+            if "Scene 3." in prompt:
+                return {"pass": False, "reason": "wrong house interior instead of courtyard gate"}
+            return {"pass": True, "reason": "setting and character match"}
+
+        @contextmanager
+        def _fake_open(*a, **kw):
+            dl = self.local / "dl-audit"
+            dl.mkdir(parents=True, exist_ok=True)
+            yield NS(pages=[fake_pg]), dl
+
+        with patch("runtime.flow_agent_runner.open_session", _fake_open), \
+             patch("runtime.flow_agent_runner.select_page", return_value=fake_pg), \
+             patch("runtime.flow_agent_runner._rename_flow_tile", side_effect=_fake_rename), \
+             patch("runtime.flow_agent_runner._click_download_project_zip", side_effect=_seq_dl):
+            res = flow_agent_runner.run_flow_agent(
+                plan_path,
+                timeout_seconds=12,
+                poll_seconds=0.01,
+                send_gallery=False,
+                verify_openings=True,
+                vision_fn=_fake_vision,
+            )
+
+        # Verify all 2 characters and 3 backgrounds were renamed on the Flow grid with @CHAR and #BGD tags
+        self.assertEqual(
+            [
+                ("u-c1", "@CHAR-01-KABIR"),
+                ("u-c2", "@CHAR-02-CHUDAIL"),
+                ("u-b1", "#BGD-01-PEEPAL-ROAD"),
+                ("u-b2", "#BGD-02-COURTYARD-LANE"),
+                ("u-b3", "#BGD-03-COURTYARD-GATE"),
+            ],
+            rename_calls,
+        )
+        # Prompts: 1 chars + 1 bgs + 2 scene chunks (6 + 2) + 1 repair batch (Scene 3 only) = 5 turns!
+        self.assertEqual(5, len(fake_pg.sent_prompts))
+        self.assertIn("batch 1 of 2", fake_pg.sent_prompts[2])
+        self.assertIn("batch 2 of 2", fake_pg.sent_prompts[3])
+        self.assertIn("STRICT SETTING FIX", fake_pg.sent_prompts[4])
+        self.assertIn("background: #BGD-03-COURTYARD-GATE | characters: @CHAR-01-KABIR", fake_pg.sent_prompts[4])
+        self.assertEqual(8, len(vlm_calls))
+        self.assertEqual("agent", res["flow_mode"])
+
+        _, _, st_after = c.project(plan_path)
+        self.assertEqual("verified-vlm", st_after["assets"]["opening-001"]["provenance"]["visual_review"])
+        self.assertEqual("verified-vlm-repaired", st_after["assets"]["opening-003"]["provenance"]["visual_review"])
+        self.assertIsNotNone(st_after["assets"]["BG-01-PEEPAL-ROAD"]["file"])

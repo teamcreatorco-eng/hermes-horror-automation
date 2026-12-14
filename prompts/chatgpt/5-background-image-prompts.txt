@@ -1,0 +1,15 @@
+From the LOCKED script, list EVERY distinct LOCATION (provide 2–3 angle variations for major recurring locations, e.g. wide + close doorway/interior). Output ALL background plates directly right now without asking clarifying questions. For EACH location, output:
+1. LOCATION NAME (from script).
+2. ASSET TAG – #BGD-XX-NAME
+   (e.g. #BGD-01-COURTYARD-WIDE, #BGD-02-MIRROR-ROOM, #BGD-03-PEEPAL-ROAD).
+   This is the tag I will use in Flow.
+3. EMPTY BACKGROUND-PLATE IMAGE PROMPT
+   (a still, generated in Nano Banana / Google Flow) covering:
+   exact architectural layout, fixed furniture and prop placement, textures, practical light sources, foreground/midground/background depth, weather/time lighting, and a completely EMPTY set with zero people, characters, ghosts, silhouettes, or disembodied hands.
+**2D semi-realistic cartoon illustration**, bold clean outlines, smooth flat cel shading, Indian folk-horror atmospheric background plate, empty set with no people or silhouettes, flat 2D vector art, no text, no watermark, **--ar 16:9**
+After all locations, output a **BACKGROUND TAG TABLE**:
+| Tag | Location | One-line Look |
+Then confirm:
+**"All background plates ready. Upload + tag in Flow, then proceed to Step 3C."**
+Example tag-table row:
+#BGD-02-MIRROR-ROOM | Mirror Room | dusty room with an ornate full-length mirror, barred window, cold moonlight on a stone floor.

@@ -13,8 +13,16 @@ from runtime import chatgpt_prompts as cp
 from runtime import notifications
 from runtime import operation_store as store
 from runtime import ui_selectors as selectors
+from runtime import vision_fallback
 from runtime.browser_session import default_download_dir, open_session, select_page
-from runtime.flow_runner import _ensure_flow_project, _src_key, collect_media_state, diff_new_media_ids
+from runtime.flow_runner import (
+    _ensure_flow_project,
+    _rename_flow_tile,
+    _src_key,
+    _verify_and_collect_bad_openings,
+    collect_media_state,
+    diff_new_media_ids,
+)
 from runtime.media_files import validate_image_download
 from runtime.run_lifecycle import require_active
 from runtime.settings import credentials
@@ -24,7 +32,9 @@ from runtime.visual_prompts import compile_plan
 _ORIG_OPEN_SESSION = open_session
 _SCENE_NAME_RE = re.compile(r"(?<![a-z0-9])scene[\s_-]*0*(\d+)(?![0-9])", re.I)
 _CHAR_NAME_RE = re.compile(r"@?(CHAR-[A-Z0-9]+(?:-[A-Z0-9]+)*)(?![A-Z0-9])", re.I)
+_BG_NAME_RE = re.compile(r"#?(BGD?-[A-Z0-9]+(?:-[A-Z0-9]+)*)(?![A-Z0-9])", re.I)
 _IMG_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+AGENT_SCENE_BATCH_SIZE = 6
 
 
 def _page_closed(page) -> bool:
@@ -500,6 +510,69 @@ def _click_download_project_zip(
     return saved_zip
 
 
+def _tag_agent_tiles(
+    page,
+    assets: list[dict],
+    media_items: list[dict],
+    *,
+    is_bg: bool = False,
+) -> dict[str, str]:
+    """Match newly created Flow Agent tiles to @CHAR / #BGD assets and rename untagged tiles on the grid."""
+    if not assets or not media_items:
+        return {}
+
+    mapped_media: dict[str, str] = {}
+    used_media_ids: set[str] = set()
+
+    def _want_tag(asset: dict) -> str:
+        if is_bg:
+            return asset.get("tag") or cp._bg_tag(asset["id"])
+        return asset.get("tag") or f"@{asset['id']}"
+
+    # 1. Bind tiles whose Flow label already carries the exact @CHAR / #BGD tag, ID, or human name.
+    for asset in assets:
+        aid = asset["id"]
+        wtag = _want_tag(asset).casefold()
+        aname = re.sub(r"[^a-z0-9]+", " ", (asset.get("name") or "").casefold()).strip()
+        for it in media_items:
+            mid = str(it.get("media_id") or "").strip()
+            if not mid or mid in used_media_ids:
+                continue
+            lbl = str(it.get("label") or "").strip()
+            lbl_cf = lbl.casefold()
+            lbl_words = re.sub(r"[^a-z0-9]+", " ", lbl_cf).strip()
+            if lbl_cf == wtag or aid.casefold() in lbl_cf or (aname and len(aname) >= 3 and aname in lbl_words):
+                mapped_media[aid] = mid
+                used_media_ids.add(mid)
+                break
+
+    # 2. Positionally pair remaining generated tiles in batch prompt order.
+    remaining_assets = [a for a in assets if a["id"] not in mapped_media]
+    remaining_media = [it for it in media_items if it.get("media_id") and it["media_id"] not in used_media_ids]
+    for asset, it in zip(remaining_assets, remaining_media):
+        mid = str(it.get("media_id") or "").strip()
+        if mid:
+            mapped_media[asset["id"]] = mid
+            used_media_ids.add(mid)
+
+    # 3. Deterministically rename/tag every tile on Flow's grid whose label is missing or differs.
+    label_by_mid = {str(it.get("media_id")): str(it.get("label") or "").strip() for it in media_items if it.get("media_id")}
+    for asset in assets:
+        aid = asset["id"]
+        mid = mapped_media.get(aid)
+        if not mid:
+            continue
+        wtag = _want_tag(asset)
+        if label_by_mid.get(mid, "").casefold() == wtag.casefold():
+            continue
+        try:
+            _rename_flow_tile(page, mid, wtag)
+        except Exception:
+            pass
+
+    return mapped_media
+
+
 def _extract_and_map_zip(
     zip_path: Path,
     extract_dir: Path,
@@ -507,7 +580,7 @@ def _extract_and_map_zip(
     *,
     target_scenes: list[int] | None = None,
 ) -> dict[str, Path]:
-    """Unpack Flow project ZIP and map image files cleanly to 'opening-NNN' (and any 'CHAR-*')."""
+    """Unpack Flow project ZIP and map image files cleanly to '@CHAR-*', '#BGD-*'/'BG-*', and 'opening-NNN'."""
     extract_dir.mkdir(parents=True, exist_ok=True)
     extracted_images: list[Path] = []
     with zipfile.ZipFile(zip_path, "r") as zf:
@@ -534,8 +607,9 @@ def _extract_and_map_zip(
     used_files: set[Path] = set()
     wanted_scenes = list(target_scenes or [s["scene"] for s in plan.get("scenes", [])])
     char_map = {ch["id"]: ch for ch in plan.get("characters", [])}
+    bg_map = {bg["id"]: bg for bg in plan.get("backgrounds", [])}
 
-    # 1. Exact filename mapping: 'scene 1', 'scene_02', '@CHAR-01-SANA', etc.
+    # 1. Exact filename mapping: '@CHAR-01-SANA', '#BGD-01-PEEPAL', 'scene 1', 'scene_02', etc.
     for img in extracted_images:
         stem = img.stem
         cm = _CHAR_NAME_RE.search(stem)
@@ -545,13 +619,29 @@ def _extract_and_map_zip(
                 mapped[cid] = img
                 used_files.add(img)
                 continue
-        # Also match character human name in filename when @CHAR tag wasn't kept in filename
+        bm = _BG_NAME_RE.search(stem)
+        if bm:
+            bid = cp._normalize_bg_id(bm.group(1))
+            if bid in bg_map and bid not in mapped:
+                mapped[bid] = img
+                used_files.add(img)
+                continue
+        # Match character or background human name when @CHAR / #BGD prefix wasn't kept in filename
+        sname = re.sub(r"[^a-z0-9]+", " ", stem.lower()).strip()
         for cid, ch in char_map.items():
             cname = re.sub(r"[^a-z0-9]+", " ", (ch.get("name") or "").lower()).strip()
-            sname = re.sub(r"[^a-z0-9]+", " ", stem.lower()).strip()
             if cname and (cname == sname or (len(cname) >= 3 and sname.startswith(cname) and "scene" not in sname)):
                 if cid not in mapped:
                     mapped[cid] = img
+                    used_files.add(img)
+                    break
+        if img in used_files:
+            continue
+        for bid, bg in bg_map.items():
+            bname = re.sub(r"[^a-z0-9]+", " ", (bg.get("name") or "").lower()).strip()
+            if bname and (bname == sname or (len(bname) >= 3 and sname.startswith(bname) and "scene" not in sname)):
+                if bid not in mapped:
+                    mapped[bid] = img
                     used_files.add(img)
                     break
         if img in used_files:
@@ -565,14 +655,14 @@ def _extract_and_map_zip(
                     mapped[key] = img
                     used_files.add(img)
 
-    # 2. Fallback: map remaining non-character extracted files in sorted chronological/name order for missing scenes
+    # 2. Fallback: map remaining non-character, non-background extracted files in sorted chronological/name order for missing scenes
     missing_scenes = [n for n in wanted_scenes if f"opening-{n:03}" not in mapped]
     leftover = sorted(
         [p for p in extracted_images if p not in used_files],
         key=lambda p: (p.stat().st_mtime_ns, p.name.casefold()),
     )
     if missing_scenes and len(leftover) >= len(missing_scenes):
-        # Assign newest leftover tail if both character + leftover scene images weren't tagged cleanly
+        # Assign newest leftover tail if both character + background leftover scene images weren't tagged cleanly
         tail = leftover[-len(missing_scenes) :]
         for n, img in zip(missing_scenes, tail):
             mapped[f"opening-{n:03}"] = img
@@ -589,15 +679,24 @@ def _import_agent_assets(
     mapped_files: dict[str, Path],
     project_id: str,
     flow_url: str,
-    char_media: list[dict],
+    char_media: list[dict] | dict[str, str],
+    bg_media: list[dict] | dict[str, str] | None = None,
 ) -> None:
-    """Validate and register imported Flow Agent ZIP assets and character receipts in state.json."""
+    """Validate and register imported Flow Agent ZIP assets, characters, and backgrounds in state.json."""
     current_hash = c.plan_hash(plan)
     assets = state.setdefault("assets", {})
+    char_media_map = dict(char_media) if isinstance(char_media, dict) else {}
+    char_media_list = char_media if isinstance(char_media, list) else []
+    bg_media_map = dict(bg_media) if isinstance(bg_media, dict) else {}
+    bg_media_list = bg_media if isinstance(bg_media, list) else []
 
     for idx, ch in enumerate(plan.get("characters", [])):
         cid = ch["id"]
         img_spec = (compiled.get("images") or {}).get(cid) or {"prompt": ch.get("reference_prompt", ""), "references": []}
+        media_id = (
+            char_media_map.get(cid)
+            or (char_media_list[idx]["media_id"] if idx < len(char_media_list) else f"agent-{cid}")
+        )
         if cid in mapped_files:
             src_img = mapped_files[cid]
             validate_image_download(src_img)
@@ -605,11 +704,11 @@ def _import_agent_assets(
             stream = next(s for s in info["streams"] if s["codec_type"] == "video")
             dims = [int(stream["width"]), int(stream["height"])]
             imported = c.import_file(path, src_img, "assets", cid)
-            media_id = char_media[idx]["media_id"] if idx < len(char_media) else f"agent-{cid}"
             assets[cid] = {
                 **imported,
                 "plan_sha256": current_hash,
                 "provider_asset_id": media_id,
+                "tag": ch.get("tag") or f"@{cid}",
                 "source_url": flow_url,
                 "provenance": {
                     "status": "verified-original",
@@ -625,13 +724,13 @@ def _import_agent_assets(
                 },
             }
         elif (assets.get(cid) or {}).get("plan_sha256") != current_hash:
-            media_id = char_media[idx]["media_id"] if idx < len(char_media) else f"agent-{cid}"
             src_hash = c.plan_hash({"cid": cid, "media_id": media_id, "project": project_id})
             assets[cid] = {
                 "file": None,
                 "sha256": src_hash,
                 "plan_sha256": current_hash,
                 "provider_asset_id": media_id,
+                "tag": ch.get("tag") or f"@{cid}",
                 "source_url": flow_url,
                 "provenance": {
                     "status": "verified-reference",
@@ -639,6 +738,60 @@ def _import_agent_assets(
                     "provider_project_id": project_id,
                     "provider_media_id": media_id,
                     "submission_receipt": "flow-agent-batch-chars",
+                    "prompt_sha256": c.plan_hash(img_spec),
+                    "dependencies": {},
+                },
+            }
+
+    for idx, bg in enumerate(plan.get("backgrounds", [])):
+        bid = bg["id"]
+        img_spec = (compiled.get("images") or {}).get(bid) or {"prompt": bg.get("empty_prompt", ""), "references": []}
+        media_id = (
+            bg_media_map.get(bid)
+            or (bg_media_list[idx]["media_id"] if idx < len(bg_media_list) else f"agent-{bid}")
+        )
+        bg_tag = bg.get("tag") or cp._bg_tag(bid)
+        if bid in mapped_files:
+            src_img = mapped_files[bid]
+            validate_image_download(src_img)
+            info = c.probe(src_img)
+            stream = next(s for s in info["streams"] if s["codec_type"] == "video")
+            dims = [int(stream["width"]), int(stream["height"])]
+            imported = c.import_file(path, src_img, "assets", bid)
+            assets[bid] = {
+                **imported,
+                "plan_sha256": current_hash,
+                "provider_asset_id": media_id,
+                "tag": bg_tag,
+                "source_url": flow_url,
+                "provenance": {
+                    "status": "verified-original",
+                    "sha256": imported["sha256"],
+                    "provider_project_id": project_id,
+                    "provider_media_id": media_id,
+                    "submission_receipt": "flow-agent-batch-backgrounds",
+                    "prompt_sha256": c.plan_hash(img_spec),
+                    "dependencies": {},
+                    "dimensions": dims,
+                    "visual_review": "not_performed",
+                    "inspection_basis": "Flow Agent project export ZIP",
+                },
+            }
+        elif (assets.get(bid) or {}).get("plan_sha256") != current_hash:
+            src_hash = c.plan_hash({"bid": bid, "media_id": media_id, "project": project_id})
+            assets[bid] = {
+                "file": None,
+                "sha256": src_hash,
+                "plan_sha256": current_hash,
+                "provider_asset_id": media_id,
+                "tag": bg_tag,
+                "source_url": flow_url,
+                "provenance": {
+                    "status": "verified-reference",
+                    "sha256": src_hash,
+                    "provider_project_id": project_id,
+                    "provider_media_id": media_id,
+                    "submission_receipt": "flow-agent-batch-backgrounds",
                     "prompt_sha256": c.plan_hash(img_spec),
                     "dependencies": {},
                 },
@@ -708,8 +861,10 @@ def run_flow_agent(
     timeout_seconds: int = 360,
     poll_seconds: float = 1.5,
     fallback_to_standard: bool = True,
+    verify_openings: bool | None = None,
+    vision_fn=vision_fallback.call_vision_json,
 ) -> dict:
-    """Run two-batch Flow Agent Mode (with automatic standard Flow fallback if side panel or batch stalls)."""
+    """Run tagged Flow Agent Mode (@CHAR + #BGD reference plates -> 6-scene tagged batches -> VLM consistency repair)."""
     path, plan, state = c.project(project)
     require_active(path)
     fallback_reason: Exception | None = None
@@ -723,6 +878,7 @@ def run_flow_agent(
         progress = notifications.LiveProgress(path, "images")
         scenes = plan.get("scenes", [])
         chars = plan.get("characters", [])
+        bgs = plan.get("backgrounds", [])
         current_hash = c.plan_hash(plan)
 
         ctx_file = path.parent / "browser-context.json"
@@ -737,9 +893,13 @@ def run_flow_agent(
         chars_ready = all(
             (state.get("assets") or {}).get(ch["id"], {}).get("plan_sha256") == current_hash for ch in chars
         )
+        bgs_ready = all(
+            (state.get("assets") or {}).get(bg["id"], {}).get("plan_sha256") == current_hash for bg in bgs
+        )
 
-        char_media: list[dict] = []
-        if missing_openings or not chars_ready:
+        char_media_map: dict[str, str] = dict(context_data.get("flow_agent_char_media") or {})
+        bg_media_map: dict[str, str] = dict(context_data.get("flow_agent_bg_media") or {})
+        if missing_openings or not chars_ready or not bgs_ready:
             progress.update("Generating your images...")
             try:
                 with open_session(profile_dir, headless=False, download_dir=dl_dir) as (context, active_dl_dir):
@@ -756,7 +916,7 @@ def run_flow_agent(
                     flow_url = context_data["flow_project_url"]
                     _open_flow_agent_side_panel(page)
 
-                    # Go #1: Generate all characters at once unless already done on this Flow project
+                    # Go #1a: Generate & tag all @CHAR reference sheets
                     if chars and not chars_ready and not context_data.get("flow_agent_chars_done"):
                         progress.update(f"Generating your images (characters 0/{len(chars)})...")
                         char_prompt = cp.build_flow_agent_characters_prompt(chars)
@@ -767,11 +927,32 @@ def run_flow_agent(
                             timeout_seconds=timeout_seconds,
                             poll_seconds=poll_seconds,
                         )
+                        char_media_map = _tag_agent_tiles(page, chars, char_media, is_bg=False)
                         context_data["flow_agent_chars_done"] = True
+                        if char_media_map:
+                            context_data["flow_agent_char_media"] = char_media_map
                         store.save(ctx_file, context_data)
 
-                    # Go #2: Generate missing scene stills keeping character consistency & renaming as scene 1, 2, ...
-                    target_scenes = missing_openings or scenes
+                    # Go #1b: Generate & tag all empty #BGD background plates before scenes
+                    if bgs and not bgs_ready and not context_data.get("flow_agent_bgs_done"):
+                        progress.update(f"Generating your images (backgrounds 0/{len(bgs)})...")
+                        bg_prompt = cp.build_flow_agent_backgrounds_prompt(bgs)
+                        bg_media = _send_agent_batch_and_wait(
+                            page,
+                            bg_prompt,
+                            expected_new=len(bgs),
+                            timeout_seconds=timeout_seconds,
+                            poll_seconds=poll_seconds,
+                        )
+                        bg_media_map = _tag_agent_tiles(page, bgs, bg_media, is_bg=True)
+                        context_data["flow_agent_bgs_done"] = True
+                        if bg_media_map:
+                            context_data["flow_agent_bg_media"] = bg_media_map
+                        store.save(ctx_file, context_data)
+
+                    # Go #2: Generate scene stills in compact 6-scene batches referencing #BGD + @CHAR tags
+                    target_scenes = list(missing_openings)
+                    chunk_size = AGENT_SCENE_BATCH_SIZE
                     if target_scenes and context_data.get("flow_agent_scenes_plan_sha") != current_hash:
                         done_scene_nums = set(
                             context_data.get("flow_agent_done_scenes") or []
@@ -781,12 +962,13 @@ def run_flow_agent(
                             context_data["flow_agent_done_scenes"] = []
                             store.save(ctx_file, context_data)
                         pending_agent_scenes = [sc for sc in target_scenes if sc["scene"] not in done_scene_nums]
-                        chunk_size = 15
                         chunks = [pending_agent_scenes[i : i + chunk_size] for i in range(0, len(pending_agent_scenes), chunk_size)]
                         for idx, chunk in enumerate(chunks, 1):
                             progress.update(f"Generating your images ({len(done_scene_nums)}/{len(scenes)} scenes)...")
                             scene_prompt = cp.build_flow_agent_scenes_prompt(
                                 chunk,
+                                backgrounds=bgs,
+                                characters=chars,
                                 batch_num=idx,
                                 total_batches=len(chunks),
                             )
@@ -809,19 +991,38 @@ def run_flow_agent(
                         zip_path,
                         extract_dir,
                         plan,
-                        target_scenes=[sc["scene"] for sc in (missing_openings or scenes)],
+                        target_scenes=[sc["scene"] for sc in target_scenes],
                     )
-                    _import_agent_assets(path, plan, state, compiled, mapped, project_id, flow_url, char_media)
+                    _import_agent_assets(
+                        path,
+                        plan,
+                        state,
+                        compiled,
+                        mapped,
+                        project_id,
+                        flow_url,
+                        char_media_map,
+                        bg_media_map,
+                    )
                     missing_after = [
                         sc["scene"]
-                        for sc in (missing_openings or scenes)
+                        for sc in target_scenes
                         if (state.get("assets") or {}).get(f"opening-{sc['scene']:03}", {}).get("plan_sha256") != current_hash
                     ]
                     if missing_after:
                         missing_objs = [sc for sc in scenes if sc["scene"] in missing_after]
                         progress.update(f"Retrying {len(missing_objs)} missing scene image(s)...")
-                        for rec_chunk in [missing_objs[i : i + chunk_size] for i in range(0, len(missing_objs), chunk_size)]:
-                            rec_prompt = cp.build_flow_agent_scenes_prompt(rec_chunk, batch_num=1, total_batches=1)
+                        for rec_idx, rec_chunk in enumerate(
+                            [missing_objs[i : i + chunk_size] for i in range(0, len(missing_objs), chunk_size)],
+                            1,
+                        ):
+                            rec_prompt = cp.build_flow_agent_scenes_prompt(
+                                rec_chunk,
+                                backgrounds=bgs,
+                                characters=chars,
+                                batch_num=rec_idx,
+                                total_batches=max(1, (len(missing_objs) + chunk_size - 1) // chunk_size),
+                            )
                             _send_agent_batch_and_wait(
                                 page,
                                 rec_prompt,
@@ -837,16 +1038,108 @@ def run_flow_agent(
                             plan,
                             target_scenes=missing_after,
                         )
-                        _import_agent_assets(path, plan, state, compiled, mapped2, project_id, flow_url, char_media)
+                        _import_agent_assets(
+                            path,
+                            plan,
+                            state,
+                            compiled,
+                            mapped2,
+                            project_id,
+                            flow_url,
+                            char_media_map,
+                            bg_media_map,
+                        )
                         missing_after = [
                             sc["scene"]
-                            for sc in (missing_openings or scenes)
+                            for sc in target_scenes
                             if (state.get("assets") or {}).get(f"opening-{sc['scene']:03}", {}).get("plan_sha256") != current_hash
                         ]
                     c.need(
                         not missing_after,
                         f"Downloaded Flow project ZIP {zip_path.name} is missing scene image(s): {missing_after}",
                     )
+
+                    # Post-generation consistency audit: regenerate ONLY scenes whose background or cast drifted
+                    should_verify = (
+                        bool(verify_openings)
+                        if verify_openings is not None
+                        else (open_session is _ORIG_OPEN_SESSION and bool((credentials() or {}).get("NVIDIA_API_KEY")))
+                    )
+                    if should_verify and target_scenes:
+                        checked_keys = [f"opening-{sc['scene']:03}" for sc in target_scenes]
+                        bad_keys = _verify_and_collect_bad_openings(
+                            path, plan, state, compiled, compiled_file, checked_keys, vision_fn=vision_fn
+                        )
+                        bad_set = set(bad_keys)
+                        passed_keys = [k for k in checked_keys if k not in bad_set]
+                        for pk in passed_keys:
+                            prov = ((state.get("assets") or {}).get(pk) or {}).get("provenance")
+                            if isinstance(prov, dict):
+                                prov["visual_review"] = "verified-vlm"
+                        if passed_keys:
+                            c.update(path, state)
+                        if bad_keys:
+                            bad_nums = [int(k.split("-")[1]) for k in bad_keys]
+                            bad_objs = []
+                            for sc in scenes:
+                                if sc["scene"] not in bad_nums:
+                                    continue
+                                sc_copy = dict(sc)
+                                comp_prompt = ((compiled.get("images") or {}).get(f"opening-{sc['scene']:03}") or {}).get("prompt", "")
+                                if "STRICT SETTING FIX:" in comp_prompt:
+                                    fix_idx = comp_prompt.find("STRICT SETTING FIX:")
+                                    sc_copy["_repair_note"] = comp_prompt[fix_idx:].strip()
+                                bad_objs.append(sc_copy)
+                            progress.update(f"Repairing {len(bad_objs)} inconsistent scene image(s)...")
+                            rep_chunks = [bad_objs[i : i + chunk_size] for i in range(0, len(bad_objs), chunk_size)]
+                            for rep_idx, rep_chunk in enumerate(rep_chunks, 1):
+                                rep_prompt = cp.build_flow_agent_scenes_prompt(
+                                    rep_chunk,
+                                    backgrounds=bgs,
+                                    characters=chars,
+                                    batch_num=rep_idx,
+                                    total_batches=len(rep_chunks),
+                                )
+                                _send_agent_batch_and_wait(
+                                    page,
+                                    rep_prompt,
+                                    expected_new=len(rep_chunk),
+                                    timeout_seconds=(max(timeout_seconds, len(rep_chunk) * 45) if poll_seconds >= 0.2 else timeout_seconds),
+                                    poll_seconds=poll_seconds,
+                                )
+                            zip_rep = _click_download_project_zip(page, active_dl_dir, timeout_seconds=180)
+                            extract_rep = path.parent / "assets" / f"flow-export-{uuid.uuid4().hex[:6]}"
+                            mapped_rep = _extract_and_map_zip(
+                                zip_rep,
+                                extract_rep,
+                                plan,
+                                target_scenes=bad_nums,
+                            )
+                            _import_agent_assets(
+                                path,
+                                plan,
+                                state,
+                                compiled,
+                                mapped_rep,
+                                project_id,
+                                flow_url,
+                                char_media_map,
+                                bg_media_map,
+                            )
+                            for bk in bad_keys:
+                                prov = ((state.get("assets") or {}).get(bk) or {}).get("provenance")
+                                if isinstance(prov, dict):
+                                    prov["visual_review"] = "verified-vlm-repaired"
+                            c.update(path, state)
+                            still_missing_rep = [
+                                sc["scene"]
+                                for sc in bad_objs
+                                if (state.get("assets") or {}).get(f"opening-{sc['scene']:03}", {}).get("plan_sha256") != current_hash
+                            ]
+                            c.need(
+                                not still_missing_rep,
+                                f"Consistency repair export {zip_rep.name} is missing scene image(s): {still_missing_rep}",
+                            )
             except Exception as agent_exc:
                 if fallback_to_standard and _should_fallback_to_standard_flow(agent_exc):
                     fallback_reason = agent_exc

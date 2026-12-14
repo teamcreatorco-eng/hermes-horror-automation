@@ -388,7 +388,7 @@ def _build_followup_prompt(
             f"{proj_note}"
             f"The owner picked Idea {idx_num} (idea-{idx_num}). The Telegram card already says \"Generating your storyboard...\"; do NOT send another storyboard message.\n"
             f"1. Run: python studio.py chatgpt-build --project PROJECT/plan.json --idea idea-{idx_num} "
-            "(runs 3-STORY in Hinglish -> 4-CHARACTER IMAGE PROMPTS -> skips backgrounds -> 6-ANIMATION PROMPTS verbatim in the saved ChatGPT thread, then compiles visual-prompts.json).\n"
+            "(runs 3-STORY in Hinglish -> 4-CHARACTER IMAGE PROMPTS -> 5-BACKGROUND IMAGE PROMPTS -> 6-ANIMATION PROMPTS verbatim in the saved ChatGPT thread, then compiles visual-prompts.json).\n"
             "2. Immediately run: python studio.py flow-agent --project PROJECT/plan.json "
             "(updates Telegram in-place with \"Generating your images...\" and sends all scene images + Continue buttons).\n"
             "3. Output ONLY [[SILENT]] once flow-agent finishes and wait for the owner's Telegram gallery Continue before running `studio.py vibes`, `studio.py tts`, and `studio.py edit`."
