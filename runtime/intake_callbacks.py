@@ -95,6 +95,23 @@ def vibes_reset_keyboard(token: str) -> dict:
     }
 
 
+def has_elevenlabs_api_key() -> bool:
+    """Return True only when a non-empty ELEVENLABS_API_KEY is configured in local .env files."""
+    return bool((_runtime_creds().get("ELEVENLABS_API_KEY") or "").strip())
+
+
+def tts_provider_keyboard(token: str) -> dict:
+    prefix = f"hi:{token}:"
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🎙 Google AI Studio", "callback_data": prefix + "a:ai"},
+                {"text": "⚡ ElevenLabs API", "callback_data": prefix + "a:el"},
+            ]
+        ]
+    }
+
+
 def send_start_card(request_id: str) -> dict | None:
     """Send the single owner-bound startup card with Duration and Own Script buttons."""
     creds = _runtime_creds()
@@ -273,6 +290,45 @@ def send_vibes_reset_card(project: str | Path, *, reason: str = "") -> dict | No
     return {"sent": True, "message_id": resp.get("message_id"), "project": str(path)}
 
 
+def send_tts_provider_card(project: str | Path) -> dict:
+    """Show Google AI Studio vs ElevenLabs API choice in Telegram ONLY when ELEVENLABS_API_KEY exists in .env."""
+    if not has_elevenlabs_api_key():
+        return {"asked": False, "provider": "google-ai-studio", "reason": "no_elevenlabs_api_key"}
+    path, plan, _ = c.project(project)
+    creds = _runtime_creds()
+    bot_token = creds.get("TELEGRAM_BOT_TOKEN", "").strip()
+    owner = creds.get("TELEGRAM_ALLOWED_USERS", "").strip()
+    if not bot_token or ":" not in bot_token or not owner.isdigit():
+        return {"asked": False, "provider": "google-ai-studio", "reason": "no_telegram_credentials"}
+    ctrl_file = c.LOCAL / "run-control.json"
+    token = secrets.token_hex(6)
+    body = (
+        f"Project: {plan.get('title', path.parent.name)}\n"
+        "Choose which voiceover provider to use:\n"
+        "• Google AI Studio (Riko — Chrome browser)\n"
+        "• ElevenLabs API (using ELEVENLABS_API_KEY from your .env)"
+    )[:3900]
+    resp = Telegram(bot_token).call(
+        "sendMessage",
+        {
+            "chat_id": owner,
+            "text": body,
+            "reply_markup": json.dumps(tts_provider_keyboard(token)),
+        },
+    )
+    with lock(c.LOCAL / "run-control-lock"):
+        ctrl = c.read(ctrl_file) if ctrl_file.exists() else {}
+        ctrl.update(
+            tts_provider_token=token,
+            tts_provider_message_id=resp.get("message_id"),
+            tts_provider_owner=owner,
+            tts_provider_project=str(path),
+            tts_provider_picked=None,
+        )
+        save(ctrl_file, ctrl)
+    return {"asked": True, "sent": True, "message_id": resp.get("message_id"), "project": str(path)}
+
+
 def clear_pending_markup(message_id) -> None:
     """Best-effort removal of stale inline buttons if the owner replies by text instead of tapping."""
     if not message_id:
@@ -361,8 +417,20 @@ def _build_followup_prompt(
             f"Project: {project_path}\n"
             "Do NOT create a new project with studio.py new and do NOT regenerate Flow images.\n"
             f"1. Run: python studio.py vibes --project {project_path}{mode_flag}\n"
-            f"2. After all scenes succeed, run `python studio.py tts --project {project_path}` then `python studio.py edit --project {project_path}` and deliver the final video.\n"
+            f"2. After all scenes succeed, run `python studio.py tts-provider --project {project_path}`: if it returns {{\"asked\": true}}, stop with [[SILENT]] and wait for the owner's tap; otherwise run `python studio.py tts --project {project_path}` then `python studio.py edit --project {project_path}`.\n"
             "3. Output ONLY [[SILENT]] after delivery."
+        )
+        return label, prompt
+    if kind == "a":
+        chosen = "elevenlabs" if arg == "el" else "google-ai-studio"
+        chosen_label = "ElevenLabs API" if arg == "el" else "Google AI Studio (Riko)"
+        label = f"Voiceover provider selected: {chosen_label}. Generating voiceover..."
+        prompt = (
+            f"[Voiceover provider button clicked: {chosen}]\n"
+            f"Project: {project_path}\n"
+            f"1. Run: python studio.py tts --project {project_path} --provider {chosen}\n"
+            f"2. Run: python studio.py edit --project {project_path}\n"
+            "3. Output ONLY [[SILENT]] after delivery (studio.py edit sends the video to Telegram and opens it on PC automatically)."
         )
         return label, prompt
     choice = "option-a" if arg == "a" else "option-b"
@@ -420,7 +488,7 @@ async def handle(adapter, update) -> None:
         parts = str(getattr(query, "data", "")).split(":")
         c.need(len(parts) == 4 and parts[0] == "hi", "Invalid intake button")
         _, token, kind, arg = parts
-        c.need(kind in ("d", "s", "o", "i", "f"), "Unknown intake button")
+        c.need(kind in ("d", "s", "o", "i", "f", "a"), "Unknown intake button")
 
         edit_markup = None
         ctrl_file = c.LOCAL / "run-control.json"
@@ -485,6 +553,30 @@ async def handle(adapter, update) -> None:
                         pass
                     ack_text = "Starting fresh Vibes projects in both Chromes"
                     edit_text, dispatch_text = _build_followup_prompt(ctrl.get("id", ""), "f", arg, project_path)
+                elif kind == "a":
+                    c.need(arg in ("ai", "el"), "Invalid voiceover provider button")
+                    c.need(
+                        ctrl.get("tts_provider_token") == token
+                        and str(ctrl.get("tts_provider_message_id")) == msg_id
+                        and not ctrl.get("tts_provider_picked"),
+                        "This voiceover provider button has expired",
+                    )
+                    project_path = ctrl.get("tts_provider_project") or ctrl.get("active_project")
+                    c.need(project_path and Path(project_path).is_file(), "Target project not found")
+                    chosen = "elevenlabs" if arg == "el" else "google-ai-studio"
+                    ctrl["tts_provider_picked"] = chosen
+                    ctrl["status"] = "active"
+                    ctrl["active_project"] = str(Path(project_path).resolve())
+                    save(ctrl_file, ctrl)
+                    try:
+                        with lock(Path(project_path).parent):
+                            p_file, _, p_state = c.project(project_path)
+                            p_state["tts_provider_choice"] = chosen
+                            c.update(p_file, p_state)
+                    except Exception:
+                        pass
+                    ack_text = "ElevenLabs API selected" if arg == "el" else "Google AI Studio selected"
+                    edit_text, dispatch_text = _build_followup_prompt(ctrl.get("id", ""), "a", arg, project_path)
                 elif kind == "i":
                     c.need(arg in ("1", "2", "3", "4"), "Invalid story idea")
                     c.need(

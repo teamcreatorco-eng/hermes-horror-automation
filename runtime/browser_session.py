@@ -72,6 +72,8 @@ def launch_profile(
         "headless": headless,
         "accept_downloads": True,
         "downloads_path": str(downloads),
+        "ignore_default_args": ["--enable-automation"],
+        "args": ["--disable-blink-features=AutomationControlled"],
     }
     try:
         kwargs = {**options, **({"channel": channel} if channel else {})}

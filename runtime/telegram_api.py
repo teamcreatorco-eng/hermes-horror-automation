@@ -94,7 +94,7 @@ class Telegram:
         import httpx
 
         positions = [(value[1], value[1].tell()) for value in (files or {}).values()]
-        timeout = httpx.Timeout(60.0, connect=10.0)
+        timeout = httpx.Timeout(240.0, connect=15.0, write=240.0) if files else httpx.Timeout(60.0, connect=10.0)
         doh_expanded = False
         net_attempts = 0
         flood_waits = 0

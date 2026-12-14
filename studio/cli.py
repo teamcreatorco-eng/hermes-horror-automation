@@ -29,7 +29,7 @@ def parser():
     new.add_argument('--workflow', choices=('chatgpt', 'legacy'), default='chatgpt', help='Prompt/image pipeline: chatgpt (ChatGPT + Flow Agent) or legacy (NVIDIA + tile Flow)')
     new.add_argument('--request-id')
     resume=sub.add_parser('resume');resume.add_argument('--project',required=True)
-    for name in ('status', 'validate', 'preflight', 'chatgpt-ideas', 'chatgpt-build', 'draft-options', 'build-storyboard', 'accept-script', 'append-scenes', 'flow', 'flow-agent', 'gallery-prepare', 'gallery-send', 'gallery-decision', 'vibes', 'video', 'tts', 'trim-line', 'replacement-batch', 'asset', 'choose-voice', 'review-take', 'select', 'audio', 'ready', 'edit', 'motion-prompt'):
+    for name in ('status', 'validate', 'preflight', 'chatgpt-ideas', 'chatgpt-build', 'draft-options', 'build-storyboard', 'accept-script', 'append-scenes', 'flow', 'flow-agent', 'gallery-prepare', 'gallery-send', 'gallery-decision', 'vibes', 'video', 'tts-provider', 'tts', 'trim-line', 'replacement-batch', 'asset', 'choose-voice', 'review-take', 'select', 'audio', 'ready', 'edit', 'motion-prompt'):
         sp = sub.add_parser(name); sp.add_argument('--project', '--plan', help='Plan path or project directory; defaults to the saved current project')
         if name == 'chatgpt-ideas':
             sp.add_argument('--category', default='', help='Optional horror category (auto-rotates proven + fresh categories if omitted)')
@@ -68,6 +68,8 @@ def parser():
             sp.add_argument('--no-music', action='store_true', help='Disable background music bed for this render')
             sp.add_argument('--no-sfx', action='store_true', help='Disable ambient beds and situational SFX for this render')
             sp.add_argument('--sfx-gain-db', type=float, help='Situational SFX and ambient bed gain in dB (default: -8.0)')
+            sp.add_argument('--no-deliver', action='store_true', help='Skip automatic Telegram upload after saving final MP4')
+            sp.add_argument('--no-open', action='store_true', help='Skip automatically opening/revealing saved MP4 on this PC')
         if name in ('status', 'validate', 'preflight'):
             sp.add_argument('--json', action='store_true', help=argparse.SUPPRESS)
         if name == 'accept-script': sp.add_argument('--source', choices=('supplied','option-a','option-b','idea-1','idea-2','idea-3'), required=True)
@@ -535,6 +537,9 @@ def main():
                 min_takes_to_review=3,
                 pick_best=True,
             )); return
+        if command == 'tts-provider':
+            from runtime import intake_callbacks
+            emit(intake_callbacks.send_tts_provider_card(path)); return
         if command == 'tts':
             from runtime.tts_runner import run_tts
             kwargs = {'chunk_mode': args.chunk_mode, 'force': bool(args.force)}
@@ -680,7 +685,7 @@ def main():
             c.ready(path, plan, state)
             if command == 'ready': emit({'ready': True, 'scenes': len(plan['scenes'])}); return
             from .editor import render
-            emit(render(
+            delivery = render(
                 path,
                 plan,
                 state,
@@ -689,7 +694,18 @@ def main():
                 add_music=False if args.no_music else None,
                 add_sfx=False if args.no_sfx else None,
                 sfx_gain_db=args.sfx_gain_db,
-            )); return
+            )
+            if not args.no_deliver:
+                from runtime import notifications
+                delivery = notifications.deliver_final_video(
+                    path,
+                    delivery=delivery,
+                    reveal_on_pc=not args.no_open,
+                )
+            elif not args.no_open:
+                from runtime import notifications
+                delivery['revealed_on_pc'] = bool(notifications.reveal_video_on_pc(delivery['video_path']).get('revealed'))
+            emit(delivery); return
         c.update(path, state); emit({'recorded': command, 'project': str(path)})
     except (RuntimeError, ValueError, KeyError, TypeError, OSError, json.JSONDecodeError) as error:
         print(f'ERROR: {error}', file=sys.stderr)

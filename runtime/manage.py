@@ -20,6 +20,8 @@ ALLOWED_PROFILE_ENV = {
     "NVIDIA_MODEL",
     "GEMINI_API_KEY",
     "GEMINI_VISION_MODEL",
+    "ELEVENLABS_API_KEY",
+    "ELEVENLABS_VOICE_ID",
     "TELEGRAM_BOT_TOKEN",
     "TELEGRAM_ALLOWED_USERS",
     "N8N_API_KEY",
@@ -156,9 +158,10 @@ def configure():
         "using the persistent .local/chrome-profile (and optional .local/chrome-profile-2 for Vibes).\n"
         "Vibes.ai is the sole video generator. Only Idea selection (3 ChatGPT ideas) and the numbered Telegram scene gallery are creative checkpoints. "
         "studio.py flow-agent automatically opens Flow Agent and falls back to standard studio.py flow on side-panel/batch failure — NEVER ask the user to manually open Flow Agent or manually paste prompts in Chrome. "
-        "studio.py tts generates per-scene narration by default (--chunk-mode scene) and NEVER blocks on word count or narration duration: long non-supplied lines are auto-trimmed automatically and studio.py edit fits/extends video cleanly around untouched 1.0x voiceover without cutting words or stopping (never ask the user to edit plan.json or trim words manually). "
+        "studio.py tts generates per-scene narration by default (--chunk-mode scene) and NEVER blocks on word count or narration duration: long non-supplied lines are auto-trimmed automatically and studio.py edit fits/extends video cleanly around untouched 1.0x voiceover without cutting words or stopping (never ask the user to edit plan.json or trim words manually). Before running studio.py tts, ALWAYS run python studio.py tts-provider --project PROJECT/plan.json: ONLY if it returns {\"asked\": true} (because ELEVENLABS_API_KEY is set in .env), wait with [[SILENT]] for the owner's Telegram tap; otherwise proceed immediately to python studio.py tts without mentioning ElevenLabs. "
+        "studio.py edit automatically uploads the full-quality MP4 to Telegram AND opens/reveals the saved video on the user's PC; NEVER send a text-only Delivered summary instead of the video. "
         "Never edit, patch, or rewrite runtime/*.py, studio/*.py, prompts/*, or plan.json directly during a video run; if any CLI stage hits a blocker, report the exact CLI error cleanly. "
-        "When a CLI stage already updated Telegram (ideas card, LiveProgress, scene gallery, or final video), output strictly [[SILENT]] alone with NO extra text so no duplicate chat message is sent. "
+        "When a CLI stage already updated Telegram (ideas card, LiveProgress, scene gallery, voiceover choice, or final video), output strictly [[SILENT]] alone with NO extra text so no duplicate chat message is sent. "
         "Never print .env or secrets. Resume saved projects without duplicating queued jobs.\n"
         + telegram_policy
         + "\n"

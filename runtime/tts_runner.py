@@ -12,6 +12,7 @@ import time
 from studio import core as c, editor
 from runtime import notifications
 from runtime import operation_store as store
+from runtime.tls_bundle import tls_verify_context
 from runtime import ui_selectors as selectors
 from runtime.browser_session import default_download_dir, notify_owner_login, open_session, select_page
 from runtime.run_lifecycle import require_active
@@ -58,13 +59,20 @@ def verify_narration_identity(audio_file: Path, identity: str) -> bool:
 
 
 _ONLY_AISTUDIO_VOICE = "Riko"
+_DEFAULT_ELEVENLABS_VOICE_ID = "pNInz6obpgDQGcFmaJgB"
 
 
-def _normalize_requested_voice(voice_name: str | None, provider: str) -> str | None:
+def _normalize_requested_voice(voice_name: str | None, provider: str, *, elevenlabs_voice_env: str | None = None) -> str | None:
     cleaned = " ".join(str(voice_name or "").split()).strip()
     if provider == "google-ai-studio":
         if not cleaned or cleaned.casefold() in ("rico", "riko"):
             return _ONLY_AISTUDIO_VOICE
+        return cleaned or None
+    if provider == "elevenlabs":
+        if cleaned.casefold() in ("rico", "riko"):
+            cleaned = ""
+        env_v = " ".join(str(elevenlabs_voice_env or "").split()).strip()
+        return cleaned or env_v or "elevenlabs-default"
     return cleaned or None
 
 
@@ -353,6 +361,39 @@ def _fetch_audio_bytes(page, audio_src: str) -> bytes:
     return raw
 
 
+def _dismiss_aistudio_modals(page) -> None:
+    """Close benign Google AI Studio consent, API-key hint, or workspace banners if visible."""
+    for sel in (
+        "button:has-text('Got it')",
+        "button:has-text('Agree')",
+        "button:has-text('Accept')",
+        "button:has-text('Dismiss')",
+        "button[aria-label='Close']",
+    ):
+        try:
+            btn = page.locator(sel).first
+            if btn.count() > 0 and btn.is_visible():
+                btn.click(timeout=2000)
+                page.wait_for_timeout(150)
+        except Exception:
+            continue
+
+
+def _format_aistudio_permission_error(fatal: str, has_el_api_key: bool) -> str:
+    extra = (
+        " ELEVENLABS_API_KEY is configured in .env — you can switch to ElevenLabs API (--provider elevenlabs) immediately."
+        if has_el_api_key
+        else " Add ELEVENLABS_API_KEY in .env to enable fast ElevenLabs API voiceover, or sign in with an unrestricted personal Gmail on aistudio.google.com in .local/chrome-profile."
+    )
+    return (
+        f"Google AI Studio rejected automated generation ({fatal}). "
+        "This usually means the signed-in Google account in .local/chrome-profile lacks permission/terms/project access on aistudio.google.com/generate-speech."
+        + extra
+        + " Or open https://aistudio.google.com/generate-speech in your normal Chrome window with your locked voice (e.g. Riko), "
+        "paste each line manually, save the WAVs as narration/narration-0001.wav.., then rerun studio.py tts."
+    )
+
+
 def _wait_for_settled_aistudio_audio(
     page,
     baseline: list[str],
@@ -374,11 +415,8 @@ def _wait_for_settled_aistudio_audio(
     while time.monotonic() < deadline:
         fatal = _aistudio_fatal_error(page)
         if fatal:
-            raise RuntimeError(
-                f"Google AI Studio rejected automated generation ({fatal}). "
-                "Open https://aistudio.google.com/generate-speech in your normal Chrome window with your locked voice (e.g. Riko), "
-                "paste each line manually, save the WAVs as narration/narration-0001.wav.., then rerun studio.py tts."
-            )
+            has_el = bool((credentials().get("ELEVENLABS_API_KEY") or "").strip())
+            raise RuntimeError(_format_aistudio_permission_error(fatal, has_el))
         if _aistudio_is_generating(page):
             saw_generating = True
             stable_src = None
@@ -473,24 +511,41 @@ def generate_narration(
     handoff_timeout_ms: int = 600000,
     poll_ms: int = 500,
 ) -> Path:
-    """Port of youtube-automation generateNarration: Style + Text, reliable Run trigger, 2-try fallback, RIFF WAVE check."""
+    """Generate AI Studio narration: Style + Text, reliable Run trigger, reload self-heal on transient permission error, RIFF WAVE check."""
     target_path = Path(target)
-    _open_aistudio_composer(page, timeout_ms=600000)
-    text_box = _wait_for_ready_input(page, selectors.AI_STUDIO["text_input"], "Google AI Studio", timeout_ms=600000)
+    reloaded_on_fatal = False
+    while True:
+        _open_aistudio_composer(page, timeout_ms=600000)
+        _dismiss_aistudio_modals(page)
+        text_box = _wait_for_ready_input(page, selectors.AI_STUDIO["text_input"], "Google AI Studio", timeout_ms=600000)
 
-    # Keep style instructions separate from spoken words.
-    _apply_aistudio_style(page, direction)
-    text_box.fill(text)
+        # Keep style instructions separate from spoken words.
+        _apply_aistudio_style(page, direction)
+        text_box.fill(text)
 
-    run_btn = find_first(page, selectors.AI_STUDIO["run_button"], timeout_ms=15000)
-    raw: bytes | None = None
-    confirm_start = attempt_timeout_ms >= 15000
-    for _ in range(2):
-        baseline = _audio_sources(page)
-        _trigger_aistudio_run(page, text_box, run_btn, baseline, confirm_start=confirm_start)
-        raw = _wait_for_settled_aistudio_audio(page, baseline, timeout_ms=attempt_timeout_ms, poll_ms=poll_ms)
-        if raw is not None:
+        run_btn = find_first(page, selectors.AI_STUDIO["run_button"], timeout_ms=15000)
+        raw: bytes | None = None
+        confirm_start = attempt_timeout_ms >= 15000
+        try:
+            for _ in range(2):
+                baseline = _audio_sources(page)
+                _trigger_aistudio_run(page, text_box, run_btn, baseline, confirm_start=confirm_start)
+                raw = _wait_for_settled_aistudio_audio(page, baseline, timeout_ms=attempt_timeout_ms, poll_ms=poll_ms)
+                if raw is not None:
+                    break
             break
+        except RuntimeError as exc:
+            cur_url = str(getattr(page, "url", "") or "")
+            if (
+                not reloaded_on_fatal
+                and cur_url.startswith("http")
+                and "rejected automated generation" in str(exc)
+            ):
+                reloaded_on_fatal = True
+                page.reload(wait_until="domcontentloaded")
+                page.wait_for_timeout(800)
+                continue
+            raise
 
     if raw is None:
         handoff_msg = "Hey, when I open Google AI Studio, just click on the Run button so I can proceed."
@@ -519,28 +574,158 @@ def generate_narration(
     return target_path
 
 
+def _resolve_elevenlabs_voice_id(client, api_key: str, requested_voice: str | None) -> str:
+    """Resolve an explicit ElevenLabs voice ID/name or pick an available account voice."""
+    clean = " ".join(str(requested_voice or "").split()).strip()
+    if clean and re.fullmatch(r"[A-Za-z0-9]{15,36}", clean):
+        return clean
+    try:
+        resp = client.get(
+            "https://api.elevenlabs.io/v1/voices",
+            headers={"xi-api-key": api_key, "Accept": "application/json"},
+        )
+        if resp.is_success:
+            voices = (resp.json() or {}).get("voices") or []
+            if clean and clean.casefold() not in ("elevenlabs-default", "riko", "rico"):
+                for v in voices:
+                    vname = str(v.get("name") or "").strip()
+                    vid = str(v.get("voice_id") or "").strip()
+                    if vid and (vname.casefold() == clean.casefold() or clean.casefold() in vname.casefold()):
+                        return vid
+            if voices:
+                first_vid = str(voices[0].get("voice_id") or "").strip()
+                if first_vid:
+                    return first_vid
+    except Exception:
+        pass
+    return _DEFAULT_ELEVENLABS_VOICE_ID
+
+
+def _generate_elevenlabs_api(
+    text: str,
+    target_path: Path | str,
+    *,
+    api_key: str,
+    voice_id: str | None = None,
+    model_id: str = "eleven_multilingual_v2",
+) -> Path:
+    """Synthesize speech directly via ElevenLabs REST API using ELEVENLABS_API_KEY without opening Chrome."""
+    import httpx
+
+    clean_key = str(api_key or "").strip()
+    c.need(clean_key, "ELEVENLABS_API_KEY is missing in .env")
+    out = Path(target_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with httpx.Client(verify=tls_verify_context(), timeout=httpx.Timeout(90.0, connect=15.0)) as client:
+        resolved_vid = _resolve_elevenlabs_voice_id(client, clean_key, voice_id)
+        url = f"https://api.elevenlabs.io/v1/text-to-speech/{resolved_vid}"
+        payload = {
+            "text": text,
+            "model_id": model_id,
+            "voice_settings": {"stability": 0.45, "similarity_boost": 0.78},
+        }
+        headers = {
+            "xi-api-key": clean_key,
+            "Accept": "audio/mpeg",
+            "Content-Type": "application/json",
+        }
+        response = None
+        for attempt in range(3):
+            try:
+                response = client.post(url, json=payload, headers=headers)
+            except httpx.TransportError as exc:
+                if attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                raise RuntimeError(f"ElevenLabs API network error ({type(exc).__name__}); credentials withheld.") from None
+            if response.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            break
+        if response is None or not response.is_success:
+            status = getattr(response, "status_code", "unknown")
+            if status in (401, 403):
+                raise RuntimeError(
+                    f"ElevenLabs API rejected ELEVENLABS_API_KEY (HTTP {status}). Verify ELEVENLABS_API_KEY and credits in .env; credentials withheld."
+                )
+            raise RuntimeError(f"ElevenLabs API synthesis failed (HTTP {status}). Credentials withheld.")
+        audio_bytes = response.content
+    if len(audio_bytes) < 128:
+        raise RuntimeError("ElevenLabs API returned an empty audio payload.")
+    tmp = out.with_suffix(out.suffix + ".tmp")
+    tmp.write_bytes(audio_bytes)
+    try:
+        _, _, decoded_dur = c.media(tmp, "audio")
+        if decoded_dur < _MIN_SPEECH_DURATION_SECONDS:
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(
+                f"ElevenLabs API returned truncated audio ({decoded_dur:.2f}s) instead of complete speech."
+            )
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    tmp.replace(out)
+    return out
+
+
+def _dismiss_elevenlabs_overlays(page) -> None:
+    """Close cookie banners, upgrade modals, and tooltips on ElevenLabs web SPA."""
+    for group in (selectors.ELEVENLABS["cookie_reject"], selectors.ELEVENLABS.get("modal_close") or []):
+        for sel in group:
+            try:
+                loc = page.locator(sel).first
+                if loc.count() > 0 and loc.is_visible():
+                    loc.click(timeout=2500)
+                    page.wait_for_timeout(150)
+            except Exception:
+                continue
+    try:
+        if page.locator("[role='dialog']").count() > 0 and page.locator("[role='dialog']").first.is_visible():
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(150)
+    except Exception:
+        pass
+
+
 def _generate_elevenlabs(page, text: str, target_path: Path) -> Path:
-    """Generate and download narration MP3 via signed-in ElevenLabs web UI."""
-    page.goto(selectors.ELEVENLABS_URL, wait_until="domcontentloaded")
-    reject = page.locator(", ".join(selectors.ELEVENLABS["cookie_reject"])).first
-    try:
-        if reject.is_visible():
-            reject.click(timeout=3000)
-    except Exception:
-        pass
-    tts_nav = page.locator(", ".join(selectors.ELEVENLABS["tts_nav"])).first
-    try:
-        if tts_nav.is_visible():
-            tts_nav.click(timeout=5000)
-    except Exception:
-        pass
+    """Generate and download narration MP3 via signed-in ElevenLabs web UI with modal & route resilience."""
+    target_url = selectors.ELEVENLABS_URL
+    page.goto(target_url, wait_until="domcontentloaded")
+    page.wait_for_timeout(400)
+    _dismiss_elevenlabs_overlays(page)
+    cur_url = str(getattr(page, "url", "") or "").lower()
+    if "text-to-speech" not in cur_url and "speech-synthesis" not in cur_url:
+        tts_nav = page.locator(", ".join(selectors.ELEVENLABS["tts_nav"])).first
+        try:
+            if tts_nav.count() > 0 and tts_nav.is_visible():
+                tts_nav.click(timeout=5000)
+                page.wait_for_timeout(400)
+        except Exception:
+            pass
+    _dismiss_elevenlabs_overlays(page)
     _wait_for_ready_input(page, selectors.ELEVENLABS["text_input"], "ElevenLabs", timeout_ms=600000)
-    fill_control(page, "ElevenLabs Main textarea", selectors.ELEVENLABS["text_input"], text, timeout_ms=20000)
+    last_fill_err = None
+    for _ in range(3):
+        try:
+            _dismiss_elevenlabs_overlays(page)
+            fill_control(page, "ElevenLabs Main textarea", selectors.ELEVENLABS["text_input"], text, timeout_ms=20000)
+            last_fill_err = None
+            break
+        except Exception as exc:
+            last_fill_err = exc
+            page.wait_for_timeout(350)
+    if last_fill_err is not None:
+        raise last_fill_err
+    _dismiss_elevenlabs_overlays(page)
     click_control(page, "Generate speech", selectors.ELEVENLABS["generate"], timeout_ms=15000)
     dl_btn = find_first(page, selectors.ELEVENLABS["download_button"], timeout_ms=120000)
     target_path.parent.mkdir(parents=True, exist_ok=True)
     with page.expect_download(timeout=120000) as dl_info:
-        dl_btn.click(timeout=10000)
+        _dismiss_elevenlabs_overlays(page)
+        try:
+            dl_btn.click(timeout=10000)
+        except Exception:
+            dl_btn.click(timeout=10000, force=True)
     dl_info.value.save_as(str(target_path))
     c.media(target_path, "audio")
     return target_path
@@ -1098,11 +1283,22 @@ def run_tts(
         current_hash = c.plan_hash(plan)
         cfg = c.config()
         secrets = credentials()
-        selected_provider = provider or cfg.get("preferences", {}).get("audio_provider") or secrets.get("AUDIO_PROVIDER") or "google-ai-studio"
+        selected_provider = (
+            provider
+            or state.get("tts_provider_choice")
+            or cfg.get("preferences", {}).get("audio_provider")
+            or secrets.get("AUDIO_PROVIDER")
+            or "google-ai-studio"
+        )
         c.need(selected_provider in c.PROVIDERS, f"Unsupported audio provider: {selected_provider}")
 
+        elevenlabs_api_key = (secrets.get("ELEVENLABS_API_KEY") or "").strip()
         pref_voice = cfg.get("preferences", {}).get("voices", {}).get("NARRATOR", {}).get("name")
-        requested_voice = _normalize_requested_voice(voice_name or pref_voice, selected_provider)
+        requested_voice = _normalize_requested_voice(
+            voice_name or pref_voice,
+            selected_provider,
+            elevenlabs_voice_env=secrets.get("ELEVENLABS_VOICE_ID"),
+        )
         voice_lock_file = path.parent / "narrator-voice.json"
         chosen_voice = check_voice_lock(voice_lock_file, requested_voice)
 
@@ -1247,137 +1443,155 @@ def run_tts(
                             retimed_any = True
             aud_progress = notifications.LiveProgress(path, "audio")
             aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
-            dl_dir = Path(download_dir or default_download_dir()).resolve()
-            with open_session(profile_dir, headless=False, download_dir=dl_dir) as (context, _):
-                page = select_page(context, ("aistudio.google.com", "elevenlabs.io"))
-                if selected_provider == "google-ai-studio":
-                    url = secrets.get("AI_STUDIO_SPEECH_URL") or selectors.AI_STUDIO_SPEECH_URL
-                    page.goto(url, wait_until="domcontentloaded")
-                    _open_aistudio_composer(page, timeout_ms=600000)
-                    _wait_for_ready_input(page, selectors.AI_STUDIO["text_input"], "Google AI Studio", timeout_ms=600000)
-                    single = page.locator(", ".join(selectors.AI_STUDIO["single_speaker"])).first
-                    try:
-                        if single.is_visible():
-                            single.click(timeout=5000)
-                    except Exception:
-                        pass
-                    locked_voice = _select_aistudio_voice(page, chosen_voice)
-                    if locked_voice:
-                        store.save(voice_lock_file, {"voice_name": locked_voice})
-                        chosen_voice = locked_voice
-
-                    missing_blocks = _contiguous_missing_blocks(
-                        plan,
-                        speech_rows,
-                        existing,
-                        max_lines=(_FULL_BLOCK_MAX_SCENES if chunk_mode == "full" else 1),
+            if selected_provider == "elevenlabs" and elevenlabs_api_key:
+                if chosen_voice:
+                    store.save(voice_lock_file, {"voice_name": chosen_voice})
+                for line, scene in speech_rows:
+                    n = scene["scene"]
+                    if n in existing:
+                        continue
+                    out_mp3 = narration_dir / f"narration-{n:04}.mp3"
+                    _generate_elevenlabs_api(
+                        line["text"],
+                        out_mp3,
+                        api_key=elevenlabs_api_key,
+                        voice_id=secrets.get("ELEVENLABS_VOICE_ID") or chosen_voice,
                     )
-                    for block in missing_blocks:
-                        if len(block) >= 2 and chunk_mode == "full":
-                            if locked_voice:
-                                live_voice = _read_selected_voice(page)
-                                if live_voice and live_voice != locked_voice:
-                                    raise RuntimeError("AI Studio narrator voice changed during generation; restore locked voice before continuing.")
-                            budgets = [_clip_budget_seconds(path, state, sc["scene"]) for _, sc in block]
-                            total_budget = sum(b for b in budgets if b > 0)
-                            if target_seconds is not None:
-                                block_target = float(target_seconds) * (len(block) / float(len(speech_rows)))
-                                if total_budget > 0:
-                                    block_target = min(block_target, total_budget * 0.90)
-                            elif total_budget > 0:
-                                block_target = total_budget * 0.85
-                            else:
-                                plan_target = plan.get("target_seconds")
-                                block_target = (float(plan_target) * (len(block) / float(max(1, len(plan.get("scenes", []))))) * 0.88) if plan_target else (len(block) * 4.5)
+                    save_narration_identity(out_mp3, narration_identity(line["text"], identity_direction, chosen_voice))
+                    existing[n] = out_mp3
+                    aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
+            else:
+                dl_dir = Path(download_dir or default_download_dir()).resolve()
+                with open_session(profile_dir, headless=False, download_dir=dl_dir) as (context, _):
+                    page = select_page(context, ("aistudio.google.com", "elevenlabs.io"))
+                    if selected_provider == "google-ai-studio":
+                        url = secrets.get("AI_STUDIO_SPEECH_URL") or selectors.AI_STUDIO_SPEECH_URL
+                        page.goto(url, wait_until="domcontentloaded")
+                        _open_aistudio_composer(page, timeout_ms=600000)
+                        _wait_for_ready_input(page, selectors.AI_STUDIO["text_input"], "Google AI Studio", timeout_ms=600000)
+                        single = page.locator(", ".join(selectors.AI_STUDIO["single_speaker"])).first
+                        try:
+                            if single.is_visible():
+                                single.click(timeout=5000)
+                        except Exception:
+                            pass
+                        locked_voice = _select_aistudio_voice(page, chosen_voice)
+                        if locked_voice:
+                            store.save(voice_lock_file, {"voice_name": locked_voice})
+                            chosen_voice = locked_voice
 
-                            total_words = sum(len((line.get("text") or "").split()) for line, _ in block)
-                            positive_budgets = [b for b in budgets if b > 0]
-                            tight_pace = bool(
-                                positive_budgets
-                                and voice_direction == DEFAULT_VOICE_DIRECTION
-                                and (
-                                    (total_budget > 0 and (total_words / total_budget) >= 1.7)
-                                    or min(positive_budgets) <= 6.2
-                                )
-                            )
-                            if tight_pace:
-                                tight_target = max(4.0, (total_budget * 0.75) if total_budget > 0 else block_target)
-                                block_dir_hint = (
-                                    f"Calm, suspenseful, crisp conversational North Indian Hinglish horror storyteller, "
-                                    f"connected brisk natural delivery finishing all {len(block)} lines comfortably under {tight_target:.0f} seconds "
-                                    f"with short natural breaths and NO long pauses"
-                                )
-                            else:
-                                block_dir_hint = (
-                                    f"{voice_direction}; pace naturally over roughly {max(4.0, block_target):.0f} seconds "
-                                    f"across {len(block)} lines with brief clean pauses"
-                                )
-                            joined_text = "\n\n".join(line["text"].strip() for line, _ in block)
-                            first_n, last_n = block[0][1]["scene"], block[-1][1]["scene"]
-                            block_wav = narration_dir / f"narration-block-{first_n:04}-{last_n:04}.wav"
-                            if block_wav.exists():
-                                _archive_stale_narration(block_wav)
-                            generate_narration(page, joined_text, block_dir_hint, block_wav)
-                            new_records = _process_continuous_block_wav(
-                                block_wav,
-                                block,
-                                plan,
-                                path,
-                                state,
-                                narration_dir,
-                                identity_direction,
-                                chosen_voice,
-                                existing,
-                            )
-                            pending_block_records.extend(new_records)
-                            aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
-                        else:
-                            for line, scene in block:
-                                n = scene["scene"]
+                        missing_blocks = _contiguous_missing_blocks(
+                            plan,
+                            speech_rows,
+                            existing,
+                            max_lines=(_FULL_BLOCK_MAX_SCENES if chunk_mode == "full" else 1),
+                        )
+                        for block in missing_blocks:
+                            if len(block) >= 2 and chunk_mode == "full":
                                 if locked_voice:
                                     live_voice = _read_selected_voice(page)
                                     if live_voice and live_voice != locked_voice:
                                         raise RuntimeError("AI Studio narrator voice changed during generation; restore locked voice before continuing.")
-                                out_wav = narration_dir / f"narration-{n:04}.wav"
-                                runtime_trimmed: dict[str, str] = {}
+                                budgets = [_clip_budget_seconds(path, state, sc["scene"]) for _, sc in block]
+                                total_budget = sum(b for b in budgets if b > 0)
+                                if target_seconds is not None:
+                                    block_target = float(target_seconds) * (len(block) / float(len(speech_rows)))
+                                    if total_budget > 0:
+                                        block_target = min(block_target, total_budget * 0.90)
+                                elif total_budget > 0:
+                                    block_target = total_budget * 0.85
+                                else:
+                                    plan_target = plan.get("target_seconds")
+                                    block_target = (float(plan_target) * (len(block) / float(max(1, len(plan.get("scenes", []))))) * 0.88) if plan_target else (len(block) * 4.5)
 
-                                def _runtime_retime(clip_dur: float, tight_w: int, *, _n=n) -> str | None:
-                                    nonlocal plan, state, current_hash, retimed_any
-                                    reloaded = _maybe_auto_retime_scene(path, plan, state, _n, clip_dur, target_max_words=tight_w)
-                                    if reloaded is None:
-                                        return None
-                                    plan, state, new_txt = reloaded
-                                    current_hash = c.plan_hash(plan)
-                                    retimed_any = True
-                                    runtime_trimmed["text"] = new_txt
-                                    return new_txt
-
-                                _generate_aistudio_with_pace_fit(
-                                    page,
-                                    line["text"],
-                                    voice_direction,
-                                    out_wav,
+                                total_words = sum(len((line.get("text") or "").split()) for line, _ in block)
+                                positive_budgets = [b for b in budgets if b > 0]
+                                tight_pace = bool(
+                                    positive_budgets
+                                    and voice_direction == DEFAULT_VOICE_DIRECTION
+                                    and (
+                                        (total_budget > 0 and (total_words / total_budget) >= 1.7)
+                                        or min(positive_budgets) <= 6.2
+                                    )
+                                )
+                                if tight_pace:
+                                    tight_target = max(4.0, (total_budget * 0.75) if total_budget > 0 else block_target)
+                                    block_dir_hint = (
+                                        f"Calm, suspenseful, crisp conversational North Indian Hinglish horror storyteller, "
+                                        f"connected brisk natural delivery finishing all {len(block)} lines comfortably under {tight_target:.0f} seconds "
+                                        f"with short natural breaths and NO long pauses"
+                                    )
+                                else:
+                                    block_dir_hint = (
+                                        f"{voice_direction}; pace naturally over roughly {max(4.0, block_target):.0f} seconds "
+                                        f"across {len(block)} lines with brief clean pauses"
+                                    )
+                                joined_text = "\n\n".join(line["text"].strip() for line, _ in block)
+                                first_n, last_n = block[0][1]["scene"], block[-1][1]["scene"]
+                                block_wav = narration_dir / f"narration-block-{first_n:04}-{last_n:04}.wav"
+                                if block_wav.exists():
+                                    _archive_stale_narration(block_wav)
+                                generate_narration(page, joined_text, block_dir_hint, block_wav)
+                                new_records = _process_continuous_block_wav(
+                                    block_wav,
+                                    block,
+                                    plan,
                                     path,
                                     state,
-                                    n,
-                                    auto_retime_fn=_runtime_retime,
+                                    narration_dir,
+                                    identity_direction,
+                                    chosen_voice,
+                                    existing,
                                 )
-                                final_line_text = runtime_trimmed.get("text") or line["text"]
-                                save_narration_identity(out_wav, narration_identity(final_line_text, identity_direction, chosen_voice))
-                                existing[n] = out_wav
+                                pending_block_records.extend(new_records)
                                 aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
-                else:
-                    if chosen_voice:
-                        store.save(voice_lock_file, {"voice_name": chosen_voice})
-                    for line, scene in speech_rows:
-                        n = scene["scene"]
-                        if n in existing:
-                            continue
-                        out_mp3 = narration_dir / f"narration-{n:04}.mp3"
-                        _generate_elevenlabs(page, line["text"], out_mp3)
-                        save_narration_identity(out_mp3, narration_identity(line["text"], identity_direction, chosen_voice))
-                        existing[n] = out_mp3
-                        aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
+                            else:
+                                for line, scene in block:
+                                    n = scene["scene"]
+                                    if locked_voice:
+                                        live_voice = _read_selected_voice(page)
+                                        if live_voice and live_voice != locked_voice:
+                                            raise RuntimeError("AI Studio narrator voice changed during generation; restore locked voice before continuing.")
+                                    out_wav = narration_dir / f"narration-{n:04}.wav"
+                                    runtime_trimmed: dict[str, str] = {}
+
+                                    def _runtime_retime(clip_dur: float, tight_w: int, *, _n=n) -> str | None:
+                                        nonlocal plan, state, current_hash, retimed_any
+                                        reloaded = _maybe_auto_retime_scene(path, plan, state, _n, clip_dur, target_max_words=tight_w)
+                                        if reloaded is None:
+                                            return None
+                                        plan, state, new_txt = reloaded
+                                        current_hash = c.plan_hash(plan)
+                                        retimed_any = True
+                                        runtime_trimmed["text"] = new_txt
+                                        return new_txt
+
+                                    _generate_aistudio_with_pace_fit(
+                                        page,
+                                        line["text"],
+                                        voice_direction,
+                                        out_wav,
+                                        path,
+                                        state,
+                                        n,
+                                        auto_retime_fn=_runtime_retime,
+                                    )
+                                    final_line_text = runtime_trimmed.get("text") or line["text"]
+                                    save_narration_identity(out_wav, narration_identity(final_line_text, identity_direction, chosen_voice))
+                                    existing[n] = out_wav
+                                    aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
+                    else:
+                        if chosen_voice:
+                            store.save(voice_lock_file, {"voice_name": chosen_voice})
+                        for line, scene in speech_rows:
+                            n = scene["scene"]
+                            if n in existing:
+                                continue
+                            out_mp3 = narration_dir / f"narration-{n:04}.mp3"
+                            _generate_elevenlabs(page, line["text"], out_mp3)
+                            save_narration_identity(out_mp3, narration_identity(line["text"], identity_direction, chosen_voice))
+                            existing[n] = out_mp3
+                            aud_progress.update(f"Generating voiceover: {len(existing)} / {len(speech_rows)} lines")
             aud_progress.update("Voiceover ready.")
 
         if retimed_any:

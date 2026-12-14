@@ -1450,6 +1450,124 @@ class TTSRunnerTests(unittest.TestCase):
         self.assertEqual("रात सुनसान।", updated_plan["script"][0]["text"])
         self.assertEqual(attempts_sc2[-1], updated_plan["script"][1]["text"])
 
+    def test_conditional_elevenlabs_telegram_option_and_direct_api_synthesis(self):
+        import asyncio
+        from types import SimpleNamespace as NS
+        from runtime import intake_callbacks, notifications
+
+        proj = self._build_ready_pre_tts_project("eleven-api-test", "रात को पुरानी हवेली से एक अजीब आवाज़ आई।")
+        fake_tg_calls = []
+
+        # 1. Without ELEVENLABS_API_KEY in .env: never show ElevenLabs option on Telegram.
+        with patch.object(c, "ROOT", self.root), patch.object(c, "LOCAL", self.root / ".local"), \
+             patch("runtime.intake_callbacks._runtime_creds", return_value={"TELEGRAM_BOT_TOKEN": "123:ABC", "TELEGRAM_ALLOWED_USERS": "999"}), \
+             patch("runtime.intake_callbacks.Telegram") as mock_tg_cls:
+            res_no_key = intake_callbacks.send_tts_provider_card(proj)
+            self.assertFalse(res_no_key["asked"])
+            self.assertEqual("google-ai-studio", res_no_key["provider"])
+            mock_tg_cls.assert_not_called()
+
+        # 2. With ELEVENLABS_API_KEY in .env: show Telegram choice card and handle tap to dispatch elevenlabs.
+        def fake_tg_call(self_api, method, data=None, files=None):
+            fake_tg_calls.append((method, data))
+            return {"message_id": 777}
+
+        async def exercise_callback():
+            with patch.object(c, "ROOT", self.root), patch.object(c, "LOCAL", self.root / ".local"), \
+                 patch("runtime.intake_callbacks._runtime_creds", return_value={"TELEGRAM_BOT_TOKEN": "123:ABC", "TELEGRAM_ALLOWED_USERS": "999", "ELEVENLABS_API_KEY": "el-secret-123"}), \
+                 patch("runtime.intake_callbacks.Telegram.call", fake_tg_call):
+                asked = notifications.notify("tts-provider", project=proj)
+                self.assertTrue(asked["asked"])
+                self.assertEqual(777, asked["message_id"])
+                markup = json.loads(fake_tg_calls[-1][1]["reply_markup"])
+                cb_el = markup["inline_keyboard"][0][1]["callback_data"]
+                self.assertTrue(cb_el.endswith(":a:el"))
+
+                dispatched = []
+
+                class FakeAdapter:
+                    def _is_callback_user_authorized(self, *a, **kw):
+                        return True
+
+                    def build_source(self, **kw):
+                        return NS(**kw)
+
+                    async def handle_message(self, event):
+                        dispatched.append(event.text)
+
+                answers = []
+                edits = []
+
+                class FakeQuery:
+                    id = "q-el-1"
+                    data = cb_el
+                    from_user = NS(id=999, first_name="Owner", full_name="Owner")
+                    message = NS(message_id=777, chat_id=999, chat=NS(type="private"), message_thread_id=None)
+
+                    async def answer(self, text="", show_alert=False):
+                        answers.append(text)
+
+                    async def edit_message_text(self, text="", reply_markup=None):
+                        edits.append(text)
+
+                await intake_callbacks.handle(FakeAdapter(), NS(callback_query=FakeQuery(), update_id=88))
+                self.assertEqual(["ElevenLabs API selected"], answers)
+                self.assertIn("--provider elevenlabs", dispatched[0])
+                self.assertEqual("elevenlabs", c.read(proj.with_name("state.json"))["tts_provider_choice"])
+
+        asyncio.run(exercise_callback())
+
+        # 3. Direct ElevenLabs REST API synthesis creates MP3s cleanly without launching Chrome (open_session not called).
+        mp3_bytes = self._mp3_bytes_for_test(duration=1.8)
+        posted = []
+
+        class FakeResp:
+            def __init__(self, status_code, *, content=b"", json_data=None):
+                self.status_code = status_code
+                self.is_success = 200 <= status_code < 300
+                self.content = content
+                self._json = json_data
+
+            def json(self):
+                return self._json
+
+        class FakeHttpxClient:
+            def __init__(self, *a, **kw):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def get(self, url, headers=None):
+                return FakeResp(200, json_data={"voices": [{"voice_id": "v_hindi_01", "name": "Ravi"}]})
+
+            def post(self, url, json=None, headers=None):
+                posted.append((url, json, headers))
+                return FakeResp(200, content=mp3_bytes)
+
+        with patch("runtime.tts_runner.credentials", return_value={"ELEVENLABS_API_KEY": "el-secret-123"}), \
+             patch("runtime.tts_runner.notifications._effective_credentials", return_value={}), \
+             patch("runtime.tts_runner.open_session") as mock_open, \
+             patch("httpx.Client", FakeHttpxClient):
+            res_tts = tts_runner.run_tts(proj)
+        mock_open.assert_not_called()
+        self.assertEqual("elevenlabs", res_tts["provider"])
+        self.assertEqual(2, res_tts["narrated_scenes"])
+        self.assertEqual(2, len(posted))
+        self.assertIn("/v1/text-to-speech/v_hindi_01", posted[0][0])
+        self.assertEqual("eleven_multilingual_v2", posted[0][1]["model_id"])
+
+    def _mp3_bytes_for_test(self, duration: float = 1.6) -> bytes:
+        mp3_tmp = self.root / "sample-api.mp3"
+        editor.ff([
+            "-v", "error", "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=44100:duration={duration}",
+            "-c:a", "libmp3lame", "-b:a", "128k", str(mp3_tmp),
+        ])
+        return mp3_tmp.read_bytes()
+
 
 if __name__ == "__main__":
     unittest.main()

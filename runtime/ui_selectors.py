@@ -3,7 +3,7 @@
 FLOW_URL = "https://flow.google.com/"
 VIBES_URL = "https://vibes.ai/"
 AI_STUDIO_SPEECH_URL = "https://aistudio.google.com/generate-speech"
-ELEVENLABS_URL = "https://elevenlabs.io/app/"
+ELEVENLABS_URL = "https://elevenlabs.io/app/speech-synthesis/text-to-speech"
 CHATGPT_URL = "https://chatgpt.com/"
 
 FLOW = {
@@ -406,6 +406,7 @@ AI_STUDIO = {
 
 ELEVENLABS = {
     "tts_nav": [
+        "a[href*='text-to-speech']",
         "a:has-text('Text to Speech')",
         "button:has-text('Text to Speech')",
     ],
@@ -413,8 +414,22 @@ ELEVENLABS = {
         "button:has-text('Reject')",
         "button:has-text('Reject all')",
     ],
+    "modal_close": [
+        "[role='dialog'] button[aria-label*='Close' i]",
+        "[role='dialog'] button:has-text('Dismiss')",
+        "[role='dialog'] button:has-text('Skip')",
+        "[role='dialog'] button:has-text('Got it')",
+        "[role='dialog'] button:has-text('Close')",
+        "button[aria-label='Close modal']",
+        "button[aria-label='Close dialog']",
+    ],
     "text_input": [
+        "textarea[aria-label*='text' i]",
+        "textarea[placeholder*='type' i]",
+        "textarea[placeholder*='start typing' i]",
         "textarea",
+        ".ProseMirror[contenteditable='true']",
+        "[contenteditable='true'][role='textbox']",
         "[contenteditable='true']",
         "[role='textbox']",
     ],
@@ -424,10 +439,12 @@ ELEVENLABS = {
     ],
     "generate": [
         "button:has-text('Generate speech')",
+        "button[aria-label*='Generate speech' i]",
         "button:has-text('Generate')",
     ],
     "download_button": [
         "button[aria-label*='Download' i]",
+        "a[download]",
         "button:has-text('Download')",
     ],
 }

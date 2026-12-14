@@ -508,6 +508,74 @@ class SkipIntroTests(unittest.TestCase):
             self.assertAlmostEqual(vid_dur, aud_dur, delta=0.25)
             self.assertGreaterEqual(vid_dur, 8.2)
 
+    def test_deliver_final_video_sends_uncompressed_document_and_reveals_on_pc(self):
+        import os
+        from runtime import notifications
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proj_dir = root / 'projects/demo'
+            proj_dir.mkdir(parents=True)
+            plan_file = proj_dir / 'plan.json'
+            mp4 = proj_dir / 'final-demo.mp4'
+            editor.ff([
+                '-v', 'error', '-f', 'lavfi', '-i', 'color=c=black:s=320x240:r=24:d=1.2',
+                '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1.2',
+                '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', str(mp4),
+            ])
+            plan_obj = {'title': 'Haunted Haveli', 'scenes': [], 'script': []}
+            state_obj = {'delivery': {'video_path': str(mp4), 'sha256': c.digest(mp4), 'duration_seconds': 1.2, 'uploaded': False}}
+            c.save(plan_file, plan_obj)
+            c.save(proj_dir / 'state.json', state_obj)
+            c.save(proj_dir / 'delivery.json', state_obj['delivery'])
+
+            sent_calls = []
+
+            class FakeTg:
+                def __init__(self, token):
+                    self.token = token
+
+                def call(self, method, data=None, files=None):
+                    doc_tuple = (files or {}).get('document')
+                    payload_bytes = doc_tuple[1].read() if doc_tuple else b''
+                    sent_calls.append((method, data, len(payload_bytes), doc_tuple[0] if doc_tuple else ''))
+                    return {'message_id': 9123}
+
+            popen_calls = []
+
+            def fake_reveal(path):
+                cmd = notifications.desktop_reveal_command(path)
+                popen_calls.append(cmd)
+                return {'revealed': True, 'command': cmd, 'path': str(path)}
+
+            with patch.object(c, 'ROOT', root), patch.object(c, 'LOCAL', root / '.local'), \
+                 patch.object(c, 'PROJECTS', root / 'projects'), \
+                 patch('runtime.notifications._telegram_target', return_value=(FakeTg('123:TOK'), '99999')), \
+                 patch('runtime.notifications.reveal_video_on_pc', side_effect=fake_reveal):
+                out = notifications.deliver_final_video(plan_file)
+
+            self.assertTrue(out['uploaded'])
+            self.assertTrue(out['revealed_on_pc'])
+            self.assertTrue(out['original_quality'])
+            self.assertEqual(9123, out['telegram_message_id'])
+            doc_calls = [call for call in sent_calls if call[0] == 'sendDocument']
+            msg_calls = [call for call in sent_calls if call[0] == 'sendMessage']
+            self.assertEqual(1, len(doc_calls))
+            self.assertEqual(1, len(msg_calls))
+            self.assertEqual(mp4.stat().st_size, doc_calls[0][2])
+            self.assertEqual('final-demo.mp4', doc_calls[0][3])
+            self.assertEqual('true', doc_calls[0][1]['disable_content_type_detection'])
+            if os.name == 'nt':
+                self.assertEqual('explorer.exe', popen_calls[0][0])
+            # Guarded default skips Explorer popups inside unit test process.
+            skipped = notifications.reveal_video_on_pc(mp4)
+            self.assertFalse(skipped['revealed'])
+
+            from runtime import manage
+            self.assertIn('ELEVENLABS_API_KEY', manage.ALLOWED_PROFILE_ENV)
+            self.assertIn('ELEVENLABS_VOICE_ID', manage.ALLOWED_PROFILE_ENV)
+            self.assertIn('ELEVENLABS_API_KEY=', (Path(__file__).resolve().parents[1] / '.env.example').read_text(encoding='utf-8'))
+
 
 if __name__ == '__main__':
     unittest.main()

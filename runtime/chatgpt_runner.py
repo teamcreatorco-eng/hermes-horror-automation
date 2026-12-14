@@ -633,7 +633,7 @@ def _build_rewrite_thread_message(
     winning_examples: list[str] | tuple[str, ...] | None = None,
     failure_reason: str = "",
 ) -> str:
-    """Format failing prompt + winning examples with moderation-safe guidance and direct thread rewrite cue."""
+    """Format failing prompt + winning examples with clear recreation instructions and direct thread rewrite cue."""
     cleaned = (prompt_text or "").strip()
     clean_examples = [
         " ".join(str(ex or "").split()).strip()[:420]
@@ -645,21 +645,35 @@ def _build_rewrite_thread_message(
         numbered = "\n".join(f"{idx}. {ex}" for idx, ex in enumerate(clean_examples, 1))
         examples_block = (
             "\n\nWINNING PROMPTS THAT ALREADY SUCCEEDED IN THIS VIDEO "
-            "(match their exact format, calm simplicity, and length):\n"
+            "(our ideal successful prompt format that works every single time — match its exact structure, calm visual simplicity, and length):\n"
             f"{numbered}"
         )
-    reason_note = f" ({failure_reason.strip()})" if (failure_reason or "").strip() else ""
+    reason_raw = (failure_reason or "").strip()
+    reason_note = f" ({reason_raw})" if reason_raw else ""
+    is_moderation_err = bool(
+        not reason_raw
+        or re.search(r"moderation|policy|safety|content could not be generated|rejected|nsfw|violat|harmful", reason_raw, re.I)
+    )
+    lead = (
+        f"The AI video generator rejected that prompt under content moderation{reason_note}."
+        if is_moderation_err
+        else (
+            f"The AI video generator failed to generate this scene{reason_note}. "
+            "Do NOT reuse the same failed phrasing or repeat a moderation/content-policy trigger — "
+            "recreate this prompt in the exact clean format of the ideal successful prompt(s) above."
+        )
+    )
     guidance = (
-        f"The AI video generator rejected that prompt under content moderation{reason_note}. "
-        "Do NOT just swap 2 synonyms — substantially simplify and rewrite it under 500 characters "
-        "(aim for 240-380 chars matching the winning examples from this project) using 1 calm, observable physical micro-motion "
+        f"{lead} "
+        "Do NOT just swap 2 synonyms — substantially simplify and recreate it under 500 characters "
+        "(aim for 240-380 chars matching the ideal successful winning examples from this project) using 1 calm, observable physical micro-motion "
         "(subtle gaze shift, gentle lamp raise, slow head tilt) and 1 atmospheric detail "
         "(warm lamp flicker, drifting ground mist, swaying leaves, loose hair strands in breeze) plus smooth CAMERA MOVEMENT. "
-        "Remove ALL moderation triggers: tears/crying, saree pallu/dupatta/torn-blouse/clothing sway, 'exposed' roots or skin, "
+        "Keep it content moderation safe: remove ALL triggers such as tears/crying, saree pallu/dupatta/torn-blouse/clothing sway, 'exposed' roots or skin, "
         "fear/distress/grief words (frozen, stiff, nervous, worried, frightened, sorrowful), bed/sleeping/sitting-motionless poses, "
         "emerging-from-darkness verbs, tight \"'s face\" grief crops, and 'No dialogue / No lip movement' lines; "
         "use 'All characters keep relaxed closed mouths in quiet silence.' unless native Hindi dialogue is required. "
-        "Preserve all @CHAR tags and return ONLY the rewritten prompt.\n\n"
+        "Preserve all @CHAR tags and return ONLY the recreated prompt.\n\n"
         "Rewrite this prompt."
     )
     if not cleaned:

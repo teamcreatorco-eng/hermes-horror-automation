@@ -3602,7 +3602,7 @@ class VibesRunnerIntegrationTests(unittest.TestCase):
         self.assertEqual(titled_prompt, vibes_runner._initial_scene_motion_prompt({"audio_mode": "narration"}, titled_prompt))
         self.assertTrue(vibes_runner._is_broken_stub_motion_prompt("SCENE 02 — Gayab Laashein"))
 
-        # Live ChatGPT rewrites should NOT run on transient 'All video generation submissions failed' queue errors.
+        # First failure on 'All video generation submissions failed' immediately recreates via ChatGPT instead of repeating the same prompt.
         state_tr = c.read(self.proj.with_name("state.json"))
         state_tr["vibes_batches"] = {"1": {"active_batch_id": "b-srv-skip", "batches": {"b-srv-skip": {"id": "b-srv-skip"}}}}
         cg_srv_calls = []
@@ -3616,10 +3616,10 @@ class VibesRunnerIntegrationTests(unittest.TestCase):
             1,
             plan=self.plan_data,
             compiled=c.read(self.proj.with_name("visual-prompts.json")),
-            chatgpt_rewrite_fn=lambda p: (cg_srv_calls.append(p) or "Should not rewrite"),
+            chatgpt_rewrite_fn=lambda p: (cg_srv_calls.append(p) or "SCENE ACTION: Calm lantern sway.\nCAMERA MOVEMENT: Slow pan."),
         )
-        self.assertEqual([], cg_srv_calls)
-        self.assertEqual(titled_prompt, retried)
+        self.assertEqual([titled_prompt], cg_srv_calls)
+        self.assertEqual("SCENE ACTION: Calm lantern sway.\nCAMERA MOVEMENT: Slow pan.", retried)
 
         # 2. Direct review_vibes_takes(..., pick_best=True) watches all 4 sheets and picks cleanest take even if VLM marks all reject.
         frames = [_png_file(self.root / f"pb-{i}.png", (20 * i, 30, 50)) for i in range(3)]
@@ -4931,6 +4931,108 @@ class VibesRunnerIntegrationTests(unittest.TestCase):
         self.assertEqual(1, len(acct1_calls))
         # ChatGPT rewrite ran ONLY once for the actively blocked scene, NOT for untouched queued scenes 2..3!
         self.assertEqual(1, len(cg_rewrite_scenes))
+
+    def test_vibes_first_fail_immediate_chatgpt_recreate_second_fail_waits_two_minutes_and_toast_detection(self):
+        self.assertEqual(120.0, vibes_runner._second_failure_wait_seconds(60.0))
+        self.assertEqual(120.0, vibes_runner._second_failure_wait_seconds(95.0))
+        self.assertAlmostEqual(0.3, vibes_runner._second_failure_wait_seconds(0.2))
+
+        proj = self._setup_multi_shot_project("vp-two-tier-retry", shots=2)
+        plan_obj = c.read(proj)
+        compiled = c.read(proj.with_name("visual-prompts.json"))
+        st = c.read(proj.with_name("state.json"))
+        sc1 = plan_obj["scenes"][0]
+        scene2_prompt = compiled["motions"]["2"]["prompt"]
+        st["selections"] = {"2": {"plan_sha256": c.plan_hash(plan_obj), "file": "videos/s2.mp4"}}
+        st["vibes_batches"] = {"1": {"active_batch_id": "b-1", "batches": {"b-1": {"id": "b-1"}}}}
+        c.update(proj, st)
+
+        seen_calls = []
+
+        def fake_cg(prompt_text: str, **kw) -> str:
+            seen_calls.append((prompt_text, list(kw.get("winning_examples") or []), kw.get("failure_reason", "")))
+            return f"SCENE 01 — Lantern\nSCENE ACTION: Recreated calm version #{len(seen_calls)}.\nCAMERA MOVEMENT: Slow pan."
+
+        attempts = {1: 0}
+        # Failure #1: Something went wrong -> IMMEDIATELY recreates via ChatGPT using winning prompt, NO 2m wait flag!
+        p1 = vibes_runner._prepare_retry_or_raise(
+            proj,
+            st,
+            sc1,
+            "Bad failed prompt",
+            {"id": "b-1", "take_urls": [], "provider_error": "Something went wrong. An unexpected error occurred."},
+            attempts,
+            max_replacements=1,
+            plan=plan_obj,
+            compiled=compiled,
+            chatgpt_rewrite_fn=fake_cg,
+        )
+        self.assertEqual(1, len(seen_calls))
+        self.assertIn(scene2_prompt[:40], "\n".join(seen_calls[0][1]))
+        self.assertEqual(1, st["vibes_batches"]["1"]["chatgpt_rewrite_count"])
+        self.assertFalse(st["vibes_batches"]["1"]["second_failure_cooldown"])
+        self.assertIn("Recreated calm version #1", p1)
+
+        # Failure #2 on recreated prompt -> waits 2m cooldown flag AND asks ChatGPT to recreate a 2nd time!
+        st["vibes_batches"]["1"]["active_batch_id"] = "b-2"
+        st["vibes_batches"]["1"]["batches"]["b-2"] = {"id": "b-2"}
+        p2 = vibes_runner._prepare_retry_or_raise(
+            proj,
+            st,
+            sc1,
+            p1,
+            {"id": "b-2", "take_urls": [], "provider_error": "Generation failed on Vibes."},
+            attempts,
+            max_replacements=1,
+            plan=plan_obj,
+            compiled=compiled,
+            chatgpt_rewrite_fn=fake_cg,
+        )
+        self.assertEqual(2, len(seen_calls))
+        self.assertEqual(2, st["vibes_batches"]["1"]["chatgpt_rewrite_count"])
+        self.assertTrue(st["vibes_batches"]["1"]["second_failure_cooldown"])
+        self.assertIn("Recreated calm version #2", p2)
+
+        # Post-Generate click immediate DOM toast ("Something went wrong" / "You've reached your generation limit") is caught cleanly.
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+            context = browser.new_context()
+            page = context.new_page()
+            try:
+                page.set_content(
+                    '<html><body>'
+                    '<div data-sonner-toast>Something went wrong An unexpected error occurred. Please try again.</div>'
+                    '<textarea placeholder="Describe a video...">prompt</textarea>'
+                    '<button aria-label="Generate">Generate</button></body></html>'
+                )
+                with patch("runtime.vibes_runner._prepare_vibes_composer_inputs", return_value=("https://vibes.ai/projects/p1", "p1", "")), \
+                     patch("runtime.vibes_runner._collect_project_grid_items", return_value=[]), \
+                     patch("runtime.vibes_runner._fetch_project_batches", return_value=[]), \
+                     patch("runtime.vibes_runner._raise_if_composer_limited"):
+                    toast_batch = vibes_runner._submit_vibes_batch(
+                        page, proj, 1, self.root / "open.png", "Bad failed prompt", st, vibes_project_url="https://vibes.ai/projects/p1"
+                    )
+                self.assertEqual("generated", toast_batch["phase"])
+                self.assertIn("Something went wrong", toast_batch["provider_error"])
+
+                page.set_content(
+                    '<html><body>'
+                    '<textarea placeholder="Describe a video...">prompt</textarea>'
+                    '<button aria-label="Generate" onclick="document.body.insertAdjacentHTML(\'beforeend\', \'<div>You\\x27ve reached your generation limit</div>\')">Generate</button>'
+                    '</body></html>'
+                )
+                st["vibes_batches"]["1"]["active_batch_id"] = None
+                with patch("runtime.vibes_runner._prepare_vibes_composer_inputs", return_value=("https://vibes.ai/projects/p1", "p1", "")), \
+                     patch("runtime.vibes_runner._collect_project_grid_items", return_value=[]), \
+                     patch("runtime.vibes_runner._fetch_project_batches", return_value=[]):
+                    with self.assertRaises(vibes_runner._VibesRateLimited) as rl_ctx:
+                        vibes_runner._submit_vibes_batch(
+                            page, proj, 1, self.root / "open.png", "Bad failed prompt", st, vibes_project_url="https://vibes.ai/projects/p1"
+                        )
+                    self.assertTrue(rl_ctx.exception.generation_limit)
+            finally:
+                context.close()
+                browser.close()
 
 
 if __name__ == "__main__":

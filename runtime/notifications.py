@@ -1,9 +1,12 @@
 """Send deduplicated milestones, clickable story options, single-message live progress, or actionable errors."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
+import subprocess
 import sys
+import tempfile
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
@@ -167,6 +170,147 @@ def notify_ideas(project):
     return intake_callbacks.send_story_ideas_card(path,ideas,category=str(plan.get('category') or ''))
 
 
+_TELEGRAM_MAX_UPLOAD_BYTES = 49_500_000
+
+
+def desktop_reveal_command(video_path: str | Path) -> list[str]:
+    """Return OS file-manager command revealing a saved MP4 without stealing playback apps."""
+    target = Path(video_path).expanduser().resolve()
+    if os.name == 'nt':
+        return ['explorer.exe', f'/select,{os.path.normpath(str(target))}']
+    if sys.platform == 'darwin':
+        return ['open', '-R', str(target)]
+    return ['xdg-open', str(target.parent)]
+
+
+def reveal_video_on_pc(video_path: str | Path, *, force: bool = False) -> dict:
+    """Open File Explorer / Finder highlighted on the newly saved MP4 outside unit tests."""
+    target = Path(video_path).expanduser().resolve()
+    if not target.is_file():
+        return {'revealed': False, 'reason': 'missing_file', 'path': str(target)}
+    if not force and (os.environ.get('HERMES_SKIP_DESKTOP_OPEN') == '1' or 'unittest' in sys.modules):
+        return {'revealed': False, 'reason': 'test_environment', 'path': str(target)}
+    cmd = desktop_reveal_command(target)
+    kwargs = {
+        'stdin': subprocess.DEVNULL,
+        'stdout': subprocess.DEVNULL,
+        'stderr': subprocess.DEVNULL,
+        'close_fds': True,
+    }
+    if os.name == 'nt':
+        kwargs['creationflags'] = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0x00000200) | getattr(subprocess, 'DETACHED_PROCESS', 0x00000008)
+    subprocess.Popen(cmd, **kwargs)
+    return {'revealed': True, 'command': cmd, 'path': str(target)}
+
+
+def _fit_video_for_telegram(source_path: Path, target_path: Path, duration_seconds: float) -> Path:
+    """Transcode a high-quality H.264 copy under Telegram's 50 MB Bot API limit when source exceeds 49.5 MB."""
+    ffmpeg = c.binary('ffmpeg')
+    c.need(ffmpeg, 'ffmpeg missing for large Telegram delivery copy')
+    dur = max(10.0, float(duration_seconds or 60.0))
+    total_kbps = max(250, int((44.0 * 8.0 * 1024.0) / dur) - 192)
+    c.execute([
+        ffmpeg, '-y', '-v', 'error', '-i', str(source_path),
+        '-map', '0:v:0', '-map', '0:a:0?',
+        '-c:v', 'libx264', '-preset', 'fast',
+        '-b:v', f'{total_kbps}k', '-maxrate', f'{total_kbps}k', '-bufsize', f'{total_kbps * 2}k',
+        '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '160k', '-movflags', '+faststart',
+        str(target_path),
+    ])
+    return target_path
+
+
+def deliver_final_video(
+    project: str | Path,
+    *,
+    delivery: dict | None = None,
+    reveal_on_pc: bool = True,
+) -> dict:
+    """Reveal saved MP4 on the user's PC and upload uncompressed original MP4 to Telegram via sendDocument."""
+    path, plan, state = c.project(project)
+    delivery_file = path.parent / 'delivery.json'
+    record = dict(delivery or (c.read(delivery_file) if delivery_file.exists() else state.get('delivery') or {}))
+    video_raw = record.get('video_path')
+    c.need(video_raw, 'Final video path missing from delivery.json')
+    final_path = Path(video_raw).expanduser().resolve()
+    c.need(final_path.is_file(), f'Final video missing on disk: {final_path}')
+
+    if reveal_on_pc:
+        try:
+            reveal_info = reveal_video_on_pc(final_path)
+            record['revealed_on_pc'] = bool(reveal_info.get('revealed'))
+        except Exception as exc:
+            record['revealed_on_pc'] = False
+            record['reveal_error'] = str(exc)
+
+    if record.get('uploaded') and record.get('telegram_message_id'):
+        c.save(delivery_file, record)
+        state['delivery'] = record
+        c.update(path, state)
+        return record
+
+    api, owner = _telegram_target(required=False)
+    if api is None:
+        record['upload_skipped'] = 'no_telegram_credentials'
+        c.save(delivery_file, record)
+        state['delivery'] = record
+        c.update(path, state)
+        return record
+
+    dur = float(record.get('duration_seconds') or 0.0)
+    title = str(plan.get('title') or path.parent.name).strip()
+    upload_path = final_path
+    compressed = False
+    tmp_dir_ctx = None
+    try:
+        if final_path.stat().st_size > _TELEGRAM_MAX_UPLOAD_BYTES:
+            tmp_dir_ctx = tempfile.TemporaryDirectory()
+            upload_path = _fit_video_for_telegram(
+                final_path,
+                Path(tmp_dir_ctx.name) / final_path.name,
+                dur,
+            )
+            compressed = True
+            caption = (
+                f"{title} ({dur:.1f}s)\n"
+                f"Telegram 50 MB size-fit copy attached; full original quality opened on PC: {final_path.name}"
+            )[:1024]
+        else:
+            caption = f"{title} ({dur:.1f}s) — Original quality MP4"[:1024]
+
+        with upload_path.open('rb') as stream:
+            resp = api.call(
+                'sendDocument',
+                {
+                    'chat_id': owner,
+                    'caption': caption,
+                    'disable_content_type_detection': 'true',
+                },
+                {'document': (final_path.name, stream, 'video/mp4')},
+            )
+        record.update(
+            uploaded=True,
+            telegram_message_id=resp.get('message_id'),
+            uploaded_at=c.now(),
+            upload_method='sendDocument',
+            original_quality=not compressed,
+        )
+        record.pop('upload_skipped', None)
+        record.pop('upload_error', None)
+        LiveProgress(path, 'edit').update('Final video delivered to Telegram and opened on PC.')
+    except Exception as exc:
+        record['uploaded'] = False
+        record['upload_error'] = str(exc)
+        raise
+    finally:
+        if tmp_dir_ctx is not None:
+            tmp_dir_ctx.cleanup()
+        c.save(delivery_file, record)
+        state['delivery'] = record
+        c.update(path, state)
+    return record
+
+
 def notify(kind, *, project=None, stage=None, name=None, text=None,
            option1_title=None, option1_text=None, option2_title=None, option2_text=None,
            message=None, fix=None):
@@ -184,6 +328,13 @@ def notify(kind, *, project=None, stage=None, name=None, text=None,
         c.need(project,'Vibes reset menu requires --project')
         from runtime import intake_callbacks
         return intake_callbacks.send_vibes_reset_card(project,reason=text or '')
+    if kind=='tts-provider':
+        c.need(project,'TTS provider choice requires --project')
+        from runtime import intake_callbacks
+        return intake_callbacks.send_tts_provider_card(project)
+    if kind=='video':
+        c.need(project,'Video delivery requires --project')
+        return deliver_final_video(project)
     if project:
         path,plan,state=c.project(project)
         from runtime.run_lifecycle import require_active
@@ -233,7 +384,7 @@ def notify(kind, *, project=None, stage=None, name=None, text=None,
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('kind',choices=['milestone','error','stage','options','ideas','vibes-reset']);parser.add_argument('--project')
+    parser.add_argument('kind',choices=['milestone','error','stage','options','ideas','vibes-reset','tts-provider','video']);parser.add_argument('--project')
     parser.add_argument('--stage',choices=['videos','audio'])
     parser.add_argument('--name',choices=['storyboard','images','videos','audio','edit'])
     parser.add_argument('--text')
