@@ -935,6 +935,17 @@ class BrowserSessionTests(unittest.TestCase):
              patch.dict("os.environ", {"ProgramFiles": "", "ProgramFiles(x86)": "", "LOCALAPPDATA": ""}, clear=False):
             self.assertEqual(str((pgit / "bin/bash.exe").resolve()), windows_shell.find_git_bash())
 
+        # 6. PortableGit cmd/git.exe and bootstrap scripts resolve cleanly when PATH lacks system git.
+        with patch.object(onboard, "LOCAL", self.root / ".local"), \
+             patch.object(onboard, "_is_windows", return_value=True), \
+             patch("setup.onboard.shutil.which", return_value=None), \
+             patch.dict("os.environ", {"ProgramFiles": "", "ProgramFiles(x86)": "", "LOCALAPPDATA": ""}, clear=False):
+            self.assertEqual(str(pgit / "cmd/git.exe"), onboard._find_git_exe())
+            self.assertTrue(onboard._working_git())
+        repo_dir = Path(__file__).resolve().parents[1]
+        self.assertTrue((repo_dir / "bootstrap.ps1").is_file())
+        self.assertTrue((repo_dir / "bootstrap.sh").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

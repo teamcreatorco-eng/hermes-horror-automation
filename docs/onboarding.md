@@ -6,11 +6,20 @@ Runtime Python path (`<VENV_PY>` below):
 - **Windows:** `.\.local\runtime\hermes-agent\venv\Scripts\python.exe`
 - **macOS:** `./.local/runtime/hermes-agent/venv/bin/python`
 
+## Brand-new PC? (Never used Git or GitHub before)
+
+You do **not** need a GitHub account or pre-installed `git` / `python` to start:
+- **In Antigravity on an empty PC**, paste this instead of a bare repo URL so it never pauses asking `1/2/3`:
+  `If Git, Python, or FFmpeg is missing on this PC, install Git automatically via winget (or download the GitHub zip / PortableGit without asking me), clone https://github.com/teamcreatorco-eng/hermes-horror-automation.git publicly via HTTPS, and immediately onboard me.`
+- **Or run 1 command** in Windows PowerShell: `irm https://raw.githubusercontent.com/teamcreatorco-eng/hermes-horror-automation/main/bootstrap.ps1 | iex`
+  (or macOS Terminal: `curl -fsSL https://raw.githubusercontent.com/teamcreatorco-eng/hermes-horror-automation/main/bootstrap.sh | bash`).
+- **Or click Code -> Download ZIP** on GitHub, unzip the folder, open it in Antigravity, and say **`onboard`** (`onboard.ps1 -OpenEnv` / `onboard.sh --open-env` installs Git, FFmpeg, Python, Chrome, Hermes, Playwright, and opens `.env` automatically).
+
 ## Fast Codex / Student setup
 
-After cloning the repo, open Codex (or Antigravity / Claude Code) in the repository folder and send **`onboard`**. The coding agent handles all setup automatically and gives you only the exact browser/Telegram login steps needed:
+After cloning (or extracting the ZIP), open Antigravity (or Codex / Claude Code) in the repository folder and send **`onboard`**. The coding agent handles all setup automatically and gives you only the exact browser/Telegram login steps needed:
 
-1. **Automatic `.env` open & one upfront prompt:** Your agent immediately runs `setup/onboard.py open-env` so `.env` opens on the right side for you (creating it from `.env.example` if needed). Just paste at the top of `.env` and save (`Ctrl+S` on Windows / `Cmd+S` on macOS):
+1. **Automatic tool install & `.env` open on the right side:** Your agent ensures Git, Python 3.12, FFmpeg/FFprobe, and `.env` are ready first (`onboard.ps1 -OpenEnv` / `onboard.sh --open-env` on a PC without Python yet, or `setup/onboard.py open-env` when Python is already installed). Just paste at the top of `.env` and save (`Ctrl+S` on Windows / `Cmd+S` on macOS):
    - **`NVIDIA_API_KEY`** (plus optional `GEMINI_API_KEY` vision fallback)
    - **`TELEGRAM_BOT_TOKEN`** (from `@BotFather`) + your numeric **Allow User ID (`TELEGRAM_ALLOWED_USERS`)** — or leave blank to auto-bind via `setup/onboard.py pair` — and tap **Start** once in your bot chat (`Telegram access`).
    - Also reply with your optional **5–6 second intro video (with audio)** path and/or **channel logo PNG/JPG/WebP** path, or say **`skip`** for either/both.

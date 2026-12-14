@@ -2,9 +2,17 @@
 
 A cross-platform (Windows & macOS) toolkit and Hermes orchestrator for producing Hindi folk-horror videos through a deterministic Playwright automation profile (`.local/chrome-profile`), controlled from Telegram. NVIDIA (`NVIDIA_API_KEY`, with optional `GEMINI_API_KEY` vision fallback) drives Hermes planning, 4-take video review, and broken-selector self-healing; Google Flow generates characters, empty backgrounds, and composed scene openings; Vibes animates 720p start frames; Google AI Studio or ElevenLabs produces Hindi narration; FFmpeg assembles the source-copied clips and optional intro.
 
-## Quick start
+## Quick start (Even if you've never used Git or GitHub before)
 
-1. Clone the repository, open it in Codex / Antigravity / Claude Code, and say **`onboard`** (the agent automatically opens `.env` on the right side for your `NVIDIA_API_KEY`, `TELEGRAM_BOT_TOKEN`, and `TELEGRAM_ALLOWED_USERS`, installs everything, checks Telegram access, applies your optional 5–6s intro / channel logo or `skip`, and opens **both** Chrome accounts for sign-in). *(Or manually run `python setup/onboard.py open-env`, fill `.env`, and run `./onboard.ps1` on Windows or `./onboard.sh` on macOS.)*
+- **Option 1 — Paste this 1-line prompt into Antigravity on a brand-new PC** *(auto-installs Git, Python, FFmpeg, Chrome without asking 1/2/3 and requires NO GitHub login)*:
+  ```text
+  If Git, Python, or FFmpeg is missing on this PC, install Git automatically via winget (or download the official PortableGit / GitHub zip archive without asking me), clone https://github.com/teamcreatorco-eng/hermes-horror-automation.git publicly over HTTPS (no GitHub login needed) into this workspace, and immediately onboard me.
+  ```
+- **Option 2 — One-command auto-clone & install in PowerShell / Terminal** *(works on a completely blank PC with no Git, Python, or GitHub login)*:
+  - **Windows PowerShell:** `irm https://raw.githubusercontent.com/teamcreatorco-eng/hermes-horror-automation/main/bootstrap.ps1 | iex`
+  - **macOS Terminal:** `curl -fsSL https://raw.githubusercontent.com/teamcreatorco-eng/hermes-horror-automation/main/bootstrap.sh | bash`
+
+1. Once inside the repo folder, open it in Antigravity / Codex / Claude Code and say **`onboard`** (the agent automatically installs any remaining tools, opens `.env` on the right side for your `NVIDIA_API_KEY`, `TELEGRAM_BOT_TOKEN`, and `TELEGRAM_ALLOWED_USERS`, checks Telegram access, applies your optional 5–6s intro / channel logo or `skip`, and opens **both** Chrome accounts for sign-in). *(Even if you downloaded GitHub's **Download ZIP** with no `.git`, `onboard` installs everything automatically!)*
 2. `./onboard.ps1` (Windows) / `./onboard.sh` (macOS) installs/verifies dependencies (`git`, `ffmpeg`, Python 3.11–3.13, pinned Hermes runtime, Python Playwright) and configures `.local/hermes-home`, `.local/config.json`, `.local/chrome-profile`, and the Desktop **`Start Hermes Agent`** shortcut.
 3. Verify Telegram owner & bot access (or bind via one-click link if `TELEGRAM_ALLOWED_USERS` was left blank):
    - Windows: `.\.local\runtime\hermes-agent\venv\Scripts\python.exe setup\onboard.py check-telegram` (or `pair`)

@@ -6,12 +6,14 @@ cd "$SCRIPT_DIR"
 
 CHECK_ONLY=0
 RUN_LOGIN=0
+OPEN_ENV=0
 for arg in "$@"; do
   case "$arg" in
     --check-only|-CheckOnly) CHECK_ONLY=1 ;;
     --login|-Login) RUN_LOGIN=1 ;;
+    --open-env|-OpenEnv) OPEN_ENV=1 ;;
     *)
-      echo "Unknown option: $arg (expected --check-only or --login)" >&2
+      echo "Unknown option: $arg (expected --check-only, --login, or --open-env)" >&2
       exit 2
       ;;
   esac
@@ -168,6 +170,12 @@ ensure_chrome_darwin
 
 if [ ! -f .env ] && [ -f .env.example ]; then
   cp .env.example .env
+fi
+
+export HERMES_ONBOARD_WRAPPED=1
+export GIT_TERMINAL_PROMPT=0
+if [ "$OPEN_ENV" -eq 1 ] && [ "$CHECK_ONLY" -eq 0 ]; then
+  "$PYTHON_PATH" "$SCRIPT_DIR/setup/onboard.py" open-env
 fi
 
 if [ "$CHECK_ONLY" -eq 1 ]; then

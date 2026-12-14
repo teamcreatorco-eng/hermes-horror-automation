@@ -1,4 +1,4 @@
-param([switch]$CheckOnly, [switch]$Login)
+param([switch]$CheckOnly, [switch]$Login, [switch]$OpenEnv)
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
 
@@ -222,6 +222,11 @@ Ensure-Chrome
 
 if (-not (Test-Path '.env') -and (Test-Path '.env.example')) {
     Copy-Item '.env.example' '.env'
+}
+$env:HERMES_ONBOARD_WRAPPED = '1'
+$env:GIT_TERMINAL_PROMPT = '0'
+if ($OpenEnv -and -not $CheckOnly) {
+    & $pythonPath (Join-Path $PSScriptRoot 'setup/onboard.py') open-env
 }
 if ($CheckOnly) {
     & $pythonPath (Join-Path $PSScriptRoot 'setup/onboard.py') check

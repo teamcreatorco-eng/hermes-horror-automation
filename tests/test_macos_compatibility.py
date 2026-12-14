@@ -156,7 +156,7 @@ class MacOSCompatibilityTests(unittest.TestCase):
              patch("studio.core.shutil.which", side_effect=lambda name, path=None: "/opt/homebrew/bin/ffmpeg" if (name == "ffmpeg" and path and "/opt/homebrew/bin" in path) else None):
             self.assertEqual("/opt/homebrew/bin/ffmpeg", c.binary("ffmpeg"))
 
-        scripts = ["onboard.sh", "start.sh", "stop.sh", "quiet-telegram.sh"]
+        scripts = ["onboard.sh", "bootstrap.sh", "start.sh", "stop.sh", "quiet-telegram.sh"]
         for name in scripts:
             p = REPO_ROOT / name
             self.assertTrue(p.is_file(), f"Missing {name}")

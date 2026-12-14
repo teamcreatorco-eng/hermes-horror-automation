@@ -35,6 +35,41 @@ def _which_tool(name: str) -> str | None:
     found = shutil.which(name)
     if not found and not _is_windows():
         found = shutil.which(name, path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+    if not found and _is_windows():
+        exe_name = name if name.lower().endswith(".exe") else f"{name}.exe"
+        candidates = []
+        if name in ("ffmpeg", "ffprobe"):
+            candidates.append(LOCAL / "tools/ffmpeg/bin" / exe_name)
+        elif name == "git":
+            candidates.append(LOCAL / "tools/git/cmd/git.exe")
+            for base_var in ("ProgramFiles", "ProgramFiles(x86)"):
+                base = os.environ.get(base_var) or ""
+                if base:
+                    candidates.append(Path(base) / "Git/cmd/git.exe")
+            la = os.environ.get("LOCALAPPDATA") or ""
+            if la:
+                candidates.append(Path(la) / "Programs/Git/cmd/git.exe")
+        la = os.environ.get("LOCALAPPDATA") or ""
+        if la:
+            la_path = Path(la)
+            candidates.append(la_path / "Microsoft/WinGet/Links" / exe_name)
+            wg_pkgs = la_path / "Microsoft/WinGet/Packages"
+            if wg_pkgs.is_dir() and name in ("ffmpeg", "ffprobe"):
+                for pkg_dir in sorted(wg_pkgs.glob("Gyan.FFmpeg*")):
+                    candidates.extend(sorted(pkg_dir.glob(f"*/bin/{exe_name}")))
+        for cand in candidates:
+            if cand.is_file():
+                found = str(cand)
+                break
+    return found
+
+
+def _find_git_exe() -> str | None:
+    found = _which_tool("git")
+    if not found:
+        return None
+    if os.name == "nt" and shutil.which("git"):
+        return "git"
     return found
 
 
@@ -92,6 +127,21 @@ def install():
         raise RuntimeError("This release supports native Windows or macOS. Use Windows PowerShell rather than WSL.")
     checks = prerequisites()
     if not all(checks.values()):
+        if os.environ.get("HERMES_ONBOARD_WRAPPED") != "1" and "unittest" not in sys.modules:
+            if _is_windows():
+                pwsh = shutil.which("powershell.exe") or shutil.which("powershell")
+                if pwsh and (ROOT / "onboard.ps1").is_file():
+                    proc = subprocess.run([pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(ROOT / "onboard.ps1")])
+                    if proc.returncode == 0:
+                        return
+                    raise RuntimeError("Automatic prerequisite installation failed; check the installer output above.")
+            else:
+                bash = shutil.which("bash") or "/bin/bash"
+                if (ROOT / "onboard.sh").is_file():
+                    proc = subprocess.run([bash, str(ROOT / "onboard.sh")])
+                    if proc.returncode == 0:
+                        return
+                    raise RuntimeError("Automatic prerequisite installation failed; check the installer output above.")
         print(json.dumps(checks, indent=2))
         launcher = "onboard.ps1" if os.name == "nt" else "./onboard.sh"
         raise RuntimeError(f"Missing prerequisite. Run {launcher} to install the missing tools.")
@@ -102,10 +152,12 @@ def install():
     from runtime.bootstrap_tls import dependency_environment
 
     download_env = dependency_environment(source / "venv", LOCAL)
+    download_env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    git_cmd = _find_git_exe() or "git"
     source.parent.mkdir(parents=True, exist_ok=True)
     if source.exists():
         rev_proc = subprocess.run(
-            ["git", "rev-parse", "HEAD"],
+            [git_cmd, "rev-parse", "HEAD"],
             cwd=source,
             capture_output=True,
             text=True,
@@ -120,8 +172,8 @@ def install():
                     "Existing private runtime has a different revision. Do not overwrite it; review versions.json and migrate explicitly."
                 )
     if not source.exists():
-        run(["git", "clone", "--filter=blob:none", "--no-checkout", pins["hermes_repository"], source], env=download_env)
-        run(["git", "checkout", "--detach", pins["hermes_commit"]], cwd=source, env=download_env)
+        run([git_cmd, "clone", "--config", "credential.interactive=never", "--filter=blob:none", "--no-checkout", pins["hermes_repository"], source], env=download_env)
+        run([git_cmd, "checkout", "--detach", pins["hermes_commit"]], cwd=source, env=download_env)
     venv_dir = source / "venv"
     if venv_dir.exists() and not python.exists():
         shutil.rmtree(venv_dir)
