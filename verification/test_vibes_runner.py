@@ -5034,6 +5034,119 @@ class VibesRunnerIntegrationTests(unittest.TestCase):
                 context.close()
                 browser.close()
 
+    def test_vibes_login_check_waits_30s_and_only_alerts_when_genuinely_signed_out(self):
+        import inspect
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        self.assertEqual(30.0, inspect.signature(vibes_runner._ensure_vibes_project).parameters["login_notify_delay_seconds"].default)
+        self.assertEqual(30.0, inspect.signature(vibes_runner._wait_for_vibes_composer).parameters["login_notify_delay_seconds"].default)
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path == "/projects/vp-late-auth":
+                    # Simulates transient "Log in" during React/SSO hydration before becoming signed in.
+                    html = b"""<!doctype html><html><body>
+                    <button id="login-btn" onclick="window._autoClicked=true">Log in</button>
+                    <script>
+                    setTimeout(() => {
+                        const b = document.getElementById('login-btn');
+                        if (b) b.remove();
+                        const c = document.createElement('div');
+                        c.innerHTML = '<textarea placeholder="Describe a video..."></textarea><button>Advanced</button>';
+                        document.body.appendChild(c);
+                    }, 700);
+                    </script></body></html>"""
+                elif self.path == "/projects/vp-stuck-out":
+                    html = b"""<!doctype html><html><body>
+                    <button id="login-btn" onclick="window._autoClicked=true">Log in</button>
+                    </body></html>"""
+                elif self.path == "/":
+                    html = b"""<!doctype html><html><body>
+                    <button id="login-btn">Log in</button>
+                    <script>
+                    setTimeout(() => {
+                        const b = document.getElementById('login-btn');
+                        if (b) b.remove();
+                        const cr = document.createElement('button');
+                        cr.textContent = 'Create new';
+                        cr.onclick = () => { history.pushState({}, '', '/projects/vp-created'); document.body.innerHTML = '<textarea placeholder="Describe a video..."></textarea><button>Advanced</button>'; };
+                        document.body.appendChild(cr);
+                    }, 700);
+                    </script></body></html>"""
+                else:
+                    html = b"ok"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(html)))
+                self.end_headers()
+                self.wfile.write(html)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(lambda: (server.shutdown(), server.server_close()))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_port}"
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+            context = browser.new_context()
+            page = context.new_page()
+            try:
+                # 1. Transient "Log in" clears within confirmation window -> ZERO Telegram alert
+                notices = []
+                page.goto(f"{base}/projects/vp-late-auth", wait_until="domcontentloaded")
+                with patch("runtime.vibes_runner.notify_owner_login", side_effect=lambda m: notices.append(m)):
+                    vibes_runner._wait_for_vibes_composer(
+                        page,
+                        project_base=f"{base}/projects/vp-late-auth",
+                        timeout_ms=4000,
+                        reload_after_ms=3500,
+                        wait_interval_ms=100,
+                        profile_label=".local/chrome-profile-2",
+                        login_notify_delay_seconds=1.5,
+                    )
+                self.assertEqual([], notices)
+
+                # 2. _ensure_vibes_project transient "Log in" before Create new -> ZERO alert
+                notices_home = []
+                page.goto(f"{base}/", wait_until="domcontentloaded")
+                with patch("runtime.vibes_runner.notify_owner_login", side_effect=lambda m: notices_home.append(m)), \
+                     patch.object(vibes_runner.selectors, "VIBES_URL", f"{base}/"):
+                    ctx_out = vibes_runner._ensure_vibes_project(
+                        page,
+                        self.proj,
+                        {},
+                        profile_label=".local/chrome-profile",
+                        timeout_ms=4000,
+                        login_notify_delay_seconds=1.5,
+                    )
+                self.assertEqual("vp-created", ctx_out["vibes_project_id"])
+                self.assertEqual([], notices_home)
+
+                # 3. Genuinely signed out past confirmation delay -> sends EXACT sign-in alert once with profile_label
+                notices_out = []
+                page.goto(f"{base}/projects/vp-stuck-out", wait_until="domcontentloaded")
+                with patch("runtime.vibes_runner.notify_owner_login", side_effect=lambda m: notices_out.append(m)):
+                    with self.assertRaisesRegex(RuntimeError, "Vibes session requires sign-in"):
+                        vibes_runner._wait_for_vibes_composer(
+                            page,
+                            project_base=f"{base}/projects/vp-stuck-out",
+                            timeout_ms=1000,
+                            reload_after_ms=900,
+                            wait_interval_ms=100,
+                            profile_label=".local/chrome-profile-2",
+                            login_notify_delay_seconds=0.3,
+                        )
+                self.assertEqual(1, len(notices_out))
+                self.assertIn("Vibes needs sign-in", notices_out[0])
+                self.assertIn(".local/chrome-profile-2", notices_out[0])
+            finally:
+                context.close()
+                browser.close()
+
 
 if __name__ == "__main__":
     unittest.main()

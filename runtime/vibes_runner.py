@@ -152,6 +152,53 @@ def _goto_vibes_resilient(page, dest_url: str, *, base_origin: str = "", timeout
         raise last_exc
 
 
+_AUTH_URL_HINTS = ("accounts.google.", "servicelogin", "/signin", "/login", "auth.", "login.")
+
+
+def _vibes_login_state(page, base_origin: str = "") -> str:
+    """Classify Vibes page as 'ready' (signed in/workspace), 'signed_out' (login gate), or 'loading'."""
+    cur_url = str(getattr(page, "url", "") or "").lower()
+    if any(tok in cur_url for tok in _AUTH_URL_HINTS):
+        return "signed_out"
+
+    prompt_loc = page.locator(", ".join(selectors.VIBES["prompt_input"])).first
+    advanced_loc = page.locator(", ".join(selectors.VIBES["advanced"])).first
+    create_loc = page.locator(", ".join(selectors.VIBES["create_new"])).first
+    login_loc = page.locator(", ".join(selectors.VIBES["log_in"])).first
+
+    try:
+        if prompt_loc.count() > 0 and prompt_loc.is_visible():
+            if advanced_loc.count() > 0 and advanced_loc.is_visible():
+                return "ready"
+            if not (login_loc.count() > 0 and login_loc.is_visible()):
+                return "ready"
+    except Exception:
+        pass
+
+    try:
+        if create_loc.count() > 0 and create_loc.is_visible() and create_loc.is_enabled():
+            return "ready"
+    except Exception:
+        pass
+
+    try:
+        if _extract_vibes_project_id(cur_url):
+            if login_loc.count() == 0 or not login_loc.is_visible():
+                return "ready"
+    except Exception:
+        pass
+
+    try:
+        if login_loc.count() > 0 and login_loc.is_visible():
+            return "signed_out"
+    except Exception:
+        pass
+
+    if base_origin and cur_url and not cur_url.startswith(base_origin.lower()):
+        return "signed_out"
+    return "loading"
+
+
 def _ensure_vibes_project(
     page,
     path: Path,
@@ -161,6 +208,7 @@ def _ensure_vibes_project(
     id_key: str = "vibes_project_id",
     profile_label: str = ".local/chrome-profile",
     timeout_ms: int = 600000,
+    login_notify_delay_seconds: float = 30.0,
 ) -> dict:
     """Open saved Vibes project, auto-SSO if session cookie exists, or click Create new and save URL."""
     try:
@@ -219,10 +267,15 @@ def _ensure_vibes_project(
                 continue
         except Exception:
             pass
-        if not notified and (time.monotonic() - started) >= 8.0:
-            notified = True
-            print(f"Waiting for Vibes ready ({profile_label}; sign in inside Chrome if prompted)...", flush=True)
-            notify_owner_login(f"Vibes needs sign-in in the open automation Chrome window ({profile_label}). Waiting for login...")
+        if not notified and (time.monotonic() - started) >= max(0.0, float(login_notify_delay_seconds)):
+            state_now = _vibes_login_state(page, base_origin=base_origin)
+            if state_now == "ready":
+                if not expected_pid or _extract_vibes_project_id(page.url) == expected_pid:
+                    break
+            else:
+                notified = True
+                print(f"Waiting for Vibes ready ({profile_label}; sign in inside Chrome if prompted)...", flush=True)
+                notify_owner_login(f"Vibes needs sign-in in the open automation Chrome window ({profile_label}). Waiting for login...")
         page.wait_for_timeout(500)
 
     pid = _extract_vibes_project_id(page.url)
@@ -243,7 +296,9 @@ def _ensure_vibes_project(
     _wait_for_vibes_composer(
         page,
         project_base=context_data[url_key],
-        timeout_ms=min(45000, max(5000, timeout_ms)),
+        timeout_ms=min(90000, max(5000, timeout_ms)),
+        profile_label=profile_label,
+        login_notify_delay_seconds=login_notify_delay_seconds,
     )
     return context_data
 
@@ -298,6 +353,8 @@ def _wait_for_vibes_composer(
     timeout_ms: int = 45000,
     reload_after_ms: int = 20000,
     wait_interval_ms: int = 400,
+    profile_label: str = ".local/chrome-profile",
+    login_notify_delay_seconds: float = 30.0,
 ) -> None:
     """Wait until Vibes bottom composer (Advanced + Describe a video...) finishes React hydration."""
     try:
@@ -344,13 +401,14 @@ def _wait_for_vibes_composer(
             pass
 
         try:
-            if login_loc.count() > 0 and login_loc.is_visible():
-                if not notified and (time.monotonic() - started) >= 5.0:
+            state_now = _vibes_login_state(page, base_origin=project_base)
+            if state_now == "signed_out":
+                if not notified and (time.monotonic() - started) >= max(0.0, float(login_notify_delay_seconds)):
                     notified = True
                     notify_owner_login(
-                        "Vibes needs sign-in in the open automation Chrome window (.local/chrome-profile). Waiting for login..."
+                        f"Vibes needs sign-in in the open automation Chrome window ({profile_label}). Waiting for login..."
                     )
-                if (time.monotonic() - last_login_click) >= 10.0:
+                if login_loc.count() > 0 and login_loc.is_visible() and (time.monotonic() - last_login_click) >= 10.0:
                     last_login_click = time.monotonic()
                     login_loc.click(timeout=5000)
                     page.wait_for_timeout(2000)
@@ -382,10 +440,15 @@ def _wait_for_vibes_composer(
         page.wait_for_timeout(wait_interval_ms)
 
     try:
-        if login_loc.count() > 0 and login_loc.is_visible():
+        if _vibes_login_state(page, base_origin=project_base) == "signed_out":
+            if not notified and (time.monotonic() - started) >= max(0.0, float(login_notify_delay_seconds)):
+                notified = True
+                notify_owner_login(
+                    f"Vibes needs sign-in in the open automation Chrome window ({profile_label}). Waiting for login..."
+                )
             raise RuntimeError(
                 f"Vibes session requires sign-in at {page.url or project_base}. "
-                "Sign in inside the open automation Chrome window (.local/chrome-profile)."
+                f"Sign in inside the open automation Chrome window ({profile_label})."
             )
     except RuntimeError:
         raise
