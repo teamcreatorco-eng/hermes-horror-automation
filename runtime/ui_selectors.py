@@ -7,6 +7,23 @@ ELEVENLABS_URL = "https://elevenlabs.io/app/speech-synthesis/text-to-speech"
 CHATGPT_URL = "https://chatgpt.com/"
 
 FLOW = {
+    "projects_tab": [
+        "button[role='tab']:has-text('Projects')",
+        "[role='tab']:has-text('Projects')",
+        "button:has-text('Projects')",
+    ],
+    "home_signed_in_markers": [
+        "button[role='tab']:has-text('Projects')",
+        "[role='tab']:has-text('Quick flows')",
+        "[role='textbox'][aria-label='Create an ad, short film, moodboard']",
+        "a[aria-label^='Google Account:']",
+        "a[aria-label*='Google Account' i]",
+    ],
+    "login_wall_markers": [
+        "input[type='email']",
+        "button:has-text('Sign in')",
+        "a:has-text('Sign in')",
+    ],
     "new_project": [
         "button:has-text('New project')",
         "[role='button']:has-text('New project')",
@@ -20,6 +37,9 @@ FLOW = {
         "[role='textbox'][aria-label='What do you want to create?']",
         "textarea[aria-label='What do you want to create?']",
         "[contenteditable='true'][aria-label='What do you want to create?']",
+        "[role='textbox'][aria-label=\"What's next?\"]",
+        "textarea[aria-label=\"What's next?\"]",
+        "[contenteditable='true'][aria-label=\"What's next?\"]",
         "[role='textbox'][aria-label='What do you want to change?']",
     ],
     "settings_trigger": [
@@ -30,7 +50,13 @@ FLOW = {
         "button[role='radio']:has-text('Image')",
         "[role='radio']:has-text('Image')",
     ],
+    "aspect_ratio_trigger": [
+        "button[aria-label^='Aspect ratio']",
+        "[role='button'][aria-label^='Aspect ratio']",
+    ],
     "aspect_16x9": [
+        "[role='menuitemradio']:has-text('16:9')",
+        "button[role='menuitemradio']:has-text('16:9')",
         "button[role='radio']:has-text('16:9')",
         "[role='radio']:has-text('16:9')",
         "[role='option']:has-text('16:9')",
@@ -65,6 +91,10 @@ FLOW = {
         "[role='listbox'] [role='option']",
         "[role='option']",
     ],
+    "confirm_add_to_prompt": [
+        "button:has-text('Add to prompt'):not([role='menuitem'])",
+        "[role='button']:has-text('Add to prompt'):not([role='menuitem'])",
+    ],
     "ingredient_chips": [
         "button[aria-label='Ingredient']",
         "[aria-label='Ingredient']",
@@ -93,6 +123,7 @@ FLOW = {
         "[role='menuitem']:has-text('Add to prompt')",
     ],
     "rename_input": [
+        "input.editable-text-input.editing",
         "input[aria-label='Editable text']",
         "[role='dialog'] input[type='text']",
         "input[aria-label*='name' i]",
@@ -101,6 +132,10 @@ FLOW = {
     "read_only_image": [
         "img[alt='Read-only image view']",
         "[role='img'][aria-label='Read-only image view']",
+        "[role='region'][aria-label='History'] img",
+        "img.image.clickable",
+        "img[alt=\"Tile displaying a user's image\"]",
+        "canvas",
     ],
     "download_media": [
         "button[aria-label='Download media']",
@@ -112,8 +147,11 @@ FLOW = {
         "text=/\\b2K\\b/i",
     ],
     "download_1k_original": [
-        "[role='menuitem']:has-text('1K Original size')",
         "[role='menuitem']:has-text('Original size')",
+        "[role='menuitem']:has-text('Original size (1K)')",
+        "[role='menuitem']:has-text('Original size (2K)')",
+        "[role='menuitem']:has-text('1K Original size')",
+        "[role='menuitem']:has-text('1K')",
         "text=1K Original size",
     ],
     "finished_editing": [
@@ -143,6 +181,22 @@ FLOW = {
         "button:has-text('Side panel')",
         "[role='menuitem']:has-text('Side panel')",
     ],
+    "agent_settings_button": [
+        "button[aria-label='Agent settings']",
+    ],
+    "agent_image_defaults": [
+        "button:has-text('Image defaults')",
+    ],
+    "agent_confirm_never": [
+        "button[role='radio']:has-text('Never')",
+    ],
+    "agent_back": [
+        "button[aria-label='Back']",
+    ],
+    "agent_panel_close": [
+        "button[aria-label='Close']:has-text('right_panel_close')",
+        "button[aria-label='Close']",
+    ],
     "agent_prompt_input": [
         "aside [role='textbox']",
         "aside textarea",
@@ -153,12 +207,15 @@ FLOW = {
         "[class*='agent' i] [role='textbox']",
         "[class*='agent' i] textarea",
         "[class*='agent' i] [contenteditable='true']",
+        "[role='textbox'][aria-label='What do you want to create?']",
+        "[role='textbox'][aria-label=\"What's next?\"]",
         "[role='textbox'][aria-label*='Ask' i]",
         "textarea[placeholder*='Ask' i]",
         "textarea[placeholder*='Describe' i]",
-        "[role='textbox'][aria-label='What do you want to create?']",
         "textarea[aria-label='What do you want to create?']",
+        "textarea[aria-label=\"What's next?\"]",
         "[contenteditable='true'][aria-label='What do you want to create?']",
+        "[contenteditable='true'][aria-label=\"What's next?\"]",
     ],
     "agent_send": [
         "aside button[aria-label*='Send' i]",

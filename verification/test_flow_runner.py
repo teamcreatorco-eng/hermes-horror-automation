@@ -1435,6 +1435,276 @@ class FlowRunnerTests(unittest.TestCase):
         compiled = c.read(self.proj.with_name("visual-prompts.json"))
         self.assertIn("STRICT SETTING FIX:", compiled["images"]["opening-001"]["prompt"])
 
+    def test_new_flow_ui_projects_tab_aspect_dropdown_add_to_prompt_and_edit_canvas_download(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from contextlib import contextmanager
+        from playwright.sync_api import sync_playwright
+
+        png_16x9 = make_png_bytes(16, 9)
+        events = {"projects_tab_clicks": 0, "new_proj_clicks": 0, "add_to_prompt_clicks": 0, "dl_clicks": 0}
+        state_holder = {"submitted": 0}
+        plan_copy = copy.deepcopy(self.plan_data)
+
+        class NewUIHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def _reply(self, code, ctype, body):
+                self.send_response(code)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                if length:
+                    self.rfile.read(length)
+                if self.path == "/api/new":
+                    events["new_proj_clicks"] += 1
+                    self._reply(200, "application/json", b'{"id":"proj-new-ui"}')
+                elif self.path == "/api/submit":
+                    state_holder["submitted"] += 1
+                    n = state_holder["submitted"]
+                    lbl = "@CHAR-01-MEERA" if n == 1 else ("#BGD-01-ROOM" if n == 2 else f"scene {n - 2}")
+                    mid = f"media-new-{n}"
+                    self._reply(200, "application/json", json.dumps({"media_id": mid, "label": lbl}).encode())
+                else:
+                    self._reply(404, "text/plain", b"not found")
+
+            def do_GET(self):
+                if self.path == "/":
+                    html = """<!doctype html><html><body>
+                    <a role="button" aria-label="Google Account: Test User">Account</a>
+                    <div role="textbox" aria-label="Create an ad, short film, moodboard"></div>
+                    <button role="tab" onclick="openProjectsTab()">grid_view Projects</button>
+                    <button role="tab">spark Quick flows</button>
+                    <div id="projects-panel" style="display:none">
+                        <button onclick="createNew()">add\nNew project</button>
+                    </div>
+                    <script>
+                    function openProjectsTab() {
+                        document.getElementById('projects-panel').style.display = 'block';
+                    }
+                    async function createNew() {
+                        await fetch('/api/new', {method:'POST'});
+                        location.href = '/project/proj-new-ui';
+                    }
+                    </script></body></html>"""
+                    self._reply(200, "text/html; charset=utf-8", html.encode())
+                elif self.path == "/project/proj-new-ui":
+                    html = """<!doctype html><html><body>
+                    <input aria-label="Editable text" value="Dec 15 - 12:20" />
+                    <button id="trig" aria-label="Settings trigger" onclick="toggleSettings()">Nano Banana 2.1 9:16 x2</button>
+                    <div id="settings-pop" style="display:none">
+                        <button role="radio" aria-checked="true">Image</button>
+                        <button aria-label="Aspect ratio: 9:16" onclick="document.getElementById('ar-menu').style.display='block'">9:16 arrow_drop_down</button>
+                        <button role="radio" onclick="setCount('x1')">x1</button>
+                        <button role="radio" onclick="setCount('x2')">x2</button>
+                    </div>
+                    <div id="ar-menu" style="display:none">
+                        <button role="menuitemradio" onclick="setRatio('16:9')">16:9 Widescreen</button>
+                        <button role="menuitemradio" onclick="setRatio('9:16')">9:16 Stories</button>
+                    </div>
+                    <div id="chips"></div>
+                    <div role="textbox" contenteditable="true" aria-label="What do you want to create?"></div>
+                    <button aria-label="Add ingredients to the prompt box" onclick="openPicker()">add</button>
+                    <button aria-label="Start generation" onclick="submitGen()">arrow_forward</button>
+                    <div id="picker" style="display:none">
+                        <input aria-label="Search assets" placeholder="Search assets" oninput="filterOpts()" />
+                        <div aria-label="Asset list" role="listbox">
+                            <button role="option" onclick="selectOpt('Meera CHAR-01-MEERA', this)">@CHAR-01-MEERA\nImage</button>
+                            <button role="option" onclick="selectOpt('Room BG-01-ROOM', this)">#BGD-01-ROOM\nImage</button>
+                        </div>
+                        <button id="confirm-atp" style="display:none" onclick="confirmAdd()">Add to prompt</button>
+                    </div>
+                    <div id="grid"></div>
+                    <script>
+                    let curRatio = '9:16', curCnt = 'x2', pendingOpt = '';
+                    function toggleSettings() {
+                        const p = document.getElementById('settings-pop');
+                        p.style.display = p.style.display === 'none' ? 'block' : 'none';
+                    }
+                    function syncTrig() {
+                        document.getElementById('trig').textContent = 'Nano Banana 2.1 ' + curRatio + ' ' + curCnt;
+                    }
+                    function setRatio(r) { curRatio = r; syncTrig(); document.getElementById('ar-menu').style.display = 'none'; }
+                    function setCount(c) { curCnt = c; syncTrig(); }
+                    function openPicker() {
+                        pendingOpt = '';
+                        document.getElementById('confirm-atp').style.display = 'none';
+                        document.getElementById('picker').style.display = 'block';
+                    }
+                    function filterOpts() {
+                        const q = document.querySelector('[aria-label="Search assets"]').value.toLowerCase();
+                        for (const o of document.querySelectorAll('[role="option"]')) {
+                            o.style.display = (!q || o.textContent.toLowerCase().includes(q)) ? 'block' : 'none';
+                        }
+                    }
+                    function selectOpt(val) {
+                        pendingOpt = val;
+                        document.getElementById('confirm-atp').style.display = 'block';
+                    }
+                    function confirmAdd() {
+                        if (!pendingOpt) return;
+                        const btn = document.createElement('button');
+                        btn.setAttribute('aria-label', 'Ingredient');
+                        btn.textContent = pendingOpt;
+                        btn.onclick = () => btn.remove();
+                        document.getElementById('chips').appendChild(btn);
+                        document.getElementById('picker').style.display = 'none';
+                    }
+                    async function submitGen() {
+                        const box = document.querySelector('[aria-label="What do you want to create?"]');
+                        const resp = await fetch('/api/submit', {method:'POST', body: box.innerText});
+                        const data = await resp.json();
+                        box.innerText = '';
+                        const wrap = document.createElement('FLOW-GRID-TILE-CONTAINER');
+                        wrap.setAttribute('role', 'group');
+                        wrap.setAttribute('aria-label', data.label);
+                        const im = document.createElement('img');
+                        im.setAttribute('data-media-id', data.media_id);
+                        im.setAttribute('alt', "Tile displaying a user's image");
+                        im.src = '/img/' + data.media_id + '.png';
+                        im.ondblclick = () => location.href = '/project/proj-new-ui/edit/' + data.media_id;
+                        wrap.appendChild(im);
+                        document.getElementById('grid').prepend(wrap);
+                    }
+                    </script></body></html>"""
+                    self._reply(200, "text/html; charset=utf-8", html.encode())
+                elif self.path.startswith("/project/proj-new-ui/edit/"):
+                    mid = self.path.rsplit("/", 1)[-1]
+                    idx = int(mid.rsplit("-", 1)[-1]) - 3
+                    comp_doc = c.read(self.server.proj_path.with_name("visual-prompts.json"))
+                    sc_prompt = comp_doc["images"][f"opening-{idx + 1:03}"]["prompt"] if idx >= 0 else ""
+                    html = f"""<!doctype html><html><body>
+                    <button aria-label="Download media" onclick="document.getElementById('dlm').style.display='block'">download</button>
+                    <div id="dlm" style="display:none">
+                        <button role="menuitem" onclick="triggerDl()">1K\nOriginal size (1K)</button>
+                    </div>
+                    <button aria-label="Finished editing" onclick="location.href='/project/proj-new-ui'">Done</button>
+                    <canvas width="1024" height="576"></canvas>
+                    <div role="region" aria-label="History"><p id="hp"></p><img class="image clickable" src="/img/{mid}.png" /></div>
+                    <script>
+                    document.getElementById('hp').textContent = {json.dumps(sc_prompt)};
+                    function triggerDl() {{
+                        const a = document.createElement('a');
+                        a.href = '/dl/{mid}.png';
+                        a.download = '{mid}.png';
+                        a.click();
+                    }}
+                    </script></body></html>"""
+                    self._reply(200, "text/html; charset=utf-8", html.encode())
+                elif self.path.startswith("/img/"):
+                    self._reply(200, "image/png", png_16x9)
+                elif self.path.startswith("/dl/"):
+                    events["dl_clicks"] += 1
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Disposition", "attachment; filename=dl.png")
+                    self.send_header("Content-Length", str(len(png_16x9)))
+                    self.end_headers()
+                    self.wfile.write(png_16x9)
+                else:
+                    self._reply(404, "text/plain", b"not found")
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), NewUIHandler)
+        srv.proj_path = self.proj
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        base_url = f"http://127.0.0.1:{srv.server_port}/"
+
+        login_alerts = []
+
+        @contextmanager
+        def fake_open(profile_dir=None, *, headless=False, download_dir=None):
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(channel="chrome", headless=True)
+                context = browser.new_context(accept_downloads=True)
+                try:
+                    yield context, Path(download_dir or self.dl_dir)
+                finally:
+                    context.close()
+                    browser.close()
+
+        with patch.object(selectors, "FLOW_URL", base_url), \
+             patch("runtime.flow_runner.open_session", fake_open), \
+             patch("runtime.flow_runner.notify_owner_login", side_effect=lambda m: login_alerts.append(m)), \
+             patch("runtime.notifications.LiveProgress.update"), \
+             patch("runtime.run_lifecycle.require_active"):
+            res = flow_runner.run_flow(
+                self.proj,
+                download_dir=self.dl_dir,
+                send_gallery=False,
+                timeout_seconds=20,
+                download_event_timeout_ms=3000,
+                submit_gap_seconds=0.02,
+                poll_seconds=0.05,
+                verify_openings=False,
+            )
+
+        self.assertEqual([], login_alerts)  # Never sends false "Please sign in" while signed in on Quick flows!
+        self.assertEqual(1, events["new_proj_clicks"])
+        self.assertEqual(4, res["assets_ready"])
+        self.assertEqual(2, events["dl_clicks"])
+        st_after = c.read(self.proj.with_name("state.json"))
+        self.assertEqual([16, 9], st_after["assets"]["opening-001"]["provenance"]["dimensions"])
+        self.assertIn("proj-new-ui", res["flow_project_url"])
+
+        # Also verify genuine sign-out IS flagged by _is_flow_signed_out while signed-in landing page is NOT
+        with sync_playwright() as pw:
+            br = pw.chromium.launch(channel="chrome", headless=True)
+            ctx = br.new_context()
+            pg = ctx.new_page()
+            try:
+                pg.set_content('<!doctype html><html><body><a role="button" aria-label="Google Account: User">U</a><button role="tab">Projects</button></body></html>')
+                self.assertFalse(flow_runner._is_flow_signed_out(pg))
+                pg.set_content('<!doctype html><html><body><h1>Sign in</h1><input type="email" /><button>Sign in</button></body></html>')
+                self.assertTrue(flow_runner._is_flow_signed_out(pg))
+            finally:
+                ctx.close()
+                br.close()
+
+    def test_ensure_standard_flow_mode_closes_agent_drawer_and_toggles_spark_off(self):
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+            context = browser.new_context(viewport={"width": 1280, "height": 720})
+            page = context.new_page()
+            try:
+                page.set_content(
+                    """<!doctype html><html><body>
+                    <div id="agent-bar">
+                        <button aria-label="Flow agent" aria-pressed="true" onclick="toggleAgent()">spark</button>
+                        <div role="textbox" aria-label="What's next?"></div>
+                    </div>
+                    <div id="std-bar" style="display:none">
+                        <button aria-label="Settings trigger">Nano Banana 2.1</button>
+                        <div role="textbox" aria-label="What do you want to create?"></div>
+                    </div>
+                    <aside id="drawer">
+                        <button aria-label="Close" onclick="document.getElementById('drawer').style.display='none'">right_panel_close</button>
+                    </aside>
+                    <script>
+                    function toggleAgent() {
+                        const b = document.querySelector("button[aria-label='Flow agent']");
+                        b.setAttribute('aria-pressed', 'false');
+                        b.textContent = 'spark_off';
+                        document.getElementById('agent-bar').style.display = 'none';
+                        document.getElementById('std-bar').style.display = 'block';
+                    }
+                    </script></body></html>"""
+                )
+                flow_runner._ensure_standard_flow_mode(page)
+                self.assertFalse(page.locator("#drawer").is_visible())
+                self.assertTrue(page.locator("button[aria-label='Settings trigger']").is_visible())
+            finally:
+                context.close()
+                browser.close()
+
 
 if __name__ == "__main__":
     unittest.main()

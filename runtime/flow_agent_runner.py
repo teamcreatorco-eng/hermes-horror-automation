@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import base64
+import difflib
 import re
 import time
 import uuid
@@ -18,6 +20,7 @@ from runtime.browser_session import default_download_dir, open_session, select_p
 from runtime.flow_runner import (
     _ensure_flow_project,
     _rename_flow_tile,
+    _scroll_grid_top,
     _src_key,
     _verify_and_collect_bad_openings,
     collect_media_state,
@@ -262,6 +265,61 @@ def _open_flow_agent_side_panel(page, *, timeout_ms: int = 45000):
     raise RuntimeError("Could not open Google Flow Agent side panel ('Flow agent' -> 'Use side panel').")
 
 
+def _ensure_agent_settings(page) -> None:
+    """Best-effort lock Flow Agent Image defaults to 16:9 + x1 output and disable extra video confirmations."""
+    settings_btn = _first_visible(page, selectors.FLOW["agent_settings_button"])
+    if settings_btn is None:
+        return
+    try:
+        settings_btn.click(timeout=5000)
+        page.wait_for_timeout(400)
+        never_btn = _first_visible(page, selectors.FLOW["agent_confirm_never"])
+        if never_btn is not None:
+            try:
+                if (never_btn.get_attribute("aria-checked") or "") == "false":
+                    never_btn.click(timeout=3000)
+                    page.wait_for_timeout(200)
+            except Exception:
+                pass
+        img_def = _first_visible(page, selectors.FLOW["agent_image_defaults"])
+        if img_def is not None:
+            summary = (img_def.inner_text() or "").lower()
+            has_16x9 = "16:9" in summary
+            has_x1 = "1 output" in summary or "x1" in summary or "×1" in summary
+            if not has_16x9 or not has_x1:
+                img_def.click(timeout=5000)
+                page.wait_for_timeout(450)
+                if not has_16x9:
+                    ar_btn = _pick_rightmost_visible(page.locator(", ".join(selectors.FLOW["aspect_ratio_trigger"])))
+                    if ar_btn is not None and "16:9" not in (ar_btn.inner_text() or ""):
+                        ar_btn.click(timeout=4000)
+                        page.wait_for_timeout(250)
+                        opt = _first_visible(page, selectors.FLOW["aspect_16x9"])
+                        if opt is not None:
+                            opt.click(timeout=4000)
+                            page.wait_for_timeout(200)
+                if not has_x1:
+                    x1_btn = _pick_rightmost_visible(page.locator(", ".join(selectors.FLOW["count_x1"])))
+                    if x1_btn is not None:
+                        x1_btn.click(timeout=4000)
+                        page.wait_for_timeout(250)
+                back_btn = _first_visible(page, selectors.FLOW["agent_back"])
+                if back_btn is not None:
+                    back_btn.click(timeout=4000)
+                    page.wait_for_timeout(300)
+        back_top = _first_visible(page, selectors.FLOW["agent_back"])
+        if back_top is not None:
+            back_top.click(timeout=4000)
+            page.wait_for_timeout(300)
+    except Exception:
+        try:
+            back_any = _first_visible(page, selectors.FLOW["agent_back"])
+            if back_any is not None:
+                back_any.click(timeout=3000)
+        except Exception:
+            pass
+
+
 def _fill_and_send_side_panel(page, prompt_text: str) -> None:
     """Fill prompt_text reliably into the right-side Flow Agent composer and verify submission."""
     box = _open_flow_agent_side_panel(page)
@@ -286,9 +344,14 @@ def _fill_and_send_side_panel(page, prompt_text: str) -> None:
             page.wait_for_timeout(80)
             page.keyboard.insert_text(prompt_text)
 
-    page.wait_for_timeout(200)
     before_ids = [it["media_id"] for it in collect_media_state(page) if it.get("media_id")]
-    send_btn = _find_side_panel_send(page)
+    send_btn = None
+    send_deadline = time.monotonic() + 3.0
+    while time.monotonic() < send_deadline:
+        send_btn = _find_side_panel_send(page)
+        if send_btn is not None:
+            break
+        page.wait_for_timeout(120)
     if send_btn is not None:
         send_btn.click(timeout=10000)
     else:
@@ -438,6 +501,70 @@ def _send_agent_batch_and_wait(
     raise TimeoutError(f"Google Flow Agent did not produce {expected_new} image(s) within {timeout_seconds}s.")
 
 
+def _find_header_more_options(page, *, timeout_seconds: float = 6.0):
+    """Locate the rightmost top-header 'More options' three-dots button (ignoring per-project rename/delete)."""
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    while True:
+        more_loc = page.locator(", ".join(selectors.FLOW["more_options"]))
+        best = None
+        best_x = -1.0
+        fallback_non_project = None
+        fallback_x = -1.0
+        try:
+            cnt = more_loc.count()
+        except Exception:
+            cnt = 0
+        for idx in range(cnt):
+            cand = more_loc.nth(idx)
+            try:
+                if not cand.is_visible():
+                    continue
+                aria = ""
+                if hasattr(cand, "get_attribute"):
+                    try:
+                        aria = (cand.get_attribute("aria-label") or "").strip().lower()
+                    except Exception:
+                        aria = ""
+                if "for the project" in aria:
+                    continue
+                box = cand.bounding_box() or {}
+                x = float(box.get("x", 0))
+                y = float(box.get("y", 999))
+                if y < 140 and x >= best_x:
+                    best_x = x
+                    best = cand
+                elif x >= fallback_x and aria == "more options":
+                    fallback_x = x
+                    fallback_non_project = cand
+            except Exception:
+                continue
+        if best is not None:
+            return best
+        if fallback_non_project is not None and cnt <= 4:
+            return fallback_non_project
+        if time.monotonic() >= deadline:
+            return None
+        try:
+            page.wait_for_timeout(250)
+        except Exception:
+            return None
+
+
+def _dismiss_flow_download_toast(page) -> None:
+    """Best-effort dismiss or cancel a stuck Flow ZIP preparation toast."""
+    for sel in (
+        "button:has-text('Cancel')",
+        "button:has-text('Dismiss')",
+    ):
+        try:
+            btn = page.locator(sel).last
+            if btn.count() > 0 and btn.is_visible():
+                btn.click(timeout=2000)
+                page.wait_for_timeout(150)
+        except Exception:
+            pass
+
+
 def _click_download_project_zip(
     page,
     download_dir: Path,
@@ -449,34 +576,40 @@ def _click_download_project_zip(
     dl_dir.mkdir(parents=True, exist_ok=True)
     before_zips = {p.resolve(): p.stat().st_mtime_ns for p in dl_dir.glob("*.zip")}
 
-    # Choose top-right header More options button specifically (y < 100, rightmost)
-    more_loc = page.locator(", ".join(selectors.FLOW["more_options"]))
-    header_more = None
-    best_x = -1.0
-    for idx in range(more_loc.count()):
-        cand = more_loc.nth(idx)
-        try:
-            if not cand.is_visible():
-                continue
-            box = cand.bounding_box() or {}
-            if float(box.get("y", 999)) < 120 and float(box.get("x", 0)) >= best_x:
-                best_x = float(box.get("x", 0))
-                header_more = cand
-        except Exception:
-            continue
+    wait_sec = 0.0 if not hasattr(page, "on") else 6.0
+    header_more = _find_header_more_options(page, timeout_seconds=wait_sec)
     if header_more is None:
         raise RuntimeError("Top-right 'More options' (three dots) button not found in Google Flow header.")
 
     saved_zip: Path | None = None
-    try:
-        header_more.click(timeout=8000)
-        page.wait_for_timeout(400)
-        dl_item = page.locator(", ".join(selectors.FLOW["download_project"])).first
-        if dl_item.count() == 0 or not dl_item.is_visible():
-            raise RuntimeError("'Download project' menu item not visible under Flow header menu.")
-        with page.expect_download(timeout=int(max(10, timeout_seconds) * 1000)) as dl_info:
+    header_more.click(timeout=8000)
+    page.wait_for_timeout(400)
+    dl_item = page.locator(", ".join(selectors.FLOW["download_project"])).first
+    if dl_item.count() == 0 or not dl_item.is_visible():
+        raise RuntimeError("'Download project' menu item not visible under Flow header menu.")
+
+    if not hasattr(page, "on"):
+        # Mocked unit-test page: retain synchronous expect_download path.
+        try:
+            with page.expect_download(timeout=int(max(10, timeout_seconds) * 1000)) as dl_info:
+                dl_item.click(timeout=8000)
+                confirm_btn = page.locator(", ".join(selectors.FLOW["download_project_confirm"])).first
+                if confirm_btn.count() > 0 and confirm_btn.is_visible():
+                    confirm_btn.click(timeout=5000)
+            dest = dl_dir / (dl_info.value.suggested_filename or f"flow-project-{uuid.uuid4().hex[:8]}.zip")
+            dl_info.value.save_as(str(dest))
+            saved_zip = dest
+        except Exception:
+            pass
+    else:
+        captured: list = []
+
+        def _on_dl(dl_obj) -> None:
+            captured.append(dl_obj)
+
+        page.on("download", _on_dl)
+        try:
             dl_item.click(timeout=8000)
-            # Google Flow shows a confirmation modal ("Download project?" -> "Download") before archiving.
             confirm_deadline = time.monotonic() + 3.0
             while time.monotonic() < confirm_deadline:
                 confirm_btn = page.locator(", ".join(selectors.FLOW["download_project_confirm"])).first
@@ -487,23 +620,57 @@ def _click_download_project_zip(
                 except Exception:
                     pass
                 page.wait_for_timeout(150)
-        dest = dl_dir / (dl_info.value.suggested_filename or f"flow-project-{uuid.uuid4().hex[:8]}.zip")
-        dl_info.value.save_as(str(dest))
-        saved_zip = dest
-    except Exception:
-        # Fallback: scan download_dir if browser saved directly to disk without Playwright event delivery
-        deadline = time.monotonic() + max(10.0, min(float(timeout_seconds), 60.0))
-        while time.monotonic() < deadline:
-            cands = []
-            for p in dl_dir.glob("*.zip"):
-                rp = p.resolve()
-                if rp not in before_zips or p.stat().st_mtime_ns > before_zips[rp]:
-                    if p.stat().st_size > 128 and not p.with_name(p.name + ".crdownload").exists():
-                        cands.append(p)
-            if cands:
-                saved_zip = max(cands, key=lambda x: x.stat().st_mtime_ns)
-                break
-            time.sleep(0.5)
+
+            started = time.monotonic()
+            max_wait = max(12.0, float(timeout_seconds))
+            stall_zero_sec = min(15.0, max_wait * 0.5)
+            last_progress_k = -1
+            last_progress_at = started
+            while time.monotonic() - started < max_wait:
+                if captured:
+                    dl_obj = captured[-1]
+                    dest = dl_dir / (dl_obj.suggested_filename or f"flow-project-{uuid.uuid4().hex[:8]}.zip")
+                    dl_obj.save_as(str(dest))
+                    saved_zip = dest
+                    break
+                cands = []
+                for p in dl_dir.glob("*.zip"):
+                    rp = p.resolve()
+                    if rp not in before_zips or p.stat().st_mtime_ns > before_zips[rp]:
+                        if p.stat().st_size > 128 and not p.with_name(p.name + ".crdownload").exists():
+                            cands.append(p)
+                if cands:
+                    saved_zip = max(cands, key=lambda x: x.stat().st_mtime_ns)
+                    break
+
+                # Detect Flow's 'Downloading (0 of N)...' client-side ZIP stall early instead of hanging 180s.
+                try:
+                    tail_txt = str(page.evaluate("() => (document.body.innerText || '').slice(-400)") or "")
+                except Exception:
+                    tail_txt = ""
+                m_prog = re.search(r"Downloading\s*\((\d+)\s+of\s+(\d+)\)", tail_txt, re.I)
+                if m_prog:
+                    curr_k = int(m_prog.group(1))
+                    if curr_k > last_progress_k:
+                        last_progress_k = curr_k
+                        last_progress_at = time.monotonic()
+                    if curr_k == 0 and (time.monotonic() - last_progress_at) >= stall_zero_sec:
+                        _dismiss_flow_download_toast(page)
+                        raise RuntimeError(
+                            f"Flow project ZIP download stalled at 0 of {m_prog.group(2)} after {int(stall_zero_sec)}s."
+                        )
+                    if curr_k > 0 and (time.monotonic() - last_progress_at) >= max(45.0, stall_zero_sec * 1.5):
+                        _dismiss_flow_download_toast(page)
+                        break
+                elif (time.monotonic() - started) >= stall_zero_sec and page.locator("[role='dialog']").count() == 0:
+                    break
+                page.wait_for_timeout(500)
+        finally:
+            if hasattr(page, "remove_listener"):
+                try:
+                    page.remove_listener("download", _on_dl)
+                except Exception:
+                    pass
 
     if not saved_zip or not saved_zip.is_file():
         raise RuntimeError("Could not download Flow project ZIP archive via 'More options -> Download project'.")
@@ -681,6 +848,8 @@ def _import_agent_assets(
     flow_url: str,
     char_media: list[dict] | dict[str, str],
     bg_media: list[dict] | dict[str, str] | None = None,
+    *,
+    inspection_basis: str = "Flow Agent project export ZIP",
 ) -> None:
     """Validate and register imported Flow Agent ZIP assets, characters, and backgrounds in state.json."""
     current_hash = c.plan_hash(plan)
@@ -720,7 +889,7 @@ def _import_agent_assets(
                     "dependencies": {},
                     "dimensions": dims,
                     "visual_review": "not_performed",
-                    "inspection_basis": "Flow Agent project export ZIP",
+                    "inspection_basis": inspection_basis,
                 },
             }
         elif (assets.get(cid) or {}).get("plan_sha256") != current_hash:
@@ -774,7 +943,7 @@ def _import_agent_assets(
                     "dependencies": {},
                     "dimensions": dims,
                     "visual_review": "not_performed",
-                    "inspection_basis": "Flow Agent project export ZIP",
+                    "inspection_basis": inspection_basis,
                 },
             }
         elif (assets.get(bid) or {}).get("plan_sha256") != current_hash:
@@ -825,14 +994,336 @@ def _import_agent_assets(
                 "dependencies": deps,
                 "dimensions": dims,
                 "visual_review": "not_performed",
-                "inspection_basis": "Flow Agent project export ZIP",
+                "inspection_basis": inspection_basis,
             },
         }
     c.update(path, state)
 
 
-def _should_fallback_to_standard_flow(err: Exception) -> bool:
-    """Return True when Flow Agent UI/timeout failed rather than auth, CAPTCHA, or browser close."""
+def _prompt_norm(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).strip()
+
+
+def _prompt_match_score(alt_text: str, candidates: list[str]) -> float:
+    norm_alt = _prompt_norm(alt_text)
+    if not norm_alt or norm_alt == "tile displaying a user s image":
+        return 0.0
+    alt_tokens = set(norm_alt.split()) - {"2d", "semi", "realistic", "cartoon", "illustration", "bold", "clean", "outlines", "smooth", "flat", "cel", "shading", "vector", "art", "no", "text", "watermark", "ar", "16", "9"}
+    best = 0.0
+    for cand in candidates:
+        norm_cand = _prompt_norm(cand)
+        if not norm_cand:
+            continue
+        cand_tokens = set(norm_cand.split()) - {"2d", "semi", "realistic", "cartoon", "illustration", "bold", "clean", "outlines", "smooth", "flat", "cel", "shading", "vector", "art", "no", "text", "watermark", "ar", "16", "9"}
+        seq = difflib.SequenceMatcher(None, norm_alt[:320], norm_cand[:320]).ratio()
+        jacc = (len(alt_tokens & cand_tokens) / max(1, len(alt_tokens | cand_tokens))) if (alt_tokens and cand_tokens) else 0.0
+        score = (0.55 * seq) + (0.45 * jacc)
+        if score > best:
+            best = score
+    return best
+
+
+def _collect_all_grid_media(page, *, max_steps: int = 36) -> list[dict]:
+    """Sweep Flow's virtualized main grid top-to-bottom and return deduplicated tile dicts in grid order."""
+    seen: dict[str, dict] = {}
+    _scroll_grid_top(page)
+    for _ in range(max_steps):
+        for it in collect_media_state(page):
+            mid = str(it.get("media_id") or "").strip()
+            if mid and mid not in seen:
+                seen[mid] = it
+        if not hasattr(page, "on"):
+            break
+        try:
+            moved = bool(
+                page.evaluate(
+                    """() => {
+                        let anyMoved = false;
+                        const seenEl = new Set();
+                        for (const el of [document.scrollingElement, ...document.querySelectorAll('.cdk-virtual-scrollable, cdk-virtual-scroll-viewport, main, section, div, [role="grid"], [role="list"]')]) {
+                            if (!el || seenEl.has(el)) continue;
+                            seenEl.add(el);
+                            if (el.closest && (el.closest('aside') || el.closest('[class*="side-panel"]'))) continue;
+                            if (el.scrollHeight <= el.clientHeight + 20) continue;
+                            const before = el.scrollTop;
+                            const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+                            if (before < maxTop - 2) {
+                                el.scrollTop = Math.min(maxTop, before + Math.max(280, Math.round(el.clientHeight * 0.7)));
+                                if (el.scrollTop !== before) anyMoved = true;
+                            }
+                        }
+                        return anyMoved;
+                    }"""
+                )
+            )
+        except Exception:
+            moved = False
+        if not moved:
+            break
+        page.wait_for_timeout(180)
+    _scroll_grid_top(page)
+    return list(seen.values())
+
+
+def _collect_agent_chat_images(page) -> list[dict]:
+    """Extract {src_key, src, alt} from Flow Agent's chat drawer where img alt holds the generation prompt."""
+    try:
+        rows = page.evaluate(
+            """() => {
+                const panel = document.querySelector('aside, [class*="side-panel"], [class*="drawer"], [class*="agent"]');
+                if (!panel) return [];
+                const out = [];
+                for (const im of panel.querySelectorAll('img')) {
+                    const src = (im.currentSrc || im.getAttribute('src') || '').trim();
+                    if (!src) continue;
+                    const srcKey = src.split('=')[0].split('?')[0];
+                    const alt = (im.getAttribute('alt') || '').trim();
+                    out.push({src, src_key: srcKey, alt});
+                }
+                return out;
+            }"""
+        )
+        return rows if isinstance(rows, list) else []
+    except Exception:
+        return []
+
+
+def _match_agent_media_items(
+    plan: dict,
+    compiled: dict,
+    grid_media: list[dict],
+    chat_imgs: list[dict],
+    *,
+    char_media_map: dict[str, str],
+    bg_media_map: dict[str, str],
+    wanted_keys: list[str],
+) -> dict[str, dict]:
+    """Match virtualized grid tiles + chat prompt alts to CHAR-*, BG-*, and opening-NNN keys."""
+    if not grid_media or not wanted_keys:
+        return {}
+    alt_by_skey: dict[str, str] = {}
+    for ci in chat_imgs:
+        sk = str(ci.get("src_key") or "").strip()
+        alt = str(ci.get("alt") or "").strip()
+        if not sk:
+            continue
+        if sk not in alt_by_skey or (alt and alt_by_skey[sk].lower().startswith("tile displaying")):
+            alt_by_skey[sk] = alt
+
+    enriched: list[dict] = []
+    for it in grid_media:
+        row = dict(it)
+        sk = str(row.get("src_key") or "").strip()
+        row["prompt_alt"] = alt_by_skey.get(sk) or ""
+        enriched.append(row)
+
+    by_mid = {str(it.get("media_id")): it for it in enriched if it.get("media_id")}
+    assigned: dict[str, dict] = {}
+    used_mids: set[str] = set()
+    compiled_imgs = compiled.get("images") or {}
+    wanted_set = set(wanted_keys)
+
+    # First reserve known CHAR-* and BG-* media IDs (even if not in wanted_keys so scenes never claim them)
+    for ch in plan.get("characters", []):
+        cid = ch["id"]
+        mid = str(char_media_map.get(cid) or "").strip()
+        if mid and mid in by_mid and mid not in used_mids:
+            if cid in wanted_set:
+                assigned[cid] = by_mid[mid]
+            used_mids.add(mid)
+            continue
+        wtag = (ch.get("tag") or f"@{cid}").casefold()
+        for it in enriched:
+            imid = str(it.get("media_id") or "")
+            if not imid or imid in used_mids:
+                continue
+            lbl = str(it.get("label") or "").casefold()
+            if lbl == wtag or cid.casefold() in lbl:
+                if cid in wanted_set:
+                    assigned[cid] = it
+                used_mids.add(imid)
+                break
+
+    for bg in plan.get("backgrounds", []):
+        bid = bg["id"]
+        mid = str(bg_media_map.get(bid) or "").strip()
+        if mid and mid in by_mid and mid not in used_mids:
+            if bid in wanted_set:
+                assigned[bid] = by_mid[mid]
+            used_mids.add(mid)
+            continue
+        wtag = (bg.get("tag") or cp._bg_tag(bid)).casefold()
+        for it in enriched:
+            imid = str(it.get("media_id") or "")
+            if not imid or imid in used_mids:
+                continue
+            lbl = str(it.get("label") or "").casefold()
+            if lbl == wtag or bid.casefold() in lbl:
+                if bid in wanted_set:
+                    assigned[bid] = it
+                used_mids.add(imid)
+                break
+
+    # Match any still-unassigned CHAR-* / BG-* via alt prompt similarity
+    for group_items, prompt_field in ((plan.get("characters", []), "reference_prompt"), (plan.get("backgrounds", []), "empty_prompt")):
+        for item in group_items:
+            aid = item["id"]
+            if aid not in wanted_set or aid in assigned:
+                continue
+            cands = [str((compiled_imgs.get(aid) or {}).get("prompt") or ""), str(item.get(prompt_field) or "")]
+            scored = sorted(
+                ((_prompt_match_score(it.get("prompt_alt", ""), cands), it) for it in enriched if it.get("media_id") not in used_mids),
+                key=lambda x: x[0],
+                reverse=True,
+            )
+            if scored and scored[0][0] >= 0.45:
+                assigned[aid] = scored[0][1]
+                used_mids.add(str(scored[0][1]["media_id"]))
+
+    # Match scenes via explicit 'scene N' label first
+    scene_by_key = {f"opening-{sc['scene']:03}": sc for sc in plan.get("scenes", [])}
+    scene_keys = [k for k in wanted_keys if k in scene_by_key]
+    for skey in list(scene_keys):
+        sc_num = scene_by_key[skey]["scene"]
+        for it in enriched:
+            imid = str(it.get("media_id") or "")
+            if not imid or imid in used_mids:
+                continue
+            sm = _SCENE_NAME_RE.search(str(it.get("label") or ""))
+            if sm and int(sm.group(1)) == sc_num:
+                assigned[skey] = it
+                used_mids.add(imid)
+                break
+
+    # Global best-score matching between Flow Agent chat alt prompts and remaining missing scenes
+    rem_scenes = [k for k in scene_keys if k not in assigned]
+    rem_tiles = [
+        it for it in enriched
+        if it.get("media_id") not in used_mids
+        and "character reference sheet" not in (it.get("prompt_alt") or "").lower()
+        and "neutral grey studio background" not in (it.get("prompt_alt") or "").lower()
+    ]
+    pairs: list[tuple[float, str, dict]] = []
+    for skey in rem_scenes:
+        sc = scene_by_key[skey]
+        cands = [
+            str((compiled_imgs.get(skey) or {}).get("prompt") or ""),
+            str(sc.get("still_image_prompt") or ""),
+            str(sc.get("image_prompt") or ""),
+            str(sc.get("opening") or ""),
+        ]
+        for it in rem_tiles:
+            score = _prompt_match_score(it.get("prompt_alt", ""), cands)
+            if score >= 0.38:
+                pairs.append((score, skey, it))
+    pairs.sort(key=lambda row: row[0], reverse=True)
+    for _, skey, it in pairs:
+        imid = str(it.get("media_id") or "")
+        if skey in assigned or imid in used_mids:
+            continue
+        assigned[skey] = it
+        used_mids.add(imid)
+
+    # Chronological fallback (grid is newest-first -> oldest-to-newest tail) for any remaining un-tagged scene tiles
+    still_rem_scenes = sorted(k for k in scene_keys if k not in assigned)
+    still_rem_tiles = [it for it in reversed(rem_tiles) if it.get("media_id") not in used_mids]
+    for skey, it in zip(still_rem_scenes, still_rem_tiles):
+        assigned[skey] = it
+        used_mids.add(str(it.get("media_id") or ""))
+
+    return assigned
+
+
+def _download_matched_agent_assets_directly(
+    page,
+    dest_dir: Path,
+    matched_media: dict[str, dict],
+) -> dict[str, Path]:
+    """Download each matched Flow tile directly via authenticated in-browser fetch(=s0) or tile menu fallback."""
+    if not matched_media or not hasattr(page, "on"):
+        return {}
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    saved: dict[str, Path] = {}
+
+    for key, it in matched_media.items():
+        mid = str(it.get("media_id") or "").strip()
+        src_key = str(it.get("src_key") or "").strip()
+        src_raw = str(it.get("src") or "").strip()
+        dest = dest_dir / f"{key}.png"
+        urls = []
+        if src_key:
+            urls.append(src_key + "=s0")
+        if src_raw and src_raw not in urls:
+            urls.append(src_raw)
+
+        got_file = False
+        for fetch_url in urls:
+            try:
+                res = page.evaluate(
+                    """async (u) => {
+                        try {
+                            const r = await fetch(u, {credentials: 'include'});
+                            if (!r.ok) return {ok: false, status: r.status};
+                            const buf = await r.arrayBuffer();
+                            const arr = new Uint8Array(buf);
+                            let bin = '';
+                            for (let i = 0; i < arr.length; i += 8192) {
+                                bin += String.fromCharCode(...arr.subarray(i, i + 8192));
+                            }
+                            return {ok: true, b64: btoa(bin), ct: r.headers.get('content-type') || ''};
+                        } catch (e) {
+                            return {ok: false, err: String(e)};
+                        }
+                    }""",
+                    fetch_url,
+                )
+                if isinstance(res, dict) and res.get("ok") and res.get("b64"):
+                    ct = str(res.get("ct") or "").lower()
+                    ext = ".jpg" if "jpeg" in ct else (".webp" if "webp" in ct else ".png")
+                    out_p = dest_dir / f"{key}{ext}"
+                    out_p.write_bytes(base64.b64decode(res["b64"]))
+                    validate_image_download(out_p)
+                    saved[key] = out_p
+                    got_file = True
+                    break
+            except Exception:
+                continue
+
+        if not got_file and mid:
+            try:
+                tile = page.locator(f'FLOW-GRID-TILE-CONTAINER:has(img[data-media-id="{mid}"])').first
+                if tile.count() == 0:
+                    _collect_all_grid_media(page, max_steps=20)
+                    tile.scroll_into_view_if_needed(timeout=4000)
+                tile.hover(timeout=4000)
+                page.wait_for_timeout(200)
+                tile.locator(", ".join(selectors.FLOW["more_options"])).first.click(force=True, timeout=5000)
+                page.wait_for_timeout(300)
+                dl_item = page.locator("[role='menuitem']:has-text('Download')").first
+                if dl_item.count() > 0 and dl_item.is_visible():
+                    dl_item.hover()
+                    page.wait_for_timeout(300)
+                    with page.expect_download(timeout=20000) as dinfo:
+                        orig = page.locator(", ".join(selectors.FLOW["download_1k_original"])).first
+                        if orig.count() > 0 and orig.is_visible():
+                            orig.click(timeout=5000)
+                        else:
+                            dl_item.click(timeout=5000)
+                    dinfo.value.save_as(str(dest))
+                    validate_image_download(dest)
+                    saved[key] = dest
+            except Exception:
+                try:
+                    page.keyboard.press("Escape")
+                except Exception:
+                    pass
+    return saved
+
+
+def _should_fallback_to_standard_flow(err: Exception, *, generated_any_agent_media: bool = False) -> bool:
+    """Return True when Flow Agent UI setup failed before generating media rather than auth/CAPTCHA/ZIP."""
+    if generated_any_agent_media:
+        return False
     msg = str(err or "").lower()
     if any(
         tok in msg
@@ -846,10 +1337,110 @@ def _should_fallback_to_standard_flow(err: Exception) -> bool:
             "stopped",
             "cancelled",
             "could not open google flow project",
+            "flow project zip",
+            "missing scene image",
         )
     ):
         return False
     return True
+
+
+def _export_and_import_agent_assets(
+    page,
+    active_dl_dir: Path,
+    path: Path,
+    plan: dict,
+    state: dict,
+    compiled: dict,
+    project_id: str,
+    flow_url: str,
+    char_media_map: dict[str, str],
+    bg_media_map: dict[str, str],
+    *,
+    target_scene_nums: list[int],
+    include_refs: bool = True,
+) -> str:
+    """Try Flow project ZIP export and transparently fall back to direct high-res tile download for missing assets."""
+    current_hash = c.plan_hash(plan)
+    zip_err: Exception | None = None
+    export_label = ""
+    mapped: dict[str, Path] = {}
+    extract_dir = path.parent / "assets" / f"flow-export-{uuid.uuid4().hex[:6]}"
+
+    try:
+        zip_path = _click_download_project_zip(page, active_dl_dir, timeout_seconds=180)
+        export_label = zip_path.name
+        mapped = _extract_and_map_zip(
+            zip_path,
+            extract_dir,
+            plan,
+            target_scenes=target_scene_nums,
+        )
+        _import_agent_assets(
+            path,
+            plan,
+            state,
+            compiled,
+            mapped,
+            project_id,
+            flow_url,
+            char_media_map,
+            bg_media_map,
+            inspection_basis="Flow Agent project export ZIP",
+        )
+    except Exception as exc:
+        zip_err = exc
+
+    wanted_keys: list[str] = []
+    assets_now = state.get("assets") or {}
+    if include_refs:
+        for ch in plan.get("characters", []):
+            cid = ch["id"]
+            if (assets_now.get(cid) or {}).get("plan_sha256") != current_hash or not (assets_now.get(cid) or {}).get("file"):
+                wanted_keys.append(cid)
+        for bg in plan.get("backgrounds", []):
+            bid = bg["id"]
+            if (assets_now.get(bid) or {}).get("plan_sha256") != current_hash or not (assets_now.get(bid) or {}).get("file"):
+                wanted_keys.append(bid)
+    for n in target_scene_nums:
+        skey = f"opening-{n:03}"
+        if (assets_now.get(skey) or {}).get("plan_sha256") != current_hash:
+            wanted_keys.append(skey)
+
+    direct_saved: dict[str, Path] = {}
+    if wanted_keys and hasattr(page, "on"):
+        grid_media = _collect_all_grid_media(page)
+        chat_imgs = _collect_agent_chat_images(page)
+        matched = _match_agent_media_items(
+            plan,
+            compiled,
+            grid_media,
+            chat_imgs,
+            char_media_map=char_media_map,
+            bg_media_map=bg_media_map,
+            wanted_keys=wanted_keys,
+        )
+        if matched:
+            direct_dir = path.parent / "assets" / f"flow-direct-{uuid.uuid4().hex[:6]}"
+            direct_saved = _download_matched_agent_assets_directly(page, direct_dir, matched)
+            if direct_saved:
+                export_label = export_label or direct_dir.name
+                _import_agent_assets(
+                    path,
+                    plan,
+                    state,
+                    compiled,
+                    direct_saved,
+                    project_id,
+                    flow_url,
+                    char_media_map,
+                    bg_media_map,
+                    inspection_basis="Flow Agent direct tile download",
+                )
+
+    if zip_err is not None and not direct_saved:
+        raise zip_err
+    return export_label or "flow-export"
 
 
 def run_flow_agent(
@@ -899,6 +1490,13 @@ def run_flow_agent(
 
         char_media_map: dict[str, str] = dict(context_data.get("flow_agent_char_media") or {})
         bg_media_map: dict[str, str] = dict(context_data.get("flow_agent_bg_media") or {})
+        generated_any_agent_media = bool(
+            char_media_map
+            or bg_media_map
+            or context_data.get("flow_agent_chars_done")
+            or context_data.get("flow_agent_bgs_done")
+            or context_data.get("flow_agent_done_scenes")
+        )
         if missing_openings or not chars_ready or not bgs_ready:
             progress.update("Generating your images...")
             try:
@@ -911,10 +1509,12 @@ def run_flow_agent(
                         context_data,
                         state=state,
                         timeout_ms=max(300000, timeout_seconds * 1000),
+                        ensure_standard_mode=False,
                     )
                     project_id = context_data["project_id"]
                     flow_url = context_data["flow_project_url"]
                     _open_flow_agent_side_panel(page)
+                    _ensure_agent_settings(page)
 
                     # Go #1a: Generate & tag all @CHAR reference sheets
                     if chars and not chars_ready and not context_data.get("flow_agent_chars_done"):
@@ -927,6 +1527,7 @@ def run_flow_agent(
                             timeout_seconds=timeout_seconds,
                             poll_seconds=poll_seconds,
                         )
+                        generated_any_agent_media = True
                         char_media_map = _tag_agent_tiles(page, chars, char_media, is_bg=False)
                         context_data["flow_agent_chars_done"] = True
                         if char_media_map:
@@ -944,6 +1545,7 @@ def run_flow_agent(
                             timeout_seconds=timeout_seconds,
                             poll_seconds=poll_seconds,
                         )
+                        generated_any_agent_media = True
                         bg_media_map = _tag_agent_tiles(page, bgs, bg_media, is_bg=True)
                         context_data["flow_agent_bgs_done"] = True
                         if bg_media_map:
@@ -979,30 +1581,26 @@ def run_flow_agent(
                                 timeout_seconds=(max(timeout_seconds, len(chunk) * 45) if poll_seconds >= 0.2 else timeout_seconds),
                                 poll_seconds=poll_seconds,
                             )
+                            generated_any_agent_media = True
                             done_scene_nums.update(sc["scene"] for sc in chunk)
                             context_data["flow_agent_done_scenes"] = sorted(done_scene_nums)
                             store.save(ctx_file, context_data)
                         context_data["flow_agent_scenes_plan_sha"] = current_hash
                         store.save(ctx_file, context_data)
 
-                    zip_path = _click_download_project_zip(page, active_dl_dir, timeout_seconds=180)
-                    extract_dir = path.parent / "assets" / f"flow-export-{uuid.uuid4().hex[:6]}"
-                    mapped = _extract_and_map_zip(
-                        zip_path,
-                        extract_dir,
-                        plan,
-                        target_scenes=[sc["scene"] for sc in target_scenes],
-                    )
-                    _import_agent_assets(
+                    export_name = _export_and_import_agent_assets(
+                        page,
+                        active_dl_dir,
                         path,
                         plan,
                         state,
                         compiled,
-                        mapped,
                         project_id,
                         flow_url,
                         char_media_map,
                         bg_media_map,
+                        target_scene_nums=[sc["scene"] for sc in target_scenes],
+                        include_refs=True,
                     )
                     missing_after = [
                         sc["scene"]
@@ -1030,24 +1628,19 @@ def run_flow_agent(
                                 timeout_seconds=(max(timeout_seconds, len(rec_chunk) * 45) if poll_seconds >= 0.2 else timeout_seconds),
                                 poll_seconds=poll_seconds,
                             )
-                        zip_path2 = _click_download_project_zip(page, active_dl_dir, timeout_seconds=180)
-                        extract_dir2 = path.parent / "assets" / f"flow-export-{uuid.uuid4().hex[:6]}"
-                        mapped2 = _extract_and_map_zip(
-                            zip_path2,
-                            extract_dir2,
-                            plan,
-                            target_scenes=missing_after,
-                        )
-                        _import_agent_assets(
+                        export_name = _export_and_import_agent_assets(
+                            page,
+                            active_dl_dir,
                             path,
                             plan,
                             state,
                             compiled,
-                            mapped2,
                             project_id,
                             flow_url,
                             char_media_map,
                             bg_media_map,
+                            target_scene_nums=missing_after,
+                            include_refs=False,
                         )
                         missing_after = [
                             sc["scene"]
@@ -1056,7 +1649,7 @@ def run_flow_agent(
                         ]
                     c.need(
                         not missing_after,
-                        f"Downloaded Flow project ZIP {zip_path.name} is missing scene image(s): {missing_after}",
+                        f"Flow Agent export {export_name} is missing scene image(s): {missing_after}",
                     )
 
                     # Post-generation consistency audit: regenerate ONLY scenes whose background or cast drifted
@@ -1107,24 +1700,19 @@ def run_flow_agent(
                                     timeout_seconds=(max(timeout_seconds, len(rep_chunk) * 45) if poll_seconds >= 0.2 else timeout_seconds),
                                     poll_seconds=poll_seconds,
                                 )
-                            zip_rep = _click_download_project_zip(page, active_dl_dir, timeout_seconds=180)
-                            extract_rep = path.parent / "assets" / f"flow-export-{uuid.uuid4().hex[:6]}"
-                            mapped_rep = _extract_and_map_zip(
-                                zip_rep,
-                                extract_rep,
-                                plan,
-                                target_scenes=bad_nums,
-                            )
-                            _import_agent_assets(
+                            export_rep = _export_and_import_agent_assets(
+                                page,
+                                active_dl_dir,
                                 path,
                                 plan,
                                 state,
                                 compiled,
-                                mapped_rep,
                                 project_id,
                                 flow_url,
                                 char_media_map,
                                 bg_media_map,
+                                target_scene_nums=bad_nums,
+                                include_refs=False,
                             )
                             for bk in bad_keys:
                                 prov = ((state.get("assets") or {}).get(bk) or {}).get("provenance")
@@ -1138,10 +1726,12 @@ def run_flow_agent(
                             ]
                             c.need(
                                 not still_missing_rep,
-                                f"Consistency repair export {zip_rep.name} is missing scene image(s): {still_missing_rep}",
+                                f"Consistency repair export {export_rep} is missing scene image(s): {still_missing_rep}",
                             )
             except Exception as agent_exc:
-                if fallback_to_standard and _should_fallback_to_standard_flow(agent_exc):
+                if fallback_to_standard and _should_fallback_to_standard_flow(
+                    agent_exc, generated_any_agent_media=generated_any_agent_media
+                ):
                     fallback_reason = agent_exc
                     print(
                         f"[Flow Agent] {agent_exc}; automatically falling back to standard Google Flow generator...",

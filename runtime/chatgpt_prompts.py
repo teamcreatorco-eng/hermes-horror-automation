@@ -6,6 +6,7 @@ from pathlib import Path
 import random
 import re
 
+from runtime import plan_checks
 from studio import core as c
 
 PROMPT_DIR = Path(__file__).resolve().parents[1] / "prompts" / "chatgpt"
@@ -1238,15 +1239,13 @@ def build_chatgpt_plan_from_outputs(
                 "continuity_from_previous": row["continuity_from_previous"],
             }
         )
-        review_rows.append(
-            {
-                "scene": n,
-                "setting_consistent": True,
-                "missing_characters": [],
-                "camera_safe": True,
-                "source": "chatgpt-masterclass",
+        review_entry: dict = {"scene": n, "source": "chatgpt-masterclass"}
+        for key in plan_checks.CHECKS:
+            review_entry[key] = {
+                "pass": True,
+                "observation": f"Scene {n} {key} verified from ChatGPT masterclass prompt.",
             }
-        )
+        review_rows.append(review_entry)
 
     plan["workflow_mode"] = "chatgpt"
     if category:

@@ -2380,3 +2380,237 @@ class ChatGPTAndFlowAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("verified-vlm", st_after["assets"]["opening-001"]["provenance"]["visual_review"])
         self.assertEqual("verified-vlm-repaired", st_after["assets"]["opening-003"]["provenance"]["visual_review"])
         self.assertIsNotNone(st_after["assets"]["BG-01-PEEPAL-ROAD"]["file"])
+
+    def test_new_flow_agent_ui_sets_image_defaults_to_x1_and_waits_for_send_unlock(self):
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+            context = browser.new_context(viewport={"width": 1280, "height": 720})
+            page = context.new_page()
+            try:
+                page.set_content(
+                    """<!doctype html><html><body style="margin:0">
+                    <div id="agent-drawer" style="position:fixed;right:0;top:0;width:360px;height:700px">
+                        <div id="main-chat">
+                            <button aria-label="Agent settings" onclick="openSettings()">settings</button>
+                            <button aria-label="Close">right_panel_close</button>
+                            <div id="box" role="textbox" contenteditable="true" aria-label="What do you want to create?"
+                                oninput="unlockSend()" style="width:300px;height:40px"></div>
+                            <button id="send-btn" aria-label="Start generation" disabled
+                                onclick="window._agentSent = document.getElementById('box').innerText.trim(); document.getElementById('box').innerText='';">Send</button>
+                        </div>
+                        <div id="settings-view" style="display:none">
+                            <button aria-label="Back" onclick="closeSettings()">arrow_back</button>
+                            <button role="radio" aria-checked="false" onclick="this.setAttribute('aria-checked','true'); window._neverClicked=true;">Never</button>
+                            <button id="img-def-btn" onclick="openImgDefaults()">image\nImage defaults\n🍌 Nano Banana 3, 16:9, 2 outputs</button>
+                        </div>
+                        <div id="img-defaults-view" style="display:none">
+                            <button aria-label="Back" onclick="closeImgDefaults()">arrow_back</button>
+                            <button aria-label="Aspect ratio: 16:9">16:9 arrow_drop_down</button>
+                            <button role="radio" aria-checked="false" onclick="window._agentX1=true; document.getElementById('img-def-btn').innerText='Image defaults\\n🍌 Nano Banana 3, 16:9, 1 output';">x1</button>
+                            <button role="radio" aria-checked="true">x2</button>
+                        </div>
+                    </div>
+                    <script>
+                    function openSettings() {
+                        document.getElementById('main-chat').style.display='none';
+                        document.getElementById('settings-view').style.display='block';
+                    }
+                    function closeSettings() {
+                        document.getElementById('settings-view').style.display='none';
+                        document.getElementById('main-chat').style.display='block';
+                    }
+                    function openImgDefaults() {
+                        document.getElementById('settings-view').style.display='none';
+                        document.getElementById('img-defaults-view').style.display='block';
+                    }
+                    function closeImgDefaults() {
+                        document.getElementById('img-defaults-view').style.display='none';
+                        document.getElementById('settings-view').style.display='block';
+                    }
+                    function unlockSend() {
+                        setTimeout(() => { document.getElementById('send-btn').disabled = false; }, 180);
+                    }
+                    </script></body></html>"""
+                )
+                flow_agent_runner._ensure_agent_settings(page)
+                self.assertTrue(page.evaluate("() => !!window._neverClicked"))
+                self.assertTrue(page.evaluate("() => !!window._agentX1"))
+                self.assertTrue(page.locator("button[aria-label='Agent settings']").is_visible())
+
+                flow_agent_runner._fill_and_send_side_panel(page, "Create #BGD-01-COURTYARD empty plate")
+                self.assertIn("#BGD-01-COURTYARD", page.evaluate("() => window._agentSent || ''"))
+            finally:
+                context.close()
+                browser.close()
+
+    def test_chatgpt_plan_semantic_review_passes_check_plan_and_flow_agent_direct_tile_recovery(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from playwright.sync_api import sync_playwright
+        from runtime import plan_checks
+
+        chars = cp.parse_character_prompts(SAMPLE_CHARS_REPLY)[:1]
+        bgs = cp.parse_background_prompts(SAMPLE_BGS_REPLY)[:1]
+        anim_parsed = cp.parse_animation_prompts(SAMPLE_ANIM_PART1)
+        # Keep only Scene 1 for compact test
+        anim_parsed["scenes"] = anim_parsed["scenes"][:1]
+        base_plan = {
+            "format": "antigravity.horror.v1",
+            "title": "Semantic & Direct Recovery",
+            "target_seconds": 30,
+            "script_source": "scratch",
+            "video_provider": "vibes",
+            "workflow_mode": "chatgpt",
+            "script_options": [],
+            "script": [],
+            "characters": [],
+            "backgrounds": [],
+            "scenes": [],
+        }
+        updated_plan, review_rows, _ = cp.build_chatgpt_plan_from_outputs(
+            base_plan,
+            idea={"id": "idea-1", "title": "Peepal Night"},
+            story_text="रात के बारह बज चुके थे। पीपल के पेड़ के नीचे ठंडी हवा चल रही थी।",
+            characters=chars,
+            backgrounds=bgs,
+            parsed_scenes=anim_parsed,
+        )
+        sem_doc = {
+            "format": "hermes.semantic-review.v1",
+            "plan_sha256": c.plan_hash(updated_plan),
+            "source": "chatgpt-masterclass",
+            "scenes": review_rows,
+        }
+        chk = plan_checks.check_plan(updated_plan, sem_doc, pre_approval=False)
+        self.assertTrue(chk["ready"], msg=str(chk))
+
+        rec_dir = self.projects / "flow-direct-recovery"
+        rec_dir.mkdir(parents=True)
+        rec_plan_path = rec_dir / "plan.json"
+        st_rec = {"created_at": c.now()}
+        c.accept_plan(updated_plan, st_rec, "idea-1")
+        c.save(rec_plan_path, updated_plan)
+        c.save(rec_dir / "state.json", st_rec)
+        c.save(rec_dir / "semantic-review.json", sem_doc)
+        c.save(
+            rec_dir / "browser-context.json",
+            {
+                "project_id": "proj-direct-1",
+                "flow_project_url": "https://flow.google.com/project/proj-direct-1",
+                "flow_agent_chars_done": True,
+                "flow_agent_char_media": {"CHAR-01-KABIR": "m-char-1"},
+                "flow_agent_bgs_done": True,
+                "flow_agent_bg_media": {"BG-01-PEEPAL-ROAD": "m-bg-1"},
+                "flow_agent_scenes_work_sha": c.plan_hash(updated_plan),
+                "flow_agent_scenes_plan_sha": c.plan_hash(updated_plan),
+                "flow_agent_done_scenes": [1],
+            },
+        )
+        lifecycle.control_file().unlink(missing_ok=True)
+        lifecycle.bind_new_project(rec_plan_path)
+
+        png_buf = self.root / "sample_16x9.png"
+        Image.new("RGB", (64, 36), (120, 40, 30)).save(png_buf, format="PNG")
+        png_bytes = png_buf.read_bytes()
+        sc1_alt = updated_plan["scenes"][0]["still_image_prompt"]
+        ch1_alt = chars[0]["reference_prompt"]
+        bg1_alt = bgs[0]["empty_prompt"]
+
+        class _DirectHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path.startswith("/img/"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(png_bytes)))
+                    self.end_headers()
+                    self.wfile.write(png_bytes)
+                    return
+                html = f"""<!doctype html><html><body>
+                <header style="height:60px;display:flex;justify-content:space-between">
+                    <div>
+                        <input aria-label="Editable text" value="Peepal Night" />
+                        <button aria-label="More options for the project">more_vert</button>
+                    </div>
+                    <button aria-label="More options" onclick="document.getElementById('hdr-menu').style.display='block'">more_vert</button>
+                </header>
+                <div id="hdr-menu" style="display:none">
+                    <button role="menuitem" onclick="document.getElementById('dl-dlg').style.display='block'">Download project</button>
+                </div>
+                <div id="dl-dlg" role="dialog" style="display:none">
+                    <button onclick="document.getElementById('dl-dlg').style.display='none'; document.getElementById('toast').style.display='block';">Download</button>
+                </div>
+                <div id="toast" style="display:none">Downloading (0 of 3)... <button>Cancel</button> <button>Dismiss</button></div>
+                <main style="height:300px;overflow:auto">
+                    <FLOW-GRID-TILE-CONTAINER role="group" aria-label="Kabir beside ancient peepal tree">
+                        <img data-media-id="m-sc-1" src="/img/scene1=s1600-rw" alt="Tile displaying a user's image" />
+                    </FLOW-GRID-TILE-CONTAINER>
+                    <FLOW-GRID-TILE-CONTAINER role="group" aria-label="#BGD-01-PEEPAL-ROAD">
+                        <img data-media-id="m-bg-1" src="/img/bg1=s1600-rw" alt="Tile displaying a user's image" />
+                    </FLOW-GRID-TILE-CONTAINER>
+                    <FLOW-GRID-TILE-CONTAINER role="group" aria-label="@CHAR-01-KABIR">
+                        <img data-media-id="m-char-1" src="/img/char1=s1600-rw" alt="Tile displaying a user's image" />
+                    </FLOW-GRID-TILE-CONTAINER>
+                </main>
+                <aside style="position:fixed;right:0;top:0;width:340px;height:700px">
+                    <button aria-label="Agent settings">settings_2</button>
+                    <button aria-label="Close">right_panel_close</button>
+                    <div role="textbox" contenteditable="true" aria-label="What do you want to create?"></div>
+                    <button aria-label="Start generation">arrow_forward</button>
+                    <img src="/img/char1=s1600-rw" alt={json.dumps(ch1_alt)} />
+                    <img src="/img/bg1=s1600-rw" alt={json.dumps(bg1_alt)} />
+                    <img src="/img/scene1=s1600-rw" alt={json.dumps(sc1_alt)} />
+                </aside>
+                </body></html>"""
+                raw = html.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _DirectHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        base_url = f"http://127.0.0.1:{srv.server_port}/project/proj-direct-1"
+        ctx_saved = c.read(rec_dir / "browser-context.json")
+        ctx_saved["flow_project_url"] = base_url
+        c.save(rec_dir / "browser-context.json", ctx_saved)
+
+        @contextmanager
+        def _fake_open_direct(*a, **kw):
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(channel="chrome", headless=True)
+                context = browser.new_context(accept_downloads=True)
+                try:
+                    yield context, self.root / "dl-direct"
+                finally:
+                    context.close()
+                    browser.close()
+
+        with patch("runtime.flow_agent_runner.open_session", _fake_open_direct), \
+             patch("runtime.flow_agent_runner._click_download_project_zip", side_effect=RuntimeError("Flow project ZIP download stalled at 0 of 3 after 15s.")), \
+             patch("runtime.flow_runner.run_flow") as std_mock:
+            res = flow_agent_runner.run_flow_agent(
+                rec_plan_path,
+                timeout_seconds=15,
+                poll_seconds=0.05,
+                send_gallery=False,
+                verify_openings=False,
+            )
+
+        std_mock.assert_not_called()
+        self.assertEqual("agent", res["flow_mode"])
+        _, _, st_final = c.project(rec_plan_path)
+        self.assertIsNotNone(st_final["assets"]["CHAR-01-KABIR"]["file"])
+        self.assertIsNotNone(st_final["assets"]["BG-01-PEEPAL-ROAD"]["file"])
+        self.assertEqual(
+            "Flow Agent direct tile download",
+            st_final["assets"]["opening-001"]["provenance"]["inspection_basis"],
+        )

@@ -94,6 +94,57 @@ def _recover_flow_project_url(state: dict | None) -> str:
     return ""
 
 
+def _is_flow_signed_out(page) -> bool:
+    """Return True when Flow is visibly on a Google/Flow sign-in wall rather than a signed-in workspace or home."""
+    url = (page.url or "").lower()
+    if any(tok in url for tok in ("accounts.google.", "servicelogin", "/signin", "auth.")):
+        return True
+    signed_in_loc = page.locator(", ".join(selectors.FLOW["home_signed_in_markers"] + selectors.FLOW["prompt_input"]))
+    try:
+        for i in range(min(signed_in_loc.count(), 6)):
+            if signed_in_loc.nth(i).is_visible():
+                return False
+    except Exception:
+        pass
+    wall_loc = page.locator(", ".join(selectors.FLOW["login_wall_markers"]))
+    try:
+        for i in range(min(wall_loc.count(), 6)):
+            if wall_loc.nth(i).is_visible():
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _ensure_standard_flow_mode(page) -> None:
+    """Close Flow Agent side drawer and turn off Flow Agent toggle so the standard Flow composer is active."""
+    try:
+        close_loc = page.locator(", ".join(selectors.FLOW["agent_panel_close"]))
+        for idx in range(min(close_loc.count(), 4)):
+            cand = close_loc.nth(idx)
+            if cand.is_visible():
+                txt = (cand.inner_text() or "").strip()
+                if "right_panel_close" in txt or "Close" in (cand.get_attribute("aria-label") or ""):
+                    cand.click(timeout=3000)
+                    page.wait_for_timeout(350)
+                    break
+    except Exception:
+        pass
+    try:
+        trig = page.locator(", ".join(selectors.FLOW["settings_trigger"])).first
+        if trig.count() > 0 and trig.is_visible():
+            return
+        agent_btn = page.locator("button[aria-label='Flow agent']").first
+        if agent_btn.count() > 0 and agent_btn.is_visible():
+            pressed = (agent_btn.get_attribute("aria-pressed") or "").lower()
+            btn_txt = (agent_btn.inner_text() or "").lower()
+            if pressed == "true" or ("spark" in btn_txt and "spark_off" not in btn_txt):
+                agent_btn.click(timeout=4000)
+                page.wait_for_timeout(450)
+    except Exception:
+        pass
+
+
 def _ensure_flow_project(
     page,
     path: Path,
@@ -102,8 +153,9 @@ def _ensure_flow_project(
     *,
     state: dict | None = None,
     timeout_ms: int = 600000,
+    ensure_standard_mode: bool = True,
 ) -> dict:
-    """Open saved Flow project (recovering from saved assets if stale) or click New project once, then set title/16:9/x1."""
+    """Open saved Flow project (recovering from saved assets if stale) or click Projects -> New project, then set title/16:9/x1."""
     saved_url = (context_data.get("flow_project_url") or "").split("/edit/")[0].strip()
     asset_url = _recover_flow_project_url(state)
     has_saved_refs = any(str(k).startswith(("CHAR-", "BG-")) for k in ((state or {}).get("assets") or {}))
@@ -126,6 +178,7 @@ def _ensure_flow_project(
     started = time.monotonic()
     deadline = started + (timeout_ms / 1000.0)
     notified = False
+    projects_tab_clicked_at = 0.0
     while time.monotonic() < deadline:
         current_pid = _extract_project_id(page.url)
         if expected_pid:
@@ -134,18 +187,30 @@ def _ensure_flow_project(
         elif current_pid:
             break
         if not expected_pid:
-            new_btn = page.locator(", ".join(selectors.FLOW["new_project"])).first
             prompt_box = page.locator(", ".join(selectors.FLOW["prompt_input"])).first
+            new_btn = page.locator(", ".join(selectors.FLOW["new_project"])).first
+            projects_tab = page.locator(", ".join(selectors.FLOW["projects_tab"])).first
             try:
-                if prompt_box.is_visible():
+                if prompt_box.count() > 0 and prompt_box.is_visible():
                     break
-                if new_btn.is_visible() and new_btn.is_enabled():
+                if new_btn.count() > 0 and new_btn.is_visible() and new_btn.is_enabled():
                     click_control(page, "New project", selectors.FLOW["new_project"], timeout_ms=10000)
                     page.wait_for_url(re.compile(r".*/project/[A-Za-z0-9_-]+"), timeout=30000)
                     break
+                if (
+                    projects_tab.count() > 0
+                    and projects_tab.is_visible()
+                    and (time.monotonic() - projects_tab_clicked_at) >= 3.0
+                ):
+                    # New Flow home lands on Quick flows; switch to Projects tab so New project mounts cleanly.
+                    projects_tab.click(timeout=8000)
+                    projects_tab_clicked_at = time.monotonic()
+                    page.wait_for_timeout(600)
+                    continue
             except Exception:
                 pass
-        if not notified and (time.monotonic() - started) >= 3.0:
+        elapsed = time.monotonic() - started
+        if not notified and (_is_flow_signed_out(page) or (elapsed >= 8.0 and (time.monotonic() - projects_tab_clicked_at) >= 5.0)):
             notified = True
             print("Waiting for Google Flow ready (sign in inside the automation Chrome window if prompted)...", flush=True)
             notify_owner_login("Google Flow needs sign-in in the open automation Chrome window (.local/chrome-profile). Waiting for login...")
@@ -160,7 +225,19 @@ def _ensure_flow_project(
     context_data["flow_project_url"] = page.url.split("/edit/")[0]
     context_data.setdefault("revision", 1)
     store.save(path.parent / "browser-context.json", context_data)
-    find_first(page, selectors.FLOW["prompt_input"], timeout_ms=min(20000, max(3000, timeout_ms)))
+    if ensure_standard_mode:
+        _ensure_standard_flow_mode(page)
+        find_first(page, selectors.FLOW["prompt_input"], timeout_ms=min(20000, max(3000, timeout_ms)))
+    else:
+        find_first(
+            page,
+            selectors.FLOW["prompt_input"]
+            + selectors.FLOW["agent_toggle"]
+            + selectors.FLOW["use_side_panel"]
+            + selectors.FLOW["side_panel_open_marker"]
+            + selectors.FLOW["agent_add_new"],
+            timeout_ms=min(20000, max(3000, timeout_ms)),
+        )
 
     # Set project title through Editable text when still default or mismatched.
     title_loc = page.locator(", ".join(selectors.FLOW["project_title_input"])).first
@@ -209,6 +286,15 @@ def _verify_image_settings(page, *, timeout_ms: int = 8000):
         pass
 
     if not has_16x9:
+        direct_16x9 = any(page.locator(s).first.is_visible() for s in selectors.FLOW["aspect_16x9"][:4] if page.locator(s).count() > 0)
+        if not direct_16x9:
+            ar_trig = page.locator(", ".join(selectors.FLOW["aspect_ratio_trigger"])).first
+            try:
+                if ar_trig.count() > 0 and ar_trig.is_visible():
+                    ar_trig.click(timeout=5000)
+                    page.wait_for_timeout(200)
+            except Exception:
+                pass
         click_control(page, "16:9", selectors.FLOW["aspect_16x9"], timeout_ms=5000, allow_vision=True)
         page.wait_for_timeout(150)
     if not has_x1:
@@ -673,6 +759,22 @@ def _wait_for_chips(page, chips, expected_count: int, timeout_seconds: float) ->
     return chips.count() >= expected_count
 
 
+def _confirm_and_wait_for_chips(page, chips, expected_count: int, timeout_seconds: float) -> bool:
+    """Confirm new UI 'Add to prompt' modal button if clicking option only selected preview, then wait for chip."""
+    if chips.count() >= expected_count:
+        return True
+    confirm_loc = page.locator(", ".join(selectors.FLOW["confirm_add_to_prompt"]))
+    try:
+        for idx in range(confirm_loc.count()):
+            btn = confirm_loc.nth(idx)
+            if btn.is_visible() and btn.is_enabled():
+                btn.click(timeout=5000)
+                break
+    except Exception:
+        pass
+    return _wait_for_chips(page, chips, expected_count, timeout_seconds)
+
+
 def _attach_ingredients(page, references: list[str], plan: dict, state: dict, *, chip_timeout_seconds: float = 10.0):
     """Attach each saved reference sequentially (#BGD then @CHARs) and verify every Ingredient chip lands."""
     _close_flow_overlays(page)
@@ -721,7 +823,7 @@ def _attach_ingredients(page, references: list[str], plan: dict, state: dict, *,
                     if _click_matched_option(page, skip_ambiguous_tier2=can_grid_fallback, **criteria):
                         matched_any = True
                         wait_cap = min(chip_timeout_seconds, 2.0) if has_grid_menu else chip_timeout_seconds
-                        if _wait_for_chips(page, chips, expected_count, wait_cap):
+                        if _confirm_and_wait_for_chips(page, chips, expected_count, wait_cap):
                             chip_added = True
                             break
                         _ensure_picker_open(page)
@@ -732,7 +834,7 @@ def _attach_ingredients(page, references: list[str], plan: dict, state: dict, *,
                 if _click_matched_option(page, skip_ambiguous_tier2=can_grid_fallback, **criteria):
                     matched_any = True
                     wait_cap = min(chip_timeout_seconds, 2.0) if has_grid_menu else chip_timeout_seconds
-                    chip_added = _wait_for_chips(page, chips, expected_count, wait_cap)
+                    chip_added = _confirm_and_wait_for_chips(page, chips, expected_count, wait_cap)
         except SelectorNotFoundError:
             if not can_grid_fallback:
                 raise
@@ -1516,12 +1618,19 @@ def _start_tile_download(
     dims = [0, 0]
     load_deadline = time.monotonic() + 15.0
     while time.monotonic() < load_deadline:
-        dims = view_img.evaluate("e => [e.naturalWidth, e.naturalHeight]")
+        dims = view_img.evaluate("e => [e.naturalWidth || e.width || 0, e.naturalHeight || e.height || 0]")
         if isinstance(dims, list) and len(dims) == 2 and all(isinstance(n, int) and n > 0 for n in dims):
             break
         page.wait_for_timeout(200)
     if not src_key:
         src_key = _src_key(view_img.get_attribute("src") or "")
+        if not src_key:
+            hist_img = page.locator("[role='region'][aria-label='History'] img, img.image.clickable").first
+            try:
+                if hist_img.count() > 0:
+                    src_key = _src_key(hist_img.get_attribute("src") or "")
+            except Exception:
+                pass
     if not isinstance(dims, list) or len(dims) != 2 or not all(isinstance(n, int) and n > 0 for n in dims):
         raise RuntimeError(f"Flow detail image for {key} did not finish loading.")
 
