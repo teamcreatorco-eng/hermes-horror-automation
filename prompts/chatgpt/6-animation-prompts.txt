@@ -5,7 +5,7 @@ Use ONLY my uploaded asset tags (#BGD-XX-NAME, @CHAR-XX-NAME) from the previous 
 Keep each scene DIRECT, SIMPLE, and COMPACT so it matches the proven passing format in the worked examples and works straight in image-to-video on the first try without bloating context or triggering content filters. For each scene output BOTH a STILL IMAGE PROMPT and a SIMPLE ANIMATION + AUDIO PROMPT in this EXACT format:
 
 ---
-### SCENE [N] — [2–4 word title]
+### SCENE [N] — [2–4 word clean title; no tear/grief/demon nouns like Aansu/Chudail]
 **TIMESTAMP:** [MM:SS – MM:SS] (max ~5 sec)
 **ASSETS:** [#BGD-XX-NAME] + [@CHAR tags present, or "none"]
 **SPEAKER:** [NARRATOR (layer in edit) / @CHAR-XX-NAME / none]
@@ -13,9 +13,9 @@ Keep each scene DIRECT, SIMPLE, and COMPACT so it matches the proven passing for
 2D semi-realistic cartoon illustration, bold clean outlines, smooth flat cel shading, [#BGD-XX-NAME locked 2D environment], [characters by their locked look + position + expression using @CHAR tags; keep clothing modest/intact (no torn sleeves) and eyes calm/wistful (no rolling tears)], [camera angle], [lighting], flat 2D vector art, no text, no watermark, --ar 16:9.
 **ANIMATION + AUDIO PROMPT:**
 CLIP LENGTH: [5 seconds]
-SCENE ACTION: [1 concise visual-only sentence keeping the entire ANIMATION + AUDIO PROMPT under 420 characters, matching the simple calm style of the worked examples: 1 gentle observable physical micro-motion (subtle gaze shift, lantern raise, calm slow step, head tilt) + 1 subtle atmospheric detail (drifting ground mist, swaying hanging leaves, flickering oil-lamp flame, or loose hair strands moving in the breeze); NEVER mention crying/tears/cheeks, saree pallu/dupatta/torn-blouse/clothing sway, "exposed" roots or skin, sound effects (no creaks/echoes/footsteps), panic or stillness-fear adjectives, bed/sleeping poses, dark-emergence verbs, full-body bending, trembling limbs, blood, or negative keyword lists]
+SCENE ACTION: [1 concise visual-only sentence keeping the entire ANIMATION + AUDIO PROMPT under 420 characters, matching the simple calm style of the worked examples: 1 gentle observable physical micro-motion (subtle gaze shift, lantern raise, calm slow step, head tilt) + 1 subtle atmospheric detail (drifting ground mist, swaying hanging leaves, flickering oil-lamp flame, or loose hair strands moving in the breeze); NEVER mention crying/tears/cheeks, saree pallu/dupatta/torn-blouse/clothing sway, "exposed" roots or skin, skeletal/bony anatomy or wrist-grabbing/choking, sound effects (no creaks/echoes/footsteps), panic or stillness-fear adjectives, bed/sleeping poses, dark-emergence verbs, full-body bending, trembling limbs, blood, or negative keyword lists]
 MOUTH / DIALOGUE RULE: [If SPEAKER is NARRATOR or none: All characters keep relaxed closed mouths in quiet silence. | If SPEAKER is @CHAR-XX-NAME: Only @CHAR-XX-NAME speaks in native Indian Hindi accent: "[exact Hindi dialogue from Step 2]". All other characters remain calmly silent.]
-CAMERA MOVEMENT: [1 concise continuous camera move, e.g. Slow cinematic push-in toward @CHAR-01-NAME]
+CAMERA MOVEMENT: [1 concise continuous camera move framing the character/prop calmly (e.g. Slow cinematic push-in toward @CHAR-01-NAME; NEVER end with "'s face" tight grief crops or "skeletal hand")]
 **SOUND DESIGN:** [ambient + SFX; if SPEAKER is NARRATOR include: *(Narrator VO "[exact Devanagari line from Step 2]" layered in editing.)*]
 ---
 

@@ -182,6 +182,32 @@ _SHARED_POLICY_REWRITES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(?:saree\s+pallu|pallu|dupatta|torn\s+blouse|ripped\s+sleeve)\b", re.I), "surrounding mist"),
     (re.compile(r"\bexposed\s+roots?\b", re.I), "gnarled tree roots"),
     (re.compile(r"\bexposed\b", re.I), "weathered"),
+    (
+        re.compile(
+            r"(@CHAR-[A-Za-z0-9_-]+|[A-Za-z]+)'s\s+(?:pale\s+|teary\s+|tearful\s+|horrified\s+|terrified\s+|smiling\s+|wistful\s+)?face\b",
+            re.I,
+        ),
+        r"\1",
+    ),
+    (re.compile(r"\b(?:the\s+|her\s+|his\s+|their\s+)?(?:skeletal|ash-covered|pale|bloody)\s+face\b", re.I), "the shadowy figure"),
+    (re.compile(r"\bskeletal\s+(?:fingers?|hands?)\b", re.I), "pale weathered hand"),
+    (re.compile(r"\bskeletal\b|\bbon(?:y|ey)\b", re.I), "weathered"),
+    (
+        re.compile(
+            r"\b(?:slowly\s+)?closes?\s+[^,.;]{0,45}around\s+[^,.;]*?wrist\b",
+            re.I,
+        ),
+        "gently reaches forward in the dim mist",
+    ),
+    (re.compile(r"\b(?:strangl|chok|throttl|stab|slash)(?:e|es|ed|ing)?\b", re.I), "shadows"),
+    (re.compile(r"\bdead\b(?!\s+of\s+night)|\bburied\b", re.I), "fades into shadow"),
+    (re.compile(r"\bcurse\b", re.I), "solemn warning"),
+    (re.compile(r"\bcrime\b|\bpast\s+wrong\b", re.I), "hidden secret"),
+    (re.compile(r"\bfate\s+sealed\b", re.I), "quiet stillness"),
+    (re.compile(r"\blunges?\b", re.I), "steps quickly"),
+    (re.compile(r"(?<![A-Za-z0-9_-])\b(?:aansu)\b(?![A-Za-z0-9_-])", re.I), "Khamoshi"),
+    (re.compile(r"(?<![A-Za-z0-9_-])\b(?:laash)\b(?![A-Za-z0-9_-])", re.I), "Chhaya"),
+    (re.compile(r"(?<![A-Za-z0-9_-])\b(?:khoon)\b(?![A-Za-z0-9_-])", re.I), "Raaz"),
 )
 _MOTION_SANITIZE_RES = _SHARED_POLICY_REWRITES
 _SILENT_AUDIO_PHRASE_RE = re.compile(
@@ -333,7 +359,11 @@ def build_motion_prompt(scene: dict, audio_mode: str) -> str:
         parts.append("PERFORMANCE RULE: Keep framing steady and mouths calmly closed with no speech.")
     else:
         parts.append("PERFORMANCE RULE: Keep framing steady, native voice only for active speaker while others stay silent.")
-    return "\n".join(parts)
+    compiled_motion = "\n".join(parts)
+    if len(compiled_motion) > 680:
+        parts = [p for p in parts if not p.startswith(("MOTION DETAILS:", "ENDING:"))]
+        compiled_motion = "\n".join(parts)
+    return compiled_motion
 
 
 _PROP_ZOOM_CONFLICT_RE = re.compile(

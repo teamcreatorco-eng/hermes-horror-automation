@@ -5147,6 +5147,276 @@ class VibesRunnerIntegrationTests(unittest.TestCase):
                 context.close()
                 browser.close()
 
+    def test_vibes_handle_sanitization_transient_no_bypass_and_generation_limit_fail_fast(self):
+        # 1. Dangerous entity handles sanitize at Vibes submit time while keeping clean @CHAR handles & 'relaxed closed mouths'.
+        clean_sub = vibes_runner._sanitize_vibes_handles_for_submit(
+            "@CHAR-01-AMAN watches @CHAR-03-RAAKH-PISHACH and @CHAR-02-CHUDAIL beside @CHAR-03-DEAD-PATIENT."
+        )
+        self.assertIn("@CHAR-01-AMAN", clean_sub)
+        self.assertNotIn("PISHACH", clean_sub)
+        self.assertNotIn("CHUDAIL", clean_sub)
+        self.assertNotIn("DEAD-PATIENT", clean_sub)
+        mod_norm = vibes_runner._apply_moderation_rewrites(
+            "MOUTH / DIALOGUE RULE: All characters keep relaxed closed mouths in quiet silence."
+        )
+        self.assertIn("relaxed closed mouths in quiet silence", mod_norm)
+
+        # 2. ChatGPT rewrite after "Something went wrong" is ALSO normalized by diagnose_vibes_prompt (size + triggers).
+        proj = self._setup_multi_shot_project("vp-norm-all", shots=1)
+        plan_obj = c.read(proj)
+        compiled = c.read(proj.with_name("visual-prompts.json"))
+        st = c.read(proj.with_name("state.json"))
+        sc = plan_obj["scenes"][0]
+        st["vibes_batches"] = {"1": {"active_batch_id": "b-sw", "batches": {"b-sw": {"id": "b-sw"}}}}
+        long_unsafe_cg = (
+            "SCENE 01 — Meera Ke Aansu\n\nCLIP LENGTH: 5 seconds\n"
+            "SCENE ACTION: @CHAR-01-MEERA stands with skeletal fingers near exposed roots while "
+            + ("thin mist drifts gently across the quiet courtyard stones " * 8)
+            + "\nMOUTH / DIALOGUE RULE: No dialogue.\nCAMERA MOVEMENT: Slow push-in toward @CHAR-01-MEERA's face."
+        )
+        recreated = vibes_runner._prepare_retry_or_raise(
+            proj,
+            st,
+            sc,
+            "old prompt",
+            {"id": "b-sw", "take_urls": [], "provider_error": "Something went wrong. Try again."},
+            {1: 0},
+            1,
+            plan=plan_obj,
+            compiled=compiled,
+            chatgpt_rewrite_fn=lambda _p, **kw: long_unsafe_cg,
+        )
+        self.assertLessEqual(len(recreated), 460)
+        self.assertNotIn("skeletal", recreated.lower())
+        self.assertNotIn("exposed", recreated.lower())
+        self.assertNotIn("'s face", recreated.lower())
+        self.assertNotIn("no dialogue", recreated.lower())
+
+        # 3. Single-account generation_limit rechecks once (~0.15s in fast test mode) then raises clean progress error (not 2h loop).
+        proj2 = self._setup_multi_shot_project("vp-single-gl", shots=2)
+        plan2 = c.read(proj2)
+        compiled2 = c.read(proj2.with_name("visual-prompts.json"))
+        st2 = c.read(proj2.with_name("state.json"))
+        st2["selections"] = {"1": {"take": 1, "plan_sha256": c.plan_hash(plan2)}}
+        pg = MagicMock(url="https://vibes.ai/projects/vp-single-gl")
+        pg.is_closed.return_value = False
+        sub_calls = {"n": 0}
+        sleep_calls: list[float] = []
+
+        def always_gl(*args, **kwargs):
+            sub_calls["n"] += 1
+            raise vibes_runner._VibesRateLimited("You've reached your generation limit", generation_limit=True)
+
+        with patch("runtime.vibes_runner._on_vibes_project_root", return_value=True), \
+             patch("runtime.vibes_runner._wait_for_vibes_composer", return_value=None), \
+             patch("runtime.vibes_runner._submit_vibes_batch", side_effect=always_gl), \
+             patch("runtime.vibes_runner._sleep_with_page_check", side_effect=lambda _p, secs, _r, **kw: sleep_calls.append(float(secs))):
+            with self.assertRaisesRegex(RuntimeError, r"reached its generation limit.*after completing 1 / 2 scenes"):
+                vibes_runner._run_pipelined_vibes(
+                    pg,
+                    proj2,
+                    plan2,
+                    [plan2["scenes"][1]],
+                    compiled2,
+                    st2,
+                    "https://vibes.ai/projects/vp-single-gl",
+                    self.root / "dl-single-gl",
+                    lambda *a, **k: {},
+                    timeout_seconds=10,
+                    submit_gap_seconds=0.1,
+                    max_in_flight=2,
+                    poll_seconds=0.02,
+                    max_replacements=1,
+                    worker_label="Account 1",
+                )
+        self.assertEqual(2, sub_calls["n"])
+        self.assertTrue(sleep_calls and max(sleep_calls) <= 0.25)
+
+        # 4. Prestage generation_limit spills immediately to healthy peer Chrome instead of cooling down locally.
+        spill_list = []
+        clock = [100.0]
+
+        def mono():
+            clock[0] += 0.01
+            return clock[0]
+
+        st3 = c.read(proj2.with_name("state.json"))
+        st3["selections"] = {}
+        with patch("runtime.vibes_runner.time.monotonic", side_effect=mono), \
+             patch("runtime.vibes_runner._on_vibes_project_root", return_value=True), \
+             patch("runtime.vibes_runner._wait_for_vibes_composer", return_value=None), \
+             patch(
+                 "runtime.vibes_runner._prepare_vibes_composer_inputs",
+                 side_effect=vibes_runner._VibesRateLimited("Daily limit reached", generation_limit=True),
+             ):
+            vibes_runner._run_pipelined_vibes(
+                pg,
+                proj2,
+                plan2,
+                list(plan2["scenes"]),
+                compiled2,
+                st3,
+                "https://vibes.ai/projects/vp-single-gl",
+                self.root / "dl-pre-gl",
+                lambda *a, **k: {},
+                timeout_seconds=10,
+                submit_gap_seconds=10.0,
+                initial_delay_seconds=10.0,
+                max_in_flight=2,
+                poll_seconds=0.02,
+                max_replacements=1,
+                worker_label="Account 1",
+                spillover_origin="primary",
+                spillover_items=spill_list,
+                account_gen_limited={"primary": False, "secondary": False},
+            )
+        self.assertEqual([1, 2], [sp.scene["scene"] for sp in spill_list])
+
+        # 5. Simultaneous "You've reached your generation limit" banner + "Something went wrong" toast raises generation_limit=True.
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+            context = browser.new_context()
+            tpg = context.new_page()
+            try:
+                tpg.set_content(
+                    '<html><body>'
+                    '<div>You\'ve reached your generation limit. Please try again later.</div>'
+                    '<div data-sonner-toast>Something went wrong An unexpected error occurred. Please try again.</div>'
+                    '<textarea placeholder="Describe a video...">prompt</textarea>'
+                    '<button aria-label="Generate">Generate</button></body></html>'
+                )
+                st["vibes_batches"]["1"]["active_batch_id"] = None
+                with patch("runtime.vibes_runner._prepare_vibes_composer_inputs", return_value=("https://vibes.ai/projects/p1", "p1", "")), \
+                     patch("runtime.vibes_runner._collect_project_grid_items", return_value=[]), \
+                     patch("runtime.vibes_runner._fetch_project_batches", return_value=[]), \
+                     patch("runtime.vibes_runner._wait_for_generate_enabled", return_value=tpg.locator("button[aria-label='Generate']")), \
+                     patch("runtime.vibes_runner._raise_if_composer_limited"):
+                    with self.assertRaises(vibes_runner._VibesRateLimited) as ctx_gl:
+                        vibes_runner._submit_vibes_batch(
+                            tpg, proj, 1, self.root / "open.png", "prompt", st, vibes_project_url="https://vibes.ai/projects/p1"
+                        )
+                    self.assertTrue(ctx_gl.exception.generation_limit)
+            finally:
+                context.close()
+                browser.close()
+
+    def test_adaptive_in_flight_step_down_to_one_and_transient_error_respects_gap(self):
+        # Verify "Something went wrong" applies cooldown (no immediate bypass) and steps live in-flight 4 -> 2 -> 1.
+        proj = self._setup_multi_shot_project("vp-stepdown", shots=3)
+        plan_obj = c.read(proj)
+        compiled = c.read(proj.with_name("visual-prompts.json"))
+        st = c.read(proj.with_name("state.json"))
+        pg = MagicMock(url="https://vibes.ai/projects/vp-stepdown")
+        pg.is_closed.return_value = False
+
+        now_clock = [1000.0]
+
+        def fake_mono():
+            now_clock[0] += 0.5
+            return now_clock[0]
+
+        def fake_sleep(_pg, secs, _reason, **kw):
+            now_clock[0] += float(secs)
+
+        sub_log = []
+        active_pending = set()
+        max_seen_after_hit2 = [0]
+        cg_idx = [0]
+
+        def fake_cg(_p, **kw):
+            cg_idx[0] += 1
+            return (
+                f"SCENE 01 — Lantern #{cg_idx[0]}\n"
+                f"SCENE ACTION: Gentle lantern glow and subtle mist #{cg_idx[0]}.\n"
+                "MOUTH / DIALOGUE RULE: All characters keep relaxed closed mouths in quiet silence.\n"
+                "CAMERA MOVEMENT: Slow pan."
+            )
+
+        def fake_submit(_pg, _p, sc_num, _op, mp, st_d, **kw):
+            sub_log.append((sc_num, now_clock[0]))
+            bid = f"b-step-{len(sub_log)}"
+            if len(sub_log) in (1, 2):
+                b = {
+                    "id": bid,
+                    "phase": "generated",
+                    "submitted_prompt": mp,
+                    "take_urls": [],
+                    "provider_error": "Something went wrong. Try again.",
+                }
+            else:
+                b = {
+                    "id": bid,
+                    "phase": "submitted",
+                    "submitted_prompt": mp,
+                    "take_urls": [f"https://vibes.ai/projects/vp-stepdown/content/{bid}-0"],
+                }
+            node = st_d.setdefault("vibes_batches", {}).setdefault(str(sc_num), {})
+            node["active_batch_id"] = bid
+            node.setdefault("batches", {})[bid] = b
+            active_pending.add(bid)
+            if len(sub_log) >= 3:
+                max_seen_after_hit2[0] = max(max_seen_after_hit2[0], len(active_pending))
+            return b
+
+        def fake_sync(_pg, _p, _st, entries, *a, **k):
+            done = []
+            for e in list(entries):
+                b = e["batch"]
+                if b.get("provider_error") or b.get("phase") == "generated":
+                    active_pending.discard(b["id"])
+                    done.append(e)
+                else:
+                    # Stay in_flight for 1 poll cycle so any second concurrent submission would raise active_pending > 1.
+                    if b.get("_polled_once"):
+                        b["phase"] = "generated"
+                        active_pending.discard(b["id"])
+                        done.append(e)
+                    else:
+                        b["_polled_once"] = True
+            return done
+
+        def fake_review(_pg, _p, pl_a, sc_a, b_a, st_a, *r, **kw):
+            if b_a.get("take_urls"):
+                st_a.setdefault("selections", {})[str(sc_a["scene"])] = {
+                    "take": 1,
+                    "plan_sha256": c.plan_hash(pl_a),
+                }
+                return True
+            return False
+
+        with patch("runtime.vibes_runner.time.monotonic", side_effect=fake_mono), \
+             patch("runtime.vibes_runner._sleep_with_page_check", side_effect=fake_sleep), \
+             patch("runtime.vibes_runner._on_vibes_project_root", return_value=True), \
+             patch("runtime.vibes_runner._wait_for_vibes_composer", return_value=None), \
+             patch("runtime.vibes_runner._prepare_vibes_composer_inputs", return_value=("https://vibes.ai/projects/vp-stepdown", "vp-stepdown", "")), \
+             patch("runtime.vibes_runner._submit_vibes_batch", side_effect=fake_submit), \
+             patch("runtime.vibes_runner._sync_batch_takes", side_effect=fake_sync), \
+             patch("runtime.vibes_runner._review_and_download_batch", side_effect=fake_review):
+            vibes_runner._run_pipelined_vibes(
+                pg,
+                proj,
+                plan_obj,
+                list(plan_obj["scenes"]),
+                compiled,
+                st,
+                "https://vibes.ai/projects/vp-stepdown",
+                self.root / "dl-stepdown",
+                lambda *a, **k: {},
+                timeout_seconds=30,
+                submit_gap_seconds=10.0,
+                max_in_flight=4,
+                poll_seconds=0.1,
+                chatgpt_rewrite_fn=fake_cg,
+                max_replacements=2,
+                worker_label="Account 1",
+            )
+
+        # Transient hit #1 & #2 did NOT bypass cooldown/gap (delta >= 75s server cooldown each time!).
+        self.assertGreaterEqual(len(sub_log), 5)
+        self.assertGreaterEqual(sub_log[2][1] - sub_log[0][1], 75.0)
+        self.assertEqual(1, max_seen_after_hit2[0])
+        self.assertEqual([1, 2, 3], sorted(int(k) for k in st["selections"].keys()))
+
 
 if __name__ == "__main__":
     unittest.main()

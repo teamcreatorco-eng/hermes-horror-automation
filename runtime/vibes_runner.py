@@ -1029,15 +1029,17 @@ class _VibesRateLimited(RuntimeError):
 
 
 _GENERATION_LIMIT_VIBES_ERR_RE = re.compile(
-    r"reached your generation limit|generation limit|daily limit|credit limit|"
-    r"out of credits|credits exhausted|limit reached|exceeded.*limit|plan limit|quota exceeded",
+    r"reached your generation limit|generation limit|daily limit|credit limit|usage limit|monthly limit|video limit|"
+    r"generation quota|out of credits|credits exhausted|limit reached|exceeded.*limit|plan limit|quota exceeded|"
+    r"upgrade (?:your )?plan|upgrade to continue",
     re.I,
 )
 _RATE_LIMIT_VIBES_ERR_RE = re.compile(
     r"too many requests|please wait.*(?:before generating|a moment|try again)|rate limit|"
     r"try again in\b|\b429\b|concurrent.*limit|maximum.*generations|too many active|slow down|"
-    r"reached your generation limit|generation limit|daily limit|credit limit|"
-    r"out of credits|credits exhausted|limit reached|exceeded.*limit|plan limit|quota exceeded",
+    r"reached your generation limit|generation limit|daily limit|credit limit|usage limit|monthly limit|video limit|"
+    r"generation quota|out of credits|credits exhausted|limit reached|exceeded.*limit|plan limit|quota exceeded|"
+    r"upgrade (?:your )?plan|upgrade to continue",
     re.I,
 )
 
@@ -1046,7 +1048,7 @@ def _composer_generation_limit(page) -> bool:
     """Return True when Vibes composer displays an account generation-limit banner."""
     try:
         res = page.evaluate(
-            "() => /reached your generation limit|generation limit|daily limit|credit limit|out of credits|credits exhausted|limit reached|quota exceeded/i.test((document.body && document.body.innerText) || '')"
+            "() => /reached your generation limit|generation limit|daily limit|credit limit|usage limit|monthly limit|video limit|generation quota|out of credits|credits exhausted|limit reached|quota exceeded|upgrade (?:your )?plan|upgrade to continue/i.test((document.body && document.body.innerText) || '')"
         )
         return res is True
     except Exception:
@@ -1057,7 +1059,7 @@ def _composer_rate_limited(page) -> bool:
     """Return True when Vibes composer displays a Too many requests / wait / generation-limit banner."""
     try:
         res = page.evaluate(
-            "() => /too many requests|please wait before generating again|please wait a moment|rate limit|try again in\\b|concurrent.*limit|maximum.*generations|too many active|reached your generation limit|generation limit|daily limit|credit limit|out of credits|credits exhausted|limit reached|quota exceeded/i.test((document.body && document.body.innerText) || '')"
+            "() => /too many requests|please wait before generating again|please wait a moment|rate limit|try again in\\b|concurrent.*limit|maximum.*generations|too many active|reached your generation limit|generation limit|daily limit|credit limit|usage limit|monthly limit|video limit|generation quota|out of credits|credits exhausted|limit reached|quota exceeded|upgrade (?:your )?plan|upgrade to continue/i.test((document.body && document.body.innerText) || '')"
         )
         return res is True
     except Exception:
@@ -1166,6 +1168,17 @@ def _validate_api_batch_sources(api_batch: dict, api_batches: list[dict], filena
     return ""
 
 
+_RISKY_SUBMIT_HANDLE_RE = re.compile(
+    r"@(?:CHAR|BG|BGD)-[A-Z0-9-]*\b(?:CHUDAIL|PISHACH|WITCH|DEMON|DEVIL|MONSTER|SKELET[A-Z]*|CORPSE|DEAD|GHOST|BHOOT|PRET|WRAITH|BLOOD)\b[A-Z0-9-]*",
+    re.I,
+)
+
+
+def _sanitize_vibes_handles_for_submit(prompt_text: str) -> str:
+    """Replace moderation-risky @CHAR-@entity suffixes before typing into Vibes while leaving clean @CHAR handles intact."""
+    return _RISKY_SUBMIT_HANDLE_RE.sub("the shadowy figure", prompt_text or "")
+
+
 def _prepare_vibes_composer_inputs(
     page,
     opening_file: Path,
@@ -1176,6 +1189,7 @@ def _prepare_vibes_composer_inputs(
     project_id: str | None = None,
 ) -> tuple[str, str | None, str]:
     """Configure 720p + Start/End frame upload + motion prompt on the Vibes composer without clicking Generate."""
+    motion_prompt = _sanitize_vibes_handles_for_submit(motion_prompt)
     project_base = _vibes_project_base(vibes_project_url or page.url)
     if project_base and not _on_vibes_project_root(page.url, project_base):
         page.goto(project_base, wait_until="domcontentloaded")
@@ -1264,6 +1278,7 @@ def _submit_vibes_batch(
     prepared_inputs: bool = False,
 ) -> dict:
     """Configure 720p + Start frame upload + motion prompt (unless pre-staged) and click Generate once for scene_num."""
+    motion_prompt = _sanitize_vibes_handles_for_submit(motion_prompt)
     _, batch = _ensure_batch_record(path, scene_num, state)
     if batch.get("phase") != "new":
         return batch
@@ -1341,7 +1356,7 @@ def _submit_vibes_batch(
         _save_state(path, state)
 
     # Brief check to bind server-side provider_batch_id and verify Vibes did not bind a wrong start frame or reject on submit.
-    for _ in range(2):
+    for _ in range(4):
         page.wait_for_timeout(250)
         latest = _fetch_project_batches(page, pid) or []
         for api_b in latest:
@@ -1375,7 +1390,13 @@ def _submit_vibes_batch(
         toast_err = _vibes_dom_error_toast(page)
         has_new_batch = any(b.get("id") and b.get("id") not in baseline_batch_ids for b in latest)
         if toast_err and not has_new_batch:
-            if _GENERATION_LIMIT_VIBES_ERR_RE.search(toast_err) or _RATE_LIMIT_VIBES_ERR_RE.search(toast_err):
+            if _composer_generation_limit(page):
+                with _STATE_LOCK:
+                    batch["phase"] = "new"
+                    batch.pop("submitted_prompt", None)
+                    _save_state(path, state)
+                raise _VibesRateLimited(f"You've reached your generation limit. {toast_err}".strip(), generation_limit=True)
+            if _composer_rate_limited(page) or _GENERATION_LIMIT_VIBES_ERR_RE.search(toast_err) or _RATE_LIMIT_VIBES_ERR_RE.search(toast_err):
                 is_gen = bool(_GENERATION_LIMIT_VIBES_ERR_RE.search(toast_err))
                 with _STATE_LOCK:
                     batch["phase"] = "new"
@@ -2260,7 +2281,6 @@ _MODERATION_REWRITES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bcrime\b|\bpast\s+wrong\b", re.I), "hidden secret"),
     (re.compile(r"\bfate\s+sealed\b", re.I), "quiet stillness"),
     (re.compile(r"\blunges?\b", re.I), "steps quickly"),
-    (re.compile(r"\bclosed\s+mouths?\b", re.I), "calm expression"),
     (re.compile(r",?\s*(?:\bas\b|\bwhile\b|\bwith\b)?\s*(?:the\s+)?(?:wooden\s+)?doors?\s+creaks?(?:\s+(?:gently|softly|loudly|open))?", re.I), ""),
     (re.compile(r"\bno\s+(?:moody\s+mystery\s+elements|ambiguous\s+object\s+wrapping)\b[.,;]*", re.I), ""),
 ]
@@ -2558,8 +2578,11 @@ def _rewrite_motion_prompt_from_approved(
                     ln_s = _apply_moderation_rewrites(re.sub(r"^#+\s*", "", ln_s))
                     cleaned_lines.append(ln_s)
                 rewritten = "\n".join(cleaned_lines).strip()
-                if audio_mode != "native" and "mouths calmly closed" not in rewritten.lower():
+                if audio_mode != "native" and "mouths calmly closed" not in rewritten.lower() and "closed mouths" not in rewritten.lower():
                     rewritten += "\nPERFORMANCE RULE: Keep framing steady and all characters' mouths calmly closed with no speech."
+                diag_llm = diagnose_vibes_prompt(rewritten, audio_mode=audio_mode, apply_fix=True)
+                if not diag_llm["ok"] and diag_llm["fixed_prompt"]:
+                    rewritten = diag_llm["fixed_prompt"]
                 if rewritten and rewritten != (current_prompt or "").strip():
                     return rewritten
         except Exception:
@@ -2745,6 +2768,37 @@ def _second_failure_wait_seconds(submit_gap_seconds: float) -> float:
     if gap < 5.0:
         return min(1.5, max(0.15, gap * 1.5))
     return 120.0
+
+
+def _generation_limit_confirm_wait_seconds(submit_gap_seconds: float) -> float:
+    """Brief confirmation delay before rechecking a confirmed account generation-limit banner once."""
+    gap = float(submit_gap_seconds)
+    if gap < 5.0:
+        return min(0.25, max(0.05, gap * 0.5))
+    return 20.0
+
+
+def _generation_limit_abort_error(
+    path: Path,
+    plan: dict,
+    state: dict,
+    worker_label: str,
+    reason: str,
+) -> RuntimeError:
+    """Build an actionable generation-limit error preserving completed scene progress."""
+    current_hash = c.plan_hash(plan)
+    with _STATE_LOCK:
+        completed_cnt = sum(
+            1
+            for sc in plan.get("scenes") or []
+            if state.get("selections", {}).get(str(sc["scene"]), {}).get("plan_sha256") == current_hash
+        )
+    total_cnt = len(plan.get("scenes") or [])
+    return RuntimeError(
+        f"Vibes {worker_label} reached its generation limit ({reason or 'generation limit'}) after completing "
+        f"{completed_cnt} / {total_cnt} scenes. Progress is saved in {path.parent.name} — resume once your Vibes "
+        "limit resets or sign in with another Google account on .local/chrome-profile-2."
+    )
 
 
 def _clear_unsubmitted_new_batch(path: Path, state: dict, scene_num: int) -> None:
@@ -3057,8 +3111,16 @@ def _prepare_retry_or_raise(
                     worker_label=worker_label,
                 )
                 used_chatgpt_thread = bool(rewritten)
-                if rewritten and is_moderation:
+                if rewritten:
                     cleaned_cg = _normalize_chatgpt_moderation_rewrite(rewritten, scene=scene)
+                    if cleaned_cg:
+                        diag_cg = diagnose_vibes_prompt(
+                            cleaned_cg,
+                            audio_mode=scene.get("audio_mode", "narration"),
+                            apply_fix=True,
+                        )
+                        if not diag_cg["ok"] and diag_cg["fixed_prompt"]:
+                            cleaned_cg = diag_cg["fixed_prompt"]
                     if cleaned_cg and _norm_text(cleaned_cg) != _norm_text(current_prompt):
                         rewritten = cleaned_cg
                     else:
@@ -3086,7 +3148,7 @@ def _prepare_retry_or_raise(
             print(
                 f"[{worker_label}] Scene {n} errored ({provider_err or 'rejected'}); "
                 + (
-                    f"asked ChatGPT thread to recreate prompt (try #{next_cg_tries}, {'after 2m cooldown' if node.get('second_failure_cooldown') else 'immediate retry'})."
+                    f"asked ChatGPT thread to recreate prompt (try #{next_cg_tries}, {'after 2m cooldown' if node.get('second_failure_cooldown') else ('after server cooldown' if is_transient else 'immediate retry')})."
                     if used_chatgpt_thread
                     else "recreated prompt matching winning scenes for retry."
                 ),
@@ -3797,8 +3859,11 @@ def _run_pipelined_vibes(
         )
 
     def _effective_in_flight_limit() -> int:
-        if consecutive_rl_hits >= 2 and float(submit_gap_seconds) >= 5.0 and max_in_flight > 2:
-            return 2
+        if float(submit_gap_seconds) >= 5.0:
+            if consecutive_rl_hits >= 2 or consecutive_srv_hits >= 2:
+                return 1
+            if consecutive_rl_hits >= 1 or consecutive_srv_hits >= 1:
+                return min(max_in_flight, 2)
         return max_in_flight
 
     def _emit_status(detail: str) -> None:
@@ -3887,7 +3952,7 @@ def _run_pipelined_vibes(
         with _STATE_LOCK:
             sc_node = dict((state.get("vibes_batches") or {}).get(str(scene["scene"])) or {})
         is_second_wait = bool(sc_node.get("second_failure_cooldown"))
-        is_rl = _is_vibes_rate_limit_error(batch)
+        is_rl = _is_vibes_rate_limit_error(batch) or _is_vibes_transient_cooldown_error(batch)
         is_prompt_mod = _is_prompt_moderation_only(batch)
         is_first_recreate = bool(not is_rl and not is_second_wait and int(sc_node.get("chatgpt_rewrite_count", 0)) == 1)
         prompt_retry_now = bool(is_prompt_mod or is_first_recreate)
@@ -3958,14 +4023,113 @@ def _run_pipelined_vibes(
     prestage_attempted_key: tuple | None = None
     consecutive_rl_hits = 0
     consecutive_srv_hits = 0
+    consec_gen_limit_hits = 0
+    gen_limit_abort_err: RuntimeError | None = None
     clean_successes_since_rl = 0
     submit_ui_retries: dict[int, int] = {}
     current_gap = float(submit_gap_seconds)
     executor = ThreadPoolExecutor(max_workers=3)
     completed_ok = False
 
+    def _handle_worker_rate_limited(
+        scene: dict,
+        prompt_text: str,
+        rl_err: _VibesRateLimited,
+        *,
+        from_prestage: bool = False,
+        req_to_requeue: dict | None = None,
+    ) -> None:
+        nonlocal rate_limit_until, needs_cooldown_reload, consecutive_rl_hits, current_gap, consec_gen_limit_hits, gen_limit_abort_err
+        _bump_stat("errors")
+        is_gen_limit = bool(getattr(rl_err, "generation_limit", False))
+        if is_gen_limit and account_gen_limited is not None:
+            account_gen_limited[stats_key] = True
+        if _peer_healthy():
+            with _PROGRESS_LOCK:
+                if from_prestage and to_submit and to_submit[0].get("scene", {}).get("scene") == scene.get("scene"):
+                    to_submit.pop(0)
+                spillover_items.append(
+                    _SpilloverScene(scene, spillover_origin, prompt_text, str(rl_err) or "rate limit")
+                )
+                if is_gen_limit or consecutive_rl_hits >= 3:
+                    remaining_items = list(to_submit)
+                    to_submit.clear()
+                    for rem_req in remaining_items:
+                        spillover_items.append(
+                            _SpilloverScene(
+                                rem_req["scene"],
+                                spillover_origin,
+                                rem_req["motion_prompt"],
+                                f"account-queue-transfer: {str(rl_err) or 'account rate/generation limit'}",
+                            )
+                        )
+                else:
+                    remaining_items = []
+            if remaining_items or is_gen_limit:
+                print(
+                    f"[{worker_label}] Hit account {'generation' if is_gen_limit else 'rate'} limit; "
+                    f"moving Scene {scene['scene']}"
+                    + (f" + {len(remaining_items)} queued scene(s)" if remaining_items else "")
+                    + " to peer Chrome.",
+                    flush=True,
+                )
+            else:
+                consecutive_rl_hits += 1
+                if float(submit_gap_seconds) >= 5.0:
+                    current_gap = min(95.0, max(current_gap, float(submit_gap_seconds)) + 15.0)
+                    rate_limit_until = max(rate_limit_until, time.monotonic() + 15.0)
+                print(
+                    f"[{worker_label}] Moving Scene {scene['scene']} to healthy peer Chrome after rate limit.",
+                    flush=True,
+                )
+            needs_cooldown_reload = True
+            _emit_status(f"Sc{scene['scene']} spillover")
+            if project_base:
+                try:
+                    submit_page.goto(project_base, wait_until="domcontentloaded")
+                except Exception:
+                    pass
+            return
+
+        if is_gen_limit:
+            consec_gen_limit_hits += 1
+            if consec_gen_limit_hits >= 2:
+                to_submit.clear()
+                gen_limit_abort_err = _generation_limit_abort_error(path, plan, state, worker_label, str(rl_err))
+                _emit_status("generation limit")
+                print(f"[{worker_label}] {gen_limit_abort_err}", flush=True)
+                return
+            if req_to_requeue is not None:
+                req_to_requeue["prompt_retry_now"] = False
+                to_submit.insert(0, req_to_requeue)
+            confirm_wait = _generation_limit_confirm_wait_seconds(submit_gap_seconds)
+            rate_limit_until = max(rate_limit_until, time.monotonic() + confirm_wait)
+            needs_cooldown_reload = True
+            _emit_status("limit recheck")
+            if float(submit_gap_seconds) >= 5.0:
+                print(
+                    f"[{worker_label}] Vibes generation limit seen; waiting {int(confirm_wait)}s and reloading once to confirm...",
+                    flush=True,
+                )
+            if project_base:
+                try:
+                    submit_page.goto(project_base, wait_until="domcontentloaded")
+                except Exception:
+                    pass
+            return
+
+        if req_to_requeue is not None:
+            req_to_requeue["prompt_retry_now"] = False
+            to_submit.insert(0, req_to_requeue)
+        note_rate_limit(generation_limit=False)
+        if project_base:
+            try:
+                submit_page.goto(project_base, wait_until="domcontentloaded")
+            except Exception:
+                pass
+
     def note_rate_limit(batch_obj: dict | None = None, *, generation_limit: bool = False, scene_num: int | None = None) -> None:
-        nonlocal rate_limit_until, needs_cooldown_reload, consecutive_rl_hits, consecutive_srv_hits, clean_successes_since_rl, current_gap
+        nonlocal rate_limit_until, needs_cooldown_reload, consecutive_rl_hits, consecutive_srv_hits, consec_gen_limit_hits, clean_successes_since_rl, current_gap
         is_gen_limit = generation_limit or (batch_obj is not None and _is_vibes_generation_limit_error(batch_obj))
         if batch_obj is not None and not is_gen_limit and not _is_vibes_rate_limit_error(batch_obj):
             sc_node = {}
@@ -3983,11 +4147,30 @@ def _run_pipelined_vibes(
                         flush=True,
                     )
                 return
-            if scene_num is not None and int(sc_node.get("chatgpt_rewrite_count", 0)) == 1:
+            if scene_num is not None and not _is_vibes_transient_cooldown_error(batch_obj) and int(sc_node.get("chatgpt_rewrite_count", 0)) == 1:
                 return
             if _is_prompt_moderation_only(batch_obj):
                 return
         clean_successes_since_rl = 0
+        if is_gen_limit and not _peer_healthy():
+            consec_gen_limit_hits += 1
+            if consec_gen_limit_hits >= 2:
+                to_submit.clear()
+                reason_txt = str((batch_obj or {}).get("provider_error") or "generation limit")
+                gen_limit_abort_err = _generation_limit_abort_error(path, plan, state, worker_label, reason_txt)
+                _emit_status("generation limit")
+                print(f"[{worker_label}] {gen_limit_abort_err}", flush=True)
+                return
+            confirm_wait = _generation_limit_confirm_wait_seconds(submit_gap_seconds)
+            rate_limit_until = max(rate_limit_until, time.monotonic() + confirm_wait)
+            needs_cooldown_reload = True
+            _emit_status("limit recheck")
+            if float(submit_gap_seconds) >= 5.0:
+                print(
+                    f"[{worker_label}] Vibes generation limit seen; waiting {int(confirm_wait)}s before rechecking once...",
+                    flush=True,
+                )
+            return
         if batch_obj is None or _is_vibes_rate_limit_error(batch_obj) or (
             consecutive_rl_hits > 0 and _is_vibes_transient_cooldown_error(batch_obj)
         ):
@@ -4181,12 +4364,7 @@ def _run_pipelined_vibes(
             )
         except _VibesRateLimited as rl_err:
             staged_req_key = None
-            note_rate_limit(generation_limit=bool(getattr(rl_err, "generation_limit", False)))
-            if project_base:
-                try:
-                    submit_page.goto(project_base, wait_until="domcontentloaded")
-                except Exception:
-                    pass
+            _handle_worker_rate_limited(next_req["scene"], next_req["motion_prompt"], rl_err, from_prestage=True)
             return False
         except Exception:
             staged_req_key = None
@@ -4268,60 +4446,7 @@ def _run_pipelined_vibes(
                     )
             except _VibesRateLimited as rl_err:
                 _clear_unsubmitted_new_batch(path, state, scene["scene"])
-                _bump_stat("errors")
-                is_gen_limit = bool(getattr(rl_err, "generation_limit", False))
-                if is_gen_limit and account_gen_limited is not None:
-                    account_gen_limited[stats_key] = True
-                if _peer_healthy():
-                    with _PROGRESS_LOCK:
-                        spillover_items.append(
-                            _SpilloverScene(scene, spillover_origin, req["motion_prompt"], str(rl_err) or "rate limit")
-                        )
-                        if is_gen_limit or consecutive_rl_hits >= 3:
-                            remaining_items = list(to_submit)
-                            to_submit.clear()
-                            for rem_req in remaining_items:
-                                spillover_items.append(
-                                    _SpilloverScene(
-                                        rem_req["scene"],
-                                        spillover_origin,
-                                        rem_req["motion_prompt"],
-                                        f"account-queue-transfer: {str(rl_err) or 'account rate/generation limit'}",
-                                    )
-                                )
-                        else:
-                            remaining_items = []
-                    if remaining_items:
-                        print(
-                            f"[{worker_label}] Hit account {'generation' if is_gen_limit else 'rate'} limit; "
-                            f"moving Scene {scene['scene']} + {len(remaining_items)} queued scene(s) to peer Chrome.",
-                            flush=True,
-                        )
-                    else:
-                        consecutive_rl_hits += 1
-                        if float(submit_gap_seconds) >= 5.0:
-                            current_gap = min(95.0, max(current_gap, float(submit_gap_seconds)) + 15.0)
-                            rate_limit_until = max(rate_limit_until, time.monotonic() + 15.0)
-                        print(
-                            f"[{worker_label}] Moving Scene {scene['scene']} to healthy peer Chrome after rate limit.",
-                            flush=True,
-                        )
-                    needs_cooldown_reload = True
-                    _emit_status(f"Sc{scene['scene']} spillover")
-                    if project_base:
-                        try:
-                            submit_page.goto(project_base, wait_until="domcontentloaded")
-                        except Exception:
-                            pass
-                    return False
-                req["prompt_retry_now"] = False
-                to_submit.insert(0, req)
-                note_rate_limit(generation_limit=is_gen_limit)
-                if project_base:
-                    try:
-                        submit_page.goto(project_base, wait_until="domcontentloaded")
-                    except Exception:
-                        pass
+                _handle_worker_rate_limited(scene, req["motion_prompt"], rl_err, from_prestage=False, req_to_requeue=req)
                 return False
             except Exception as sub_exc:
                 with _STATE_LOCK:
@@ -4553,6 +4678,7 @@ def _run_pipelined_vibes(
                     continue
                 consecutive_rl_hits = 0
                 consecutive_srv_hits = 0
+                consec_gen_limit_hits = 0
                 clean_successes_since_rl += 1
                 if current_gap > float(submit_gap_seconds) and clean_successes_since_rl >= 3:
                     current_gap = max(float(submit_gap_seconds), current_gap - 10.0)
@@ -4663,7 +4789,7 @@ def _run_pipelined_vibes(
                 _run_thread_tick()
                 sleep_for = poll_seconds
                 now_mono = time.monotonic()
-                if to_submit and len(in_flight) < max_in_flight:
+                if to_submit and len(in_flight) < _effective_in_flight_limit():
                     head_prompt_retry = bool(to_submit[0].get("prompt_retry_now"))
                     if initial_ready_at and now_mono < initial_ready_at and not head_prompt_retry:
                         sleep_for = min(sleep_for, initial_ready_at - now_mono)
@@ -4687,6 +4813,8 @@ def _run_pipelined_vibes(
                         f"[{worker_label}] Automation browser closed while running Vibes pipeline.",
                     )
 
+        if gen_limit_abort_err is not None:
+            raise gen_limit_abort_err
         if deferred_failures:
             raise RuntimeError(
                 deferred_failures[0][1]
@@ -4940,6 +5068,7 @@ def run_vibes(
             scenes_to_run = worker_scenes if worker_scenes is not None else pending_scenes
             last_seq_submit = 0.0
             seq_rl_hits = 0
+            seq_gen_limit_hits = 0
             skip_next_seq_gap = False
             seq_ui_tries: dict[int, int] = {}
             seq_attempts_used = {
@@ -5020,17 +5149,29 @@ def run_vibes(
                             if is_gen_limit:
                                 return
                             break
-                        cooldown = _rate_limit_cooldown_seconds(
-                            submit_gap_seconds,
-                            seq_rl_hits,
-                            generation_limit=is_gen_limit,
-                        )
-                        _set_worker_status(worker_label, f"Sc{n} {'limit cooldown' if is_gen_limit else 'cooldown'}")
-                        _sleep_with_page_check(
-                            page,
-                            cooldown,
-                            "Automation browser closed while waiting out Vibes rate limit.",
-                        )
+                        if is_gen_limit:
+                            seq_gen_limit_hits += 1
+                            if seq_gen_limit_hits >= 2:
+                                raise _generation_limit_abort_error(path, plan, state, worker_label, str(rl_err))
+                            cooldown = _generation_limit_confirm_wait_seconds(submit_gap_seconds)
+                            _set_worker_status(worker_label, f"Sc{n} limit recheck")
+                            _sleep_with_page_check(
+                                page,
+                                cooldown,
+                                "Automation browser closed while rechecking Vibes generation limit.",
+                            )
+                        else:
+                            cooldown = _rate_limit_cooldown_seconds(
+                                submit_gap_seconds,
+                                seq_rl_hits,
+                                generation_limit=False,
+                            )
+                            _set_worker_status(worker_label, f"Sc{n} cooldown")
+                            _sleep_with_page_check(
+                                page,
+                                cooldown,
+                                "Automation browser closed while waiting out Vibes rate limit.",
+                            )
                         if vibes_project_url:
                             page.goto(vibes_project_url, wait_until="domcontentloaded")
                         continue
@@ -5092,6 +5233,7 @@ def run_vibes(
                         page, path, plan, scene, last_batch, state, active_dl_dir, vision_fn, **review_kwargs
                     ):
                         seq_rl_hits = 0
+                        seq_gen_limit_hits = 0
                         _bump_account_stat(stats_key, "success")
                         _set_worker_status(worker_label, "")
                         break
@@ -5172,16 +5314,33 @@ def run_vibes(
                         skip_next_seq_gap = True
                     elif (
                         _is_prompt_moderation_only(last_batch)
-                        or (not _is_vibes_rate_limit_error(last_batch) and int(seq_sc_node.get("chatgpt_rewrite_count", 0)) == 1)
+                        or (
+                            not _is_vibes_rate_limit_error(last_batch)
+                            and not _is_vibes_transient_cooldown_error(last_batch)
+                            and int(seq_sc_node.get("chatgpt_rewrite_count", 0)) == 1
+                        )
                     ):
                         skip_next_seq_gap = True
                     elif _is_vibes_rate_limit_error(last_batch):
                         seq_rl_hits += 1
-                        cooldown = _rate_limit_cooldown_seconds(
-                            submit_gap_seconds,
-                            seq_rl_hits,
-                            generation_limit=_is_vibes_generation_limit_error(last_batch),
-                        )
+                        if _is_vibes_generation_limit_error(last_batch):
+                            seq_gen_limit_hits += 1
+                            if seq_gen_limit_hits >= 2:
+                                raise _generation_limit_abort_error(
+                                    path,
+                                    plan,
+                                    state,
+                                    worker_label,
+                                    str(last_batch.get("provider_error") or "generation limit"),
+                                )
+                            cooldown = _generation_limit_confirm_wait_seconds(submit_gap_seconds)
+                            _set_worker_status(worker_label, f"Sc{n} limit recheck")
+                        else:
+                            cooldown = _rate_limit_cooldown_seconds(
+                                submit_gap_seconds,
+                                seq_rl_hits,
+                                generation_limit=False,
+                            )
                         _sleep_with_page_check(
                             page,
                             cooldown,

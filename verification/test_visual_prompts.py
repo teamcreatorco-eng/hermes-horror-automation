@@ -427,3 +427,52 @@ class VisualPromptsTests(unittest.TestCase):
         self.assertIn("weathered sleeve", still_cleaned.lower())
         self.assertIn("glistening wistful eyes", still_cleaned.lower())
 
+    def test_vibes_face_crop_skeletal_wrist_and_title_triggers_cleaned_before_first_submit(self):
+        from runtime.visual_prompts import build_motion_prompt, diagnose_vibes_prompt, sanitize_chatgpt_vibes_motion
+
+        sc8_attempt2 = (
+            "SCENE 08 — Meera Ke Aansu\n\n"
+            "CLIP LENGTH: 5 seconds\n"
+            "SCENE ACTION: @CHAR-02-MEERA gently lowers her gaze while her long hair sways softly.\n"
+            "MOUTH / DIALOGUE RULE: All characters keep relaxed closed mouths in quiet silence.\n"
+            "CAMERA MOVEMENT: Smooth, slow push-in toward @CHAR-02-MEERA's face."
+        )
+        diag_sc8 = diagnose_vibes_prompt(sc8_attempt2, audio_mode="narration", apply_fix=True)
+        self.assertFalse(diag_sc8["ok"])
+        fixed8 = diag_sc8["fixed_prompt"]
+        self.assertNotIn("'s face", fixed8.lower())
+        self.assertNotIn("aansu", fixed8.lower())
+        self.assertIn("toward @CHAR-02-MEERA.", fixed8)
+        self.assertTrue(diagnose_vibes_prompt(fixed8, audio_mode="narration", apply_fix=False)["ok"])
+
+        sc11_8850555d = (
+            "SCENE 11 — Pehli Pakad\n\n"
+            "CLIP LENGTH: 5 seconds\n"
+            "SCENE ACTION: @CHAR-03-RAAKH-PISHACH slowly closes its skeletal fingers around @CHAR-01-ARJUN's wrist as ash drifts.\n"
+            "MOUTH / DIALOGUE RULE: All characters keep relaxed closed mouths in quiet silence.\n"
+            "CAMERA MOVEMENT: Slow close-up push toward the skeletal hand."
+        )
+        cleaned11 = sanitize_chatgpt_vibes_motion(sc11_8850555d, "narration")
+        self.assertNotIn("skeletal", cleaned11.lower())
+        self.assertNotIn("wrist", cleaned11.lower())
+        self.assertIn("gently reaches forward in the dim mist", cleaned11.lower())
+        self.assertIn("pale weathered hand", cleaned11.lower())
+        self.assertLessEqual(len(cleaned11), 460)
+        self.assertTrue(diagnose_vibes_prompt(cleaned11, audio_mode="narration", apply_fix=False)["ok"])
+
+        legacy_scene = {
+            "scene": 1,
+            "action": "A corpse lies buried near the cursed altar while blood stains gleam and shadows lunge forward across the veranda flagstones.",
+            "camera": "Slow dolly push-in toward @CHAR-01-KABIR's face.",
+            "ending": "Rain patters softly across the empty stone courtyard steps beyond the open wooden archway.",
+            "motion_prompt": "Slow dolly approach with subtle oil lamp flicker across the wet courtyard threshold stones.",
+            "effects": "Soft mist drifts across weathered stone floor while distant lamp flame flickers gently.",
+            "opening_characters": ["CHAR-01-KABIR"],
+        }
+        built = build_motion_prompt(legacy_scene, "narration")
+        self.assertLessEqual(len(built), 680)
+        self.assertNotIn("skeletal", built.lower())
+        self.assertNotIn("'s face", built.lower())
+        self.assertNotIn("buried", built.lower())
+        self.assertNotIn("curse", built.lower())
+
