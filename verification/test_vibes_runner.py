@@ -5417,6 +5417,124 @@ class VibesRunnerIntegrationTests(unittest.TestCase):
         self.assertEqual(1, max_seen_after_hit2[0])
         self.assertEqual([1, 2, 3], sorted(int(k) for k in st["selections"].keys()))
 
+    def test_wave1_chatgpt_rewrite_preserves_multiline_format_filters_failed_examples_and_caps_transient_retries(self):
+        from runtime import chatgpt_runner
+
+        proj = self._setup_multi_shot_project("vp-wave1-cg-cap", shots=3)
+        plan_obj = c.read(proj)
+        compiled = c.read(proj.with_name("visual-prompts.json"))
+        st = c.read(proj.with_name("state.json"))
+        p_hash = c.plan_hash(plan_obj)
+
+        win_multiline = (
+            "SCENE 01 — Courtyard Lantern\n"
+            "CLIP LENGTH: 5 seconds\n"
+            "SCENE ACTION: @CHAR-01-MEERA raises brass lantern calmly.\n"
+            "CAMERA MOVEMENT: Slow pan."
+        )
+        compiled["motions"]["1"]["prompt"] = win_multiline
+        compiled["motions"]["2"]["prompt"] = "SCENE 02 — Failed Scene 2 prompt"
+        compiled["motions"]["3"]["prompt"] = "SCENE 03 — Failed Scene 3 prompt"
+        c.save(proj.with_name("visual-prompts.json"), compiled)
+
+        # Scene 1 selected on Muse, Scene 2 failed with non-moderation error, Scene 3 has all takes rejected -> ONLY Scene 1 returned!
+        st["selections"] = {"1": {"take": 1, "plan_sha256": p_hash}}
+        st["muse_batches"] = {
+            "1": {
+                "active_batch_id": "m-1",
+                "last_rewritten_prompt": win_multiline,
+                "batches": {"m-1": {"phase": "selected", "prompt": "Animate this still: SCENE 01", "error": ""}},
+            },
+            "2": {
+                "active_batch_id": "m-2",
+                "batches": {"m-2": {"phase": "failed", "prompt": "Bad 2", "error": "Failed to generate video"}},
+            },
+        }
+        st["vibes_batches"] = {
+            "3": {
+                "active_batch_id": "b-3",
+                "batches": {
+                    "b-3": {
+                        "id": "b-3",
+                        "take_urls": ["https://vibes.ai/t1"],
+                        "rejected_reviews": {"https://vibes.ai/t1": "bad motion"},
+                        "submitted_prompt": "Rejected scene 3",
+                    }
+                },
+            }
+        }
+        c.update(proj, st)
+
+        examples = vibes_runner._approved_prompt_examples(plan_obj, compiled, st, exclude_scene=2, limit=3)
+        self.assertEqual([win_multiline], examples)
+
+        msg = chatgpt_runner._build_rewrite_thread_message(
+            "SCENE 02 — Failed",
+            winning_examples=examples,
+            failure_reason="Something went wrong",
+        )
+        self.assertIn(win_multiline, msg)
+        self.assertIn("EXACT style, multiline format", msg)
+        self.assertTrue(msg.endswith("Rewrite this prompt."))
+
+        # After 2 ChatGPT recreations fail with transient errors, primary worker spills immediately instead of 10-retry quota drain.
+        st["vibes_batches"]["2"] = {
+            "active_batch_id": "b-2",
+            "chatgpt_rewrite_count": 2,
+            "llm_rewrite_tried": True,
+            "transient_retry_count": 0,
+            "batches": {"b-2": {"id": "b-2"}},
+        }
+        with self.assertRaises(vibes_runner._SpilloverScene):
+            vibes_runner._prepare_retry_or_raise(
+                proj,
+                st,
+                plan_obj["scenes"][1],
+                "Already twice rewritten",
+                {"id": "b-2", "take_urls": [], "provider_error": "Something went wrong. Try again."},
+                {2: 1},
+                1,
+                plan=plan_obj,
+                compiled=compiled,
+                spillover_origin="primary",
+                chatgpt_rewrite_fn=lambda p, **kw: p,
+            )
+
+        # Single-account mode (spillover_origin=None) allows at most 1 final transient retry after 2 ChatGPT rewrites, then stops instead of 10-retry spam.
+        st["vibes_batches"]["2"]["active_batch_id"] = "b-2"
+        st["vibes_batches"]["2"]["transient_retry_count"] = 0
+        final_try = vibes_runner._prepare_retry_or_raise(
+            proj,
+            st,
+            plan_obj["scenes"][1],
+            "Already twice rewritten",
+            {"id": "b-2", "take_urls": [], "provider_error": "Something went wrong. Try again."},
+            {2: 1},
+            1,
+            plan=plan_obj,
+            compiled=compiled,
+            spillover_origin=None,
+            chatgpt_rewrite_fn=lambda p, **kw: p,
+        )
+        self.assertEqual("Already twice rewritten", final_try)
+        self.assertEqual(1, st["vibes_batches"]["2"]["transient_retry_count"])
+        st["vibes_batches"]["2"]["active_batch_id"] = "b-2b"
+        st["vibes_batches"]["2"]["batches"]["b-2b"] = {"id": "b-2b"}
+        with self.assertRaises(RuntimeError):
+            vibes_runner._prepare_retry_or_raise(
+                proj,
+                st,
+                plan_obj["scenes"][1],
+                "Already twice rewritten",
+                {"id": "b-2b", "take_urls": [], "provider_error": "Something went wrong. Try again."},
+                {2: 1},
+                1,
+                plan=plan_obj,
+                compiled=compiled,
+                spillover_origin=None,
+                chatgpt_rewrite_fn=lambda p, **kw: p,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

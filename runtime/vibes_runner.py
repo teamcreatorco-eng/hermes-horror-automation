@@ -2416,19 +2416,70 @@ _DEFAULT_WINNING_PROMPT_EXAMPLE = (
 
 
 def _approved_prompt_examples(plan: dict, compiled: dict | None, state: dict, exclude_scene: int, limit: int = 3) -> list[str]:
-    """Return up to `limit` proven passing Vibes prompts from selected scenes (or canonical winning template)."""
+    """Return up to `limit` proven passing video prompts from selected/clean scenes (or canonical winning template)."""
     motions = (compiled or {}).get("motions") or {}
     with _STATE_LOCK:
         selections = dict(state.get("selections") or {})
         vibes_batches = deepcopy(state.get("vibes_batches") or {})
+        muse_batches = deepcopy(state.get("muse_batches") or {})
+
+    def _is_vibes_clean_pass(b_obj: object, *, require_unrejected: bool) -> bool:
+        if not isinstance(b_obj, dict) or not b_obj.get("take_urls") or (b_obj.get("provider_error") or "").strip():
+            return False
+        if require_unrejected:
+            rejected = b_obj.get("rejected_reviews") or {}
+            if isinstance(rejected, dict) and len(rejected) >= len(b_obj.get("take_urls") or []):
+                return False
+        return True
+
+    def _is_muse_clean_pass(b_obj: object) -> bool:
+        return (
+            isinstance(b_obj, dict)
+            and b_obj.get("phase") in ("generated", "selected")
+            and not (b_obj.get("error") or "").strip()
+        )
+
+    def _scene_has_failed_batch(scene_key: str) -> bool:
+        v_batches = (vibes_batches.get(scene_key) or {}).get("batches") or {}
+        for b_obj in v_batches.values():
+            if not isinstance(b_obj, dict):
+                continue
+            if (b_obj.get("provider_error") or "").strip() or (b_obj.get("error") or "").strip():
+                return True
+            take_urls = b_obj.get("take_urls") or []
+            rejected = b_obj.get("rejected_reviews") or {}
+            if take_urls and isinstance(rejected, dict) and len(rejected) >= len(take_urls) and scene_key not in selections:
+                return True
+        m_batches = (muse_batches.get(scene_key) or {}).get("batches") or {}
+        for b_obj in m_batches.values():
+            if not isinstance(b_obj, dict):
+                continue
+            if (b_obj.get("error") or "").strip() or b_obj.get("phase") == "failed":
+                return True
+        return False
 
     def _winning_submitted(scene_key: str) -> str:
         batches = (vibes_batches.get(scene_key) or {}).get("batches") or {}
+        is_selected = scene_key in selections
         for b_obj in reversed(list(batches.values())):
-            if isinstance(b_obj, dict) and b_obj.get("take_urls") and not b_obj.get("provider_error"):
+            if _is_vibes_clean_pass(b_obj, require_unrejected=not is_selected):
                 sub = str(b_obj.get("submitted_prompt") or "").strip()
                 if sub:
                     return sub
+        m_node = muse_batches.get(scene_key) or {}
+        m_batches = m_node.get("batches") or {}
+        for b_obj in reversed(list(m_batches.values())):
+            if _is_muse_clean_pass(b_obj):
+                rewritten_multiline = str(m_node.get("last_rewritten_prompt") or "").strip()
+                if rewritten_multiline:
+                    return rewritten_multiline
+                compiled_p = ((motions.get(scene_key) or {}).get("prompt") or "").strip()
+                if compiled_p:
+                    return compiled_p
+                raw_mp = str(b_obj.get("prompt") or "").strip()
+                stripped = re.sub(r"^Animate\s+this\s+still[^:]*:\s*", "", raw_mp, flags=re.I).strip()
+                if stripped:
+                    return stripped
         return ""
 
     examples: list[str] = []
@@ -2442,8 +2493,12 @@ def _approved_prompt_examples(plan: dict, compiled: dict | None, state: dict, ex
             seen.add(int(k))
         if len(examples) >= limit:
             return examples
-    for k, node in sorted(vibes_batches.items(), key=lambda kv: int(kv[0]) if str(kv[0]).isdigit() else 9999):
-        if not str(k).isdigit() or int(k) == exclude_scene or int(k) in seen:
+    batch_keys = sorted(
+        {k for k in (*vibes_batches.keys(), *muse_batches.keys()) if str(k).isdigit()},
+        key=lambda x: int(x),
+    )
+    for k in batch_keys:
+        if int(k) == exclude_scene or int(k) in seen:
             continue
         sub = _winning_submitted(str(k))
         if sub:
@@ -2455,8 +2510,7 @@ def _approved_prompt_examples(plan: dict, compiled: dict | None, state: dict, ex
         sn = int(sc["scene"])
         if sn == exclude_scene or sn in seen:
             continue
-        batches = (vibes_batches.get(str(sn)) or {}).get("batches") or {}
-        if any(isinstance(b_obj, dict) and _is_prompt_moderation_error(b_obj.get("provider_error", "")) for b_obj in batches.values()):
+        if _scene_has_failed_batch(str(sn)):
             continue
         prompt_text = ((motions.get(str(sn)) or {}).get("prompt") or "").strip()
         if prompt_text:
@@ -2709,7 +2763,7 @@ _WRONG_START_FRAME_RE = re.compile(
     r"wrong\s+start\s+frame\s+source|does\s+not\s+match\s+uploaded|timed\s+out\s+waiting\s+to\s+attach",
     re.I,
 )
-_MAX_TRANSIENT_VIBES_RETRIES = 10
+_MAX_TRANSIENT_VIBES_RETRIES = 3
 _MAX_RATE_LIMIT_VIBES_RETRIES = 15
 _MAX_WRONG_FRAME_RETRIES = 6
 
@@ -3087,10 +3141,13 @@ def _prepare_retry_or_raise(
             transient_used_pre = int(node.get("transient_retry_count", 0))
         if spillover_origin is not None and is_rate_limit and not batch.get("take_urls"):
             _record_replacement_and_clear(path, state, n, batch["id"])
-            rewritten = _rewrite_motion_prompt_from_approved(
-                scene, plan, compiled, state, current_prompt, provider_err, llm_fn=llm_rewrite_fn, allow_live_llm=allow_live_llm
-            )
-            raise _SpilloverScene(scene, spillover_origin, rewritten, provider_err or "rate limit")
+            if chatgpt_rewrite_fn is not None and llm_rewrite_fn is None and chatgpt_tries < 2:
+                spill_prompt = current_prompt
+            else:
+                spill_prompt = _rewrite_motion_prompt_from_approved(
+                    scene, plan, compiled, state, current_prompt, provider_err, llm_fn=llm_rewrite_fn, allow_live_llm=allow_live_llm
+                )
+            raise _SpilloverScene(scene, spillover_origin, spill_prompt, provider_err or "rate limit")
         should_skip_rewrite_for_throttle = bool(
             is_rate_limit
             and chatgpt_rewrite_fn is not None
@@ -3182,7 +3239,9 @@ def _prepare_retry_or_raise(
         with _STATE_LOCK:
             node = state.setdefault("vibes_batches", {}).setdefault(str(n), {})
             transient_used = int(node.get("transient_retry_count", 0))
-            if transient_used < _MAX_TRANSIENT_VIBES_RETRIES:
+            cg_done = int(node.get("chatgpt_rewrite_count", 0)) >= 2 or bool(node.get("llm_rewrite_tried"))
+            transient_cap = (0 if spillover_origin is not None else 1) if cg_done else _MAX_TRANSIENT_VIBES_RETRIES
+            if transient_used < transient_cap:
                 node["transient_retry_count"] = transient_used + 1
                 node["active_batch_id"] = None
                 _save_state(path, state)

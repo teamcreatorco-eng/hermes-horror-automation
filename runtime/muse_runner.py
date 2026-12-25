@@ -27,17 +27,23 @@ from runtime.browser_session import (
 from runtime.run_lifecycle import require_active
 from runtime.ui_actions import click_control, fill_control, find_first
 from runtime.vibes_runner import (
+    _ChatGPTRewriteBroker,
     _PROGRESS_LOCK,
     _STATE_LOCK,
+    _THREAD_TICK_STATE,
+    _approved_prompt_examples,
     _format_scene_range,
     _initial_scene_motion_prompt,
+    _norm_text,
+    _normalize_chatgpt_moderation_rewrite,
     _page_closed,
     _rewrite_motion_prompt_from_approved,
     _sanitize_vibes_handles_for_submit,
     _save_state,
     _sleep_with_page_check,
+    _try_chatgpt_rewrite,
 )
-from runtime.visual_prompts import COMPILER_VERSION, compile_plan
+from runtime.visual_prompts import COMPILER_VERSION, compile_plan, diagnose_vibes_prompt
 
 _ORIG_OPEN_SESSION = open_session
 _ORIG_DETECT_SECONDARY_PROFILE = detect_secondary_profile
@@ -1017,6 +1023,7 @@ def _build_muse_request(path: Path, scene: dict, compiled: dict, state: dict) ->
         "scene": scene,
         "opening_file": opening_file,
         "input_sha256": input_sha,
+        "source_prompt": normalized,
         "motion_prompt": _build_muse_prompt(normalized),
     }
 
@@ -1097,6 +1104,8 @@ def _run_muse_account(
     total_scenes: int,
     vision_fn,
     has_peers: bool = False,
+    chatgpt_rewrite_fn=None,
+    chatgpt_broker=None,
 ) -> dict:
     """Execute up to 4 fresh chat tabs concurrently inside one Chrome browser profile."""
     if not scenes:
@@ -1118,283 +1127,353 @@ def _run_muse_account(
                 if u:
                     used_urls.add(u)
 
-    with open_session(profile_dir=profile_dir, download_dir=download_dir) as (context, actual_dl_dir):
-        lead_page = select_page(context, ("muse.ai", "auth.muse.ai"))
-        lead_page.goto(selectors.MUSE_NEW_CHAT_URL, wait_until="domcontentloaded")
-        _sleep_with_page_check(lead_page, _ui_settle(1.0, poll_seconds), "Muse primary tab closed while checking session.")
-        _wait_muse_session_settled(lead_page, poll_seconds=poll_seconds)
-        if _is_login_required(lead_page):
-            if account_label == "primary":
-                notify_owner_login(
-                    f"Sign into Muse.ai ({selectors.MUSE_URL}) in the automation Chrome window to continue."
-                )
-            raise _MuseLoginRequired(
-                f"Muse.ai {account_label} account ({profile_dir}) requires owner sign-in in Chrome "
-                "(automation cannot run `studio.py login`; sign in inside the open Chrome window or run `python studio.py login --muse-only` in your terminal)."
-            )
-        if _is_waitlist_or_no_access(lead_page):
-            raise _MuseUnavailable(
-                f"Muse.ai {account_label} account ({profile_dir}) is gated on the /access waitlist and cannot generate videos yet."
-            )
-        if open_session is _ORIG_OPEN_SESSION:
-            with _STATE_LOCK:
-                c.touch_session(
-                    "muse" if account_label == "primary" else "muse_secondary",
-                    url=selectors.MUSE_URL,
-                    evidence=f"Verified signed-in Muse.ai ({account_label}) session in {profile_dir}",
-                )
-
-        reattach_queue: list[tuple[dict, str, str]] = []
-        remaining_queue: list[dict] = []
-        for req in queue:
-            n = req["scene"]["scene"]
-            with _STATE_LOCK:
-                node = state.get("muse_batches", {}).get(str(n), {})
-                active_id = node.get("active_batch_id")
-                existing = node.get("batches", {}).get(active_id) if active_id else None
-            conv_url = _extract_thread_url(existing.get("conversation_url") or "") if existing else ""
-            if _is_reattachable_batch(existing, account=account_label, plan_hash=plan_hash, input_sha=req["input_sha256"]):
-                if existing.get("phase") == "failed":
-                    with _STATE_LOCK:
-                        existing["phase"] = "submitted"
-                        existing["error"] = ""
-                        _save_state(path, state)
-                used_urls.add(conv_url)
-                reattach_queue.append((req, active_id, conv_url))
-            else:
-                remaining_queue.append(req)
-        queue = remaining_queue
-
-        gen_count = max(1, min(int(tabs_per_account), len(reattach_queue) + len(queue)))
-        gen_tabs = [lead_page] + [context.new_page() for _ in range(gen_count - 1)]
-        for t_idx in range(1, gen_count):
-            if t_idx >= len(reattach_queue):
-                gen_tabs[t_idx].goto(selectors.MUSE_NEW_CHAT_URL, wait_until="domcontentloaded")
-        dl_tab = None
-
-        def _ensure_dl_tab():
-            nonlocal dl_tab
-            if dl_tab is not None and not _page_closed(dl_tab):
-                return dl_tab
-            if not any(not _page_closed(t) for t in gen_tabs):
-                raise RuntimeError(f"Muse {account_label} browser closed unexpectedly.")
-            dl_tab = context.new_page()
-            return dl_tab
-
-        slots: list[dict | None] = [None] * gen_count
-        last_submit_at = 0.0
-        vlm_outage_reason: str | None = None
-
-        def _requeue_rewritten(target_req: dict, reason_msg: str) -> None:
-            rewritten = _rewrite_motion_prompt_from_approved(
-                target_req["scene"],
-                plan,
-                compiled,
-                state,
-                target_req["motion_prompt"],
-                reason_msg,
-                allow_live_llm=(vision_fn is vision_fallback.call_vision_json),
-            )
-            cleaned_rewrite = _sanitize_vibes_handles_for_submit(rewritten)
-            queue.append({**target_req, "motion_prompt": _build_muse_prompt(cleaned_rewrite)})
-
-        def _handle_account_limit(err_msg: str, target_req: dict, batch_id: str | None) -> None:
-            n = target_req["scene"]["scene"]
-            low = err_msg.lower()
-            permanent_quota = any(tok in low for tok in ("daily limit", "monthly limit", "out of credits", "insufficient credits", "upgrade your plan"))
-            if has_peers or permanent_quota:
-                raise _MuseUnavailable(f"{account_label}: {err_msg}")
-            if attempts_by_scene[n] < max_attempts:
-                cooldown = 45.0 if float(poll_seconds) >= 0.5 else 0.05
-                sleep_pg = next((t for t in gen_tabs if not _page_closed(t)), None)
-                if sleep_pg is not None:
-                    _sleep_with_page_check(sleep_pg, cooldown, f"Muse {account_label} browser closed during rate-limit cooldown.")
-                _requeue_rewritten(target_req, err_msg)
-            else:
-                failed[n] = err_msg
-
-        def _fill_idle_slots() -> None:
-            nonlocal last_submit_at
-            for idx, slot in enumerate(slots):
-                if slot is not None:
-                    continue
-                if reattach_queue:
-                    r_req, r_bid, r_url = reattach_queue.pop(0)
-                    r_n = r_req["scene"]["scene"]
-                    gen_tabs[idx].goto(r_url, wait_until="domcontentloaded")
-                    slots[idx] = {
-                        "req": r_req,
-                        "batch_id": r_bid,
-                        "conversation_url": r_url,
-                        "submitted_mono": time.monotonic(),
-                    }
-                    attempts_by_scene[r_n] = max(1, attempts_by_scene[r_n])
-                    continue
-                if not queue:
-                    continue
-                if last_submit_at and (time.monotonic() - last_submit_at) < max(0.0, float(submit_gap_seconds)):
-                    break
-                req = queue.pop(0)
-                n = req["scene"]["scene"]
-                attempts_by_scene[n] += 1
-                try:
-                    submitted = _submit_muse_scene(
-                        gen_tabs[idx],
-                        idx,
-                        account_label,
-                        path,
-                        plan_hash,
-                        state,
-                        req,
-                        used_urls,
-                        poll_seconds=poll_seconds,
-                        vision_fn=vision_fn,
+    try:
+        with open_session(profile_dir=profile_dir, download_dir=download_dir) as (context, actual_dl_dir):
+            lead_page = select_page(context, ("muse.ai", "auth.muse.ai"))
+            if account_label == "primary" and chatgpt_broker is not None:
+                chatgpt_broker.attach_primary(context, lead_page)
+                _THREAD_TICK_STATE.tick_cb = chatgpt_broker.service_pending
+            try:
+                lead_page.goto(selectors.MUSE_NEW_CHAT_URL, wait_until="domcontentloaded")
+                _sleep_with_page_check(lead_page, _ui_settle(1.0, poll_seconds), "Muse primary tab closed while checking session.")
+                _wait_muse_session_settled(lead_page, poll_seconds=poll_seconds)
+                if _is_login_required(lead_page):
+                    if account_label == "primary":
+                        notify_owner_login(
+                            f"Sign into Muse.ai ({selectors.MUSE_URL}) in the automation Chrome window to continue."
+                        )
+                    raise _MuseLoginRequired(
+                        f"Muse.ai {account_label} account ({profile_dir}) requires owner sign-in in Chrome "
+                        "(automation cannot run `studio.py login`; sign in inside the open Chrome window or run `python studio.py login --muse-only` in your terminal)."
                     )
-                    slots[idx] = submitted
-                    last_submit_at = time.monotonic()
-                except _MuseUnavailable:
-                    raise
-                except _MuseLoginRequired:
-                    raise
-                except _MuseAccountLimited as lim_exc:
-                    _handle_account_limit(str(lim_exc), req, None)
-                except Exception as exc:
-                    if attempts_by_scene[n] < max_attempts:
-                        queue.append(req)
+                if _is_waitlist_or_no_access(lead_page):
+                    raise _MuseUnavailable(
+                        f"Muse.ai {account_label} account ({profile_dir}) is gated on the /access waitlist and cannot generate videos yet."
+                    )
+                if open_session is _ORIG_OPEN_SESSION:
+                    with _STATE_LOCK:
+                        c.touch_session(
+                            "muse" if account_label == "primary" else "muse_secondary",
+                            url=selectors.MUSE_URL,
+                            evidence=f"Verified signed-in Muse.ai ({account_label}) session in {profile_dir}",
+                        )
+
+                reattach_queue: list[tuple[dict, str, str]] = []
+                remaining_queue: list[dict] = []
+                for req in queue:
+                    n = req["scene"]["scene"]
+                    with _STATE_LOCK:
+                        node = state.get("muse_batches", {}).get(str(n), {})
+                        active_id = node.get("active_batch_id")
+                        existing = node.get("batches", {}).get(active_id) if active_id else None
+                    conv_url = _extract_thread_url(existing.get("conversation_url") or "") if existing else ""
+                    if _is_reattachable_batch(existing, account=account_label, plan_hash=plan_hash, input_sha=req["input_sha256"]):
+                        if existing.get("phase") == "failed":
+                            with _STATE_LOCK:
+                                existing["phase"] = "submitted"
+                                existing["error"] = ""
+                                _save_state(path, state)
+                        used_urls.add(conv_url)
+                        reattach_queue.append((req, active_id, conv_url))
                     else:
-                        failed[n] = str(exc)
+                        remaining_queue.append(req)
+                queue = remaining_queue
 
-        _fill_idle_slots()
+                gen_count = max(1, min(int(tabs_per_account), len(reattach_queue) + len(queue)))
+                gen_tabs = [lead_page] + [context.new_page() for _ in range(gen_count - 1)]
+                for t_idx in range(1, gen_count):
+                    if t_idx >= len(reattach_queue):
+                        gen_tabs[t_idx].goto(selectors.MUSE_NEW_CHAT_URL, wait_until="domcontentloaded")
+                dl_tab = None
 
-        while queue or reattach_queue or any(s is not None for s in slots) or dl_queue:
-            require_active(path)
+                def _ensure_dl_tab():
+                    nonlocal dl_tab
+                    if dl_tab is not None and not _page_closed(dl_tab):
+                        return dl_tab
+                    if not any(not _page_closed(t) for t in gen_tabs):
+                        raise RuntimeError(f"Muse {account_label} browser closed unexpectedly.")
+                    dl_tab = context.new_page()
+                    return dl_tab
 
-            # 1. Process ready downloads (reusing captured blob/MP4 directly; opening download tab lazily only if needed).
-            while dl_queue:
-                item = dl_queue.pop(0)
-                n = item["req"]["scene"]["scene"]
-                try:
-                    ok, reason = _finalize_muse_download(
-                        _ensure_dl_tab,
-                        path,
-                        plan,
-                        compiled,
-                        state,
-                        item,
-                        actual_dl_dir,
-                        poll_seconds=poll_seconds,
-                        vision_fn=vision_fn,
-                        vision_max_retries=(0 if vlm_outage_reason else None),
-                    )
-                except _MuseVisionError as exc:
-                    err_text = str(exc)
-                    low = err_text.lower()
-                    if vision_fn is vision_fallback.call_vision_json and any(
-                        tok in low for tok in ("http 503", "http 401", "http 403", "no nvidia_api_key")
-                    ):
-                        vlm_outage_reason = err_text
-                    # Preserve generated clip, MP4 path, and contact sheet; do NOT rewrite or regenerate on VLM error.
-                    vision_failed[n] = err_text
-                    failed[n] = err_text
-                    continue
-                except Exception as exc:
-                    ok, reason = False, str(exc)
+                slots: list[dict | None] = [None] * gen_count
+                last_submit_at = 0.0
+                vlm_outage_reason: str | None = None
 
-                if ok:
-                    selected.append(n)
+                def _requeue_rewritten(target_req: dict, reason_msg: str) -> None:
+                    sn = target_req["scene"]["scene"]
+                    raw_source = str(target_req.get("source_prompt") or target_req["motion_prompt"] or "").strip()
+                    clean_failed = re.sub(r"^Animate\s+this\s+still[^:]*:\s*", "", raw_source, flags=re.I).strip() or raw_source
+                    rewritten = ""
+                    used_cg = False
                     with _STATE_LOCK:
-                        done_count = sum(
-                            1
-                            for sc in plan["scenes"]
-                            if (state.get("selections") or {}).get(str(sc["scene"]), {}).get("plan_sha256") == plan_hash
+                        m_node = (state.get("muse_batches") or {}).get(str(sn)) or {}
+                        cg_tries = int(m_node.get("chatgpt_rewrite_count", 0))
+                    if chatgpt_rewrite_fn is not None and cg_tries < 2:
+                        winning_examples = _approved_prompt_examples(plan, compiled, state, sn, limit=3)
+                        cg_reply = _try_chatgpt_rewrite(
+                            clean_failed,
+                            chatgpt_rewrite_fn,
+                            winning_examples=winning_examples,
+                            failure_reason=reason_msg,
+                            worker_label=f"Muse {account_label}",
                         )
-                    with _PROGRESS_LOCK:
-                        progress.update(f"Muse.ai scene {n} ready ({done_count}/{total_scenes} clips selected)")
-                elif attempts_by_scene[n] < max_attempts:
-                    _requeue_rewritten(item["req"], reason)
-                else:
-                    failed[n] = reason
-
-            # 2. Fill idle generator tabs (reattach existing threads first, else launch at most one per submit_gap_seconds cadence).
-            _fill_idle_slots()
-
-            # 3. Poll all busy generator tabs cleanly; queue finished jobs for `dl_tab` and free the slot.
-            for idx, slot in enumerate(slots):
-                if slot is None:
-                    continue
-                req = slot["req"]
-                n = req["scene"]["scene"]
-                snap = _inspect_muse_tab_state(gen_tabs[idx], slot["conversation_url"])
-                if snap["closed"]:
-                    raise RuntimeError(f"Muse {account_label} generator tab {idx + 1} was closed.")
-                if snap["login"]:
-                    raise _MuseLoginRequired(f"Muse.ai {account_label} session signed out while generating scene {n}.")
-                if snap["region_error"]:
-                    with _STATE_LOCK:
-                        node = state["muse_batches"][str(n)]["batches"][slot["batch_id"]]
-                        node["phase"] = "failed"
-                        node["error"] = snap["region_error"]
-                        _save_state(path, state)
-                    raise _MuseUnavailable(f"{account_label}: {snap['region_error']}")
-
-                conv_url = snap.get("conversation_url") or slot["conversation_url"]
-                slot["conversation_url"] = conv_url
-                elapsed = time.monotonic() - slot["submitted_mono"]
-
-                if snap["video_src"] or (not snap["generating"] and (snap["has_download_btn"] or snap.get("has_video_wrapper"))):
-                    pre_blob_path = None
-                    candidate_tmp = Path(actual_dl_dir) / f"muse-{path.parent.name}-scene-{n:03}-{slot['batch_id']}-blob.mp4"
-                    captured_src = snap["video_src"]
-                    if not captured_src and snap.get("has_video_wrapper"):
-                        revealed_src, saved_pre = _reveal_and_capture_muse_video(
-                            gen_tabs[idx],
-                            candidate_tmp,
-                            conversation_url=conv_url,
-                            poll_seconds=poll_seconds,
+                        if cg_reply:
+                            normalized_cg = _normalize_chatgpt_moderation_rewrite(cg_reply, scene=target_req["scene"])
+                            if normalized_cg:
+                                diag_cg = diagnose_vibes_prompt(
+                                    normalized_cg,
+                                    audio_mode=target_req["scene"].get("audio_mode", "narration"),
+                                    apply_fix=True,
+                                )
+                                if not diag_cg["ok"] and diag_cg["fixed_prompt"]:
+                                    normalized_cg = diag_cg["fixed_prompt"]
+                            if normalized_cg and _norm_text(normalized_cg) != _norm_text(clean_failed):
+                                rewritten = normalized_cg
+                                used_cg = True
+                    if not rewritten:
+                        rewritten = _rewrite_motion_prompt_from_approved(
+                            target_req["scene"],
+                            plan,
+                            compiled,
+                            state,
+                            clean_failed,
+                            reason_msg,
+                            allow_live_llm=(vision_fn is vision_fallback.call_vision_json),
                         )
-                        if revealed_src:
-                            captured_src = revealed_src
-                        if saved_pre and saved_pre.is_file():
-                            pre_blob_path = saved_pre
-                    elif captured_src:
-                        if _save_blob_or_url_video(gen_tabs[idx], captured_src, candidate_tmp):
-                            pre_blob_path = candidate_tmp
+                    cleaned_rewrite = _sanitize_vibes_handles_for_submit(rewritten)
                     with _STATE_LOCK:
-                        node = state["muse_batches"][str(n)]["batches"][slot["batch_id"]]
-                        node["phase"] = "generated"
-                        node["conversation_url"] = conv_url
-                        node["video_url"] = captured_src or snap["download_href"] or conv_url
+                        m_node = state.setdefault("muse_batches", {}).setdefault(
+                            str(sn), {"active_batch_id": None, "batches": {}}
+                        )
+                        m_node.setdefault("active_batch_id", None)
+                        m_node.setdefault("batches", {})
+                        if used_cg:
+                            next_cg = int(m_node.get("chatgpt_rewrite_count", 0)) + 1
+                            m_node["chatgpt_rewrite_count"] = next_cg
+                            m_node["last_rewritten_prompt"] = cleaned_rewrite
+                            print(
+                                f"[Muse {account_label}] Scene {sn} failed ({reason_msg or 'rejected'}); "
+                                f"asked ChatGPT thread to recreate prompt matching winning style (try #{next_cg}).",
+                                flush=True,
+                            )
+                        elif cleaned_rewrite:
+                            m_node["last_rewritten_prompt"] = cleaned_rewrite
                         _save_state(path, state)
-                    dl_queue.append(
+                    queue.append(
                         {
-                            "req": req,
-                            "batch_id": slot["batch_id"],
-                            "conversation_url": conv_url,
-                            "video_url": snap["download_href"] or captured_src,
-                            "pre_downloaded_path": pre_blob_path,
+                            **target_req,
+                            "source_prompt": cleaned_rewrite,
+                            "motion_prompt": _build_muse_prompt(cleaned_rewrite),
                         }
                     )
-                    slots[idx] = None
-                elif snap["error"] or elapsed > float(timeout_seconds):
-                    err = snap["error"] or f"Muse timed out after {int(elapsed)}s on scene {n}."
-                    with _STATE_LOCK:
-                        node = state["muse_batches"][str(n)]["batches"][slot["batch_id"]]
-                        node["phase"] = "failed"
-                        node["error"] = err
-                        _save_state(path, state)
-                    slots[idx] = None
-                    if snap.get("account_limit"):
-                        _handle_account_limit(err, req, slot["batch_id"])
-                    elif attempts_by_scene[n] < max_attempts:
-                        _requeue_rewritten(req, err)
-                    else:
-                        failed[n] = err
 
-            if any(s is not None for s in slots) or queue or reattach_queue:
-                sleep_tab = next((t for t in gen_tabs if not _page_closed(t)), None)
-                if sleep_tab is None:
-                    raise RuntimeError(f"Muse {account_label} browser closed unexpectedly.")
-                _sleep_with_page_check(sleep_tab, max(0.005, float(poll_seconds)), "Muse browser tab closed unexpectedly.")
+                def _handle_account_limit(err_msg: str, target_req: dict, batch_id: str | None) -> None:
+                    n = target_req["scene"]["scene"]
+                    low = err_msg.lower()
+                    permanent_quota = any(tok in low for tok in ("daily limit", "monthly limit", "out of credits", "insufficient credits", "upgrade your plan"))
+                    if has_peers or permanent_quota:
+                        raise _MuseUnavailable(f"{account_label}: {err_msg}")
+                    if attempts_by_scene[n] < max_attempts:
+                        cooldown = 45.0 if float(poll_seconds) >= 0.5 else 0.05
+                        sleep_pg = next((t for t in gen_tabs if not _page_closed(t)), None)
+                        if sleep_pg is not None:
+                            _sleep_with_page_check(sleep_pg, cooldown, f"Muse {account_label} browser closed during rate-limit cooldown.")
+                        _requeue_rewritten(target_req, err_msg)
+                    else:
+                        failed[n] = err_msg
+
+                def _fill_idle_slots() -> None:
+                    nonlocal last_submit_at
+                    for idx, slot in enumerate(slots):
+                        if slot is not None:
+                            continue
+                        if reattach_queue:
+                            r_req, r_bid, r_url = reattach_queue.pop(0)
+                            r_n = r_req["scene"]["scene"]
+                            gen_tabs[idx].goto(r_url, wait_until="domcontentloaded")
+                            slots[idx] = {
+                                "req": r_req,
+                                "batch_id": r_bid,
+                                "conversation_url": r_url,
+                                "submitted_mono": time.monotonic(),
+                            }
+                            attempts_by_scene[r_n] = max(1, attempts_by_scene[r_n])
+                            continue
+                        if not queue:
+                            continue
+                        if last_submit_at and (time.monotonic() - last_submit_at) < max(0.0, float(submit_gap_seconds)):
+                            break
+                        req = queue.pop(0)
+                        n = req["scene"]["scene"]
+                        attempts_by_scene[n] += 1
+                        try:
+                            submitted = _submit_muse_scene(
+                                gen_tabs[idx],
+                                idx,
+                                account_label,
+                                path,
+                                plan_hash,
+                                state,
+                                req,
+                                used_urls,
+                                poll_seconds=poll_seconds,
+                                vision_fn=vision_fn,
+                            )
+                            slots[idx] = submitted
+                            last_submit_at = time.monotonic()
+                        except _MuseUnavailable:
+                            raise
+                        except _MuseLoginRequired:
+                            raise
+                        except _MuseAccountLimited as lim_exc:
+                            _handle_account_limit(str(lim_exc), req, None)
+                        except Exception as exc:
+                            if attempts_by_scene[n] < max_attempts:
+                                _requeue_rewritten(req, str(exc))
+                            else:
+                                failed[n] = str(exc)
+
+                _fill_idle_slots()
+
+                while queue or reattach_queue or any(s is not None for s in slots) or dl_queue:
+                    require_active(path)
+                    if account_label == "primary" and chatgpt_broker is not None:
+                        chatgpt_broker.service_pending()
+
+                    # 1. Process ready downloads (reusing captured blob/MP4 directly; opening download tab lazily only if needed).
+                    while dl_queue:
+                        item = dl_queue.pop(0)
+                        n = item["req"]["scene"]["scene"]
+                        try:
+                            ok, reason = _finalize_muse_download(
+                                _ensure_dl_tab,
+                                path,
+                                plan,
+                                compiled,
+                                state,
+                                item,
+                                actual_dl_dir,
+                                poll_seconds=poll_seconds,
+                                vision_fn=vision_fn,
+                                vision_max_retries=(0 if vlm_outage_reason else None),
+                            )
+                        except _MuseVisionError as exc:
+                            err_text = str(exc)
+                            low = err_text.lower()
+                            if vision_fn is vision_fallback.call_vision_json and any(
+                                tok in low for tok in ("http 503", "http 401", "http 403", "no nvidia_api_key")
+                            ):
+                                vlm_outage_reason = err_text
+                            # Preserve generated clip, MP4 path, and contact sheet; do NOT rewrite or regenerate on VLM error.
+                            vision_failed[n] = err_text
+                            failed[n] = err_text
+                            continue
+                        except Exception as exc:
+                            ok, reason = False, str(exc)
+
+                        if ok:
+                            selected.append(n)
+                            with _STATE_LOCK:
+                                done_count = sum(
+                                    1
+                                    for sc in plan["scenes"]
+                                    if (state.get("selections") or {}).get(str(sc["scene"]), {}).get("plan_sha256") == plan_hash
+                                )
+                            with _PROGRESS_LOCK:
+                                progress.update(f"Muse.ai scene {n} ready ({done_count}/{total_scenes} clips selected)")
+                        elif attempts_by_scene[n] < max_attempts:
+                            _requeue_rewritten(item["req"], reason)
+                        else:
+                            failed[n] = reason
+
+                    # 2. Fill idle generator tabs (reattach existing threads first, else launch at most one per submit_gap_seconds cadence).
+                    _fill_idle_slots()
+
+                    # 3. Poll all busy generator tabs cleanly; queue finished jobs for `dl_tab` and free the slot.
+                    for idx, slot in enumerate(slots):
+                        if slot is None:
+                            continue
+                        req = slot["req"]
+                        n = req["scene"]["scene"]
+                        snap = _inspect_muse_tab_state(gen_tabs[idx], slot["conversation_url"])
+                        if snap["closed"]:
+                            raise RuntimeError(f"Muse {account_label} generator tab {idx + 1} was closed.")
+                        if snap["login"]:
+                            raise _MuseLoginRequired(f"Muse.ai {account_label} session signed out while generating scene {n}.")
+                        if snap["region_error"]:
+                            with _STATE_LOCK:
+                                node = state["muse_batches"][str(n)]["batches"][slot["batch_id"]]
+                                node["phase"] = "failed"
+                                node["error"] = snap["region_error"]
+                                _save_state(path, state)
+                            raise _MuseUnavailable(f"{account_label}: {snap['region_error']}")
+
+                        conv_url = snap.get("conversation_url") or slot["conversation_url"]
+                        slot["conversation_url"] = conv_url
+                        elapsed = time.monotonic() - slot["submitted_mono"]
+
+                        if snap["video_src"] or (not snap["generating"] and (snap["has_download_btn"] or snap.get("has_video_wrapper"))):
+                            pre_blob_path = None
+                            candidate_tmp = Path(actual_dl_dir) / f"muse-{path.parent.name}-scene-{n:03}-{slot['batch_id']}-blob.mp4"
+                            captured_src = snap["video_src"]
+                            if not captured_src and snap.get("has_video_wrapper"):
+                                revealed_src, saved_pre = _reveal_and_capture_muse_video(
+                                    gen_tabs[idx],
+                                    candidate_tmp,
+                                    conversation_url=conv_url,
+                                    poll_seconds=poll_seconds,
+                                )
+                                if revealed_src:
+                                    captured_src = revealed_src
+                                if saved_pre and saved_pre.is_file():
+                                    pre_blob_path = saved_pre
+                            elif captured_src:
+                                if _save_blob_or_url_video(gen_tabs[idx], captured_src, candidate_tmp):
+                                    pre_blob_path = candidate_tmp
+                            with _STATE_LOCK:
+                                node = state["muse_batches"][str(n)]["batches"][slot["batch_id"]]
+                                node["phase"] = "generated"
+                                node["conversation_url"] = conv_url
+                                node["video_url"] = captured_src or snap["download_href"] or conv_url
+                                _save_state(path, state)
+                            dl_queue.append(
+                                {
+                                    "req": req,
+                                    "batch_id": slot["batch_id"],
+                                    "conversation_url": conv_url,
+                                    "video_url": snap["download_href"] or captured_src,
+                                    "pre_downloaded_path": pre_blob_path,
+                                }
+                            )
+                            slots[idx] = None
+                        elif snap["error"] or elapsed > float(timeout_seconds):
+                            err = snap["error"] or f"Muse timed out after {int(elapsed)}s on scene {n}."
+                            with _STATE_LOCK:
+                                node = state["muse_batches"][str(n)]["batches"][slot["batch_id"]]
+                                node["phase"] = "failed"
+                                node["error"] = err
+                                _save_state(path, state)
+                            slots[idx] = None
+                            if snap.get("account_limit"):
+                                _handle_account_limit(err, req, slot["batch_id"])
+                            elif attempts_by_scene[n] < max_attempts:
+                                _requeue_rewritten(req, err)
+                            else:
+                                failed[n] = err
+
+                    if any(s is not None for s in slots) or queue or reattach_queue:
+                        sleep_tab = next((t for t in gen_tabs if not _page_closed(t)), None)
+                        if sleep_tab is None:
+                            raise RuntimeError(f"Muse {account_label} browser closed unexpectedly.")
+                        _sleep_with_page_check(sleep_tab, max(0.005, float(poll_seconds)), "Muse browser tab closed unexpectedly.")
+            finally:
+                if account_label == "primary":
+                    _THREAD_TICK_STATE.tick_cb = None
+                    if chatgpt_broker is not None:
+                        chatgpt_broker.drain_and_detach_before_close()
+    finally:
+        if account_label == "primary" and chatgpt_broker is not None:
+            chatgpt_broker.mark_primary_closed()
 
     muse_failed = {k: v for k, v in failed.items() if k not in vision_failed}
     return {
@@ -1518,6 +1597,7 @@ def run_muse(
     clear_selections: bool = False,
     target_scenes: list[int] | set[int] | None = None,
     lock_held: bool = False,
+    chatgpt_rewrite_fn=None,
 ) -> dict:
     """Animate pending scenes on Muse.ai using all initialized Chromes x (4 completely fresh chat tabs per browser)."""
     if fresh_muse or clear_selections:
@@ -1575,6 +1655,21 @@ def run_muse(
     res_by_label: dict[str, dict] = {}
     selected_all: list[int] = []
     failed_all: dict[int, str] = {}
+    chatgpt_broker = (
+        _ChatGPTRewriteBroker(
+            path,
+            account_profiles[0][1],
+            timeout_seconds=max(90, min(240, int(timeout_seconds))),
+            poll_seconds=poll_seconds,
+        )
+        if chatgpt_rewrite_fn is None and open_session is _ORIG_OPEN_SESSION
+        else None
+    )
+    effective_cg_fn = (
+        chatgpt_rewrite_fn
+        if chatgpt_rewrite_fn is not None
+        else (chatgpt_broker.rewrite if chatgpt_broker is not None else None)
+    )
 
     def _execute_jobs(batch_jobs: list[tuple[str, Path, Path, list[dict]]]) -> None:
         peers = len(batch_jobs) > 1 or len(account_profiles) > 1
@@ -1599,6 +1694,8 @@ def run_muse(
                     total_scenes=total_scenes,
                     vision_fn=vision_fn,
                     has_peers=peers,
+                    chatgpt_rewrite_fn=effective_cg_fn,
+                    chatgpt_broker=chatgpt_broker,
                 )
                 res_by_label[label] = res
                 selected_all.extend(res["selected"])
@@ -1630,6 +1727,8 @@ def run_muse(
                     total_scenes=total_scenes,
                     vision_fn=vision_fn,
                     has_peers=True,
+                    chatgpt_rewrite_fn=effective_cg_fn,
+                    chatgpt_broker=chatgpt_broker,
                 ): label
                 for label, prof, dl, sc_list in batch_jobs
             }

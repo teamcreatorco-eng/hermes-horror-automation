@@ -636,25 +636,39 @@ def _extract_rewritten_prompt(reply_text: str) -> str:
     return cleaned or raw
 
 
+def _format_winning_example(text: str, max_chars: int = 900) -> str:
+    """Normalize line endings while preserving multiline prompt format and section boundaries."""
+    raw = str(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    lines = [ln.rstrip() for ln in raw.splitlines()]
+    collapsed = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+    if len(collapsed) <= max_chars:
+        return collapsed
+    cut = collapsed[:max_chars].rsplit("\n", 1)[0].strip()
+    if len(cut) >= 120:
+        return cut
+    return collapsed[:max_chars].rsplit(" ", 1)[0].strip()
+
+
 def _build_rewrite_thread_message(
     prompt_text: str,
     *,
     winning_examples: list[str] | tuple[str, ...] | None = None,
     failure_reason: str = "",
 ) -> str:
-    """Format failing prompt + winning examples with clear recreation instructions and direct thread rewrite cue."""
-    cleaned = (prompt_text or "").strip()
+    """Format failing prompt + winning examples preserving exact multiline style and recreation instructions."""
+    cleaned = _format_winning_example(prompt_text, max_chars=1400)
     clean_examples = [
-        " ".join(str(ex or "").split()).strip()[:420]
+        _format_winning_example(str(ex or ""), max_chars=900)
         for ex in (winning_examples or ())
         if str(ex or "").strip()
     ][:3]
     examples_block = ""
     if clean_examples:
-        numbered = "\n".join(f"{idx}. {ex}" for idx, ex in enumerate(clean_examples, 1))
+        numbered = "\n\n".join(f"Example {idx}:\n{ex}" for idx, ex in enumerate(clean_examples, 1))
         examples_block = (
             "\n\nWINNING PROMPTS THAT ALREADY SUCCEEDED IN THIS VIDEO "
-            "(our ideal successful prompt format that works every single time — match its exact structure, calm visual simplicity, and length):\n"
+            "(our ideal successful prompt style and format that generates cleanly — "
+            "recreate the failed scene prompt matching this EXACT format, section order, length, calm visual simplicity, and tone):\n"
             f"{numbered}"
         )
     reason_raw = (failure_reason or "").strip()
@@ -667,15 +681,15 @@ def _build_rewrite_thread_message(
         f"The AI video generator rejected that prompt under content moderation{reason_note}."
         if is_moderation_err
         else (
-            f"The AI video generator failed to generate this scene{reason_note}. "
-            "Do NOT reuse the same failed phrasing or repeat a moderation/content-policy trigger — "
-            "recreate this prompt in the exact clean format of the ideal successful prompt(s) above."
+            f"The AI video generator failed to generate this scene{reason_note}."
         )
     )
     guidance = (
         f"{lead} "
-        "Do NOT just swap 2 synonyms — substantially simplify and recreate it under 500 characters "
-        "(aim for 240-380 chars matching the ideal successful winning examples from this project) using 1 calm, observable physical micro-motion "
+        "Any failed generation wastes video generation limits, so do NOT keep or lightly tweak the failed phrasing — "
+        "recreate this new scene prompt matching the EXACT style, multiline format, structure, length, and calm simplicity "
+        "of the ideal winning prompt(s) above (while keeping this scene's story moment and @CHAR tags). "
+        "Keep it strictly under 500 characters (aim for 240-380 chars matching the winning examples) using 1 calm, observable physical micro-motion "
         "(subtle gaze shift, gentle lamp raise, slow head tilt) and 1 atmospheric detail "
         "(warm lamp flicker, drifting ground mist, swaying leaves, loose hair strands in breeze) plus smooth CAMERA MOVEMENT. "
         "Keep it content moderation safe: remove ALL triggers such as tears/crying, saree pallu/dupatta/torn-blouse/clothing sway, 'exposed' roots or skin, "
@@ -688,7 +702,7 @@ def _build_rewrite_thread_message(
     )
     if not cleaned:
         return f"{examples_block.lstrip()}\n\n{guidance}".strip() if examples_block else "Rewrite this prompt."
-    return f"{cleaned}{examples_block}\n\n{guidance}"
+    return f"FAILED PROMPT TO RECREATE:\n{cleaned}{examples_block}\n\n{guidance}"
 
 
 _SIMPLIFY_FIRST_LINE = (
@@ -911,9 +925,10 @@ def _build_fresh_rewrite_message(
     """Build a self-contained prompt when opening a fresh ChatGPT thread after context exhaustion."""
     cleaned = (prompt_text or "").strip()
     return (
-        "Rewrite and simplify this image-to-video animation prompt for AI video generation so it is clear, calm, and policy-safe. "
-        "Keep the exact SCENE header, CLIP LENGTH, SCENE ACTION (keeping all @CHAR tags), MOUTH / DIALOGUE RULE, and CAMERA MOVEMENT, "
-        "and return ONLY the rewritten prompt without extra commentary:\n\n"
+        "Recreate this image-to-video animation prompt for AI video generation so it is clear, calm, and policy-safe. "
+        "Match the exact style, multiline format, structure, length, and calm simplicity of the winning prompt reference(s) below "
+        "(keeping SCENE header, CLIP LENGTH, SCENE ACTION with all @CHAR tags, quiet closed-mouth rule, and CAMERA MOVEMENT where used). "
+        "Return ONLY the recreated prompt without extra commentary:\n\n"
         f"{_build_rewrite_thread_message(cleaned, winning_examples=winning_examples, failure_reason=failure_reason)}"
     )
 

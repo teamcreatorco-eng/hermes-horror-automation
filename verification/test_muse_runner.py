@@ -1193,3 +1193,108 @@ class MuseRunnerAndHybridTests(unittest.TestCase):
         self.assertTrue(all(cnt <= 4 for cnt in seen_pages_by_acct["acct1"]))
         self.assertTrue(all(cnt <= 4 for cnt in seen_pages_by_acct["acct3"]))
         self.assertEqual(12, len(set(submissions_by_acct["acct1"] + submissions_by_acct["acct3"])))
+
+    def test_muse_wave1_failure_calls_chatgpt_with_winning_multiline_example(self):
+        plan_path = self._setup_project(shots=2, video_provider="muse", name="muse-wave1-cg")
+        st = c.read(plan_path.with_name("state.json"))
+        plan_obj = c.read(plan_path)
+        compiled = c.read(plan_path.with_name("visual-prompts.json"))
+        win_multiline = (
+            "SCENE 01 — Brass Lamp\n"
+            "CLIP LENGTH: 5 seconds\n"
+            "SCENE ACTION: @CHAR-01-MEERA lowers the brass lamp slowly while dust floats.\n"
+            "CAMERA MOVEMENT: Slow pan."
+        )
+        compiled["motions"]["1"]["prompt"] = win_multiline
+        c.save(plan_path.with_name("visual-prompts.json"), compiled)
+        st["selections"] = {"1": {"take": 1, "plan_sha256": c.plan_hash(plan_obj), "file": "videos/s1.mp4"}}
+        st["muse_batches"] = {
+            "1": {
+                "active_batch_id": "m-win-1",
+                "last_rewritten_prompt": win_multiline,
+                "batches": {"m-win-1": {"phase": "selected", "prompt": "Animate this still: SCENE 01", "error": ""}},
+            }
+        }
+        c.update(plan_path, st)
+
+        cg_calls = []
+        submits = []
+
+        def fake_cg(prompt_text: str, **kw) -> str:
+            cg_calls.append((prompt_text, list(kw.get("winning_examples") or []), kw.get("failure_reason", "")))
+            return (
+                "SCENE 02 — Quiet Hallway\n"
+                "CLIP LENGTH: 5 seconds\n"
+                "SCENE ACTION: @CHAR-01-MEERA tilts head gently in dim lantern light.\n"
+                "CAMERA MOVEMENT: Slow push-in."
+            )
+
+        def fake_submit(page, tab_idx, acct, path, p_hash, st_d, req, used_urls, **kwargs):
+            submits.append(req["motion_prompt"])
+            if len(submits) == 1:
+                raise RuntimeError("Failed to generate video on Wave 1")
+            bid = f"muse-ok-{len(submits)}"
+            node = st_d.setdefault("muse_batches", {}).setdefault("2", {"active_batch_id": None, "batches": {}})
+            node["active_batch_id"] = bid
+            node["batches"][bid] = {
+                "scene": 2,
+                "account": acct,
+                "phase": "generated",
+                "conversation_url": f"https://muse.ai/thread/ok-{len(submits)}",
+                "video_url": str(self.sample_720),
+            }
+            return {
+                "req": req,
+                "batch_id": bid,
+                "conversation_url": f"https://muse.ai/thread/ok-{len(submits)}",
+                "submitted_mono": 0.0,
+            }
+
+        def fake_inspect(page, conv_url=""):
+            return {
+                "closed": False, "login": False, "generating": False,
+                "region_error": "", "error": "", "video_src": str(self.sample_720),
+                "download_href": str(self.sample_720), "has_download_btn": True,
+                "conversation_url": conv_url,
+            }
+
+        def fake_dl(dl_tab, conv_url, video_url, local_tmp, **kwargs):
+            local_tmp.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(self.sample_720, local_tmp)
+            return local_tmp, c.media(local_tmp, "video")[2]
+
+        @contextmanager
+        def fake_open_session(profile_dir=None, *, headless=False, download_dir=None):
+            ctx = _FakeMuseContext("acct1", self.sample_720)
+            ctx.new_page()
+            dl = Path(download_dir or self.root / "dl-acct1")
+            dl.mkdir(parents=True, exist_ok=True)
+            yield ctx, dl
+
+        vision_pass = lambda *a, **k: {"verdict": "pass", "start": "s", "middle": "m", "end": "e", "motion": "ok", "speech": "ok", "continuity": "ok"}
+        with patch("runtime.muse_runner.open_session", fake_open_session), \
+             patch("runtime.muse_runner.select_page", side_effect=lambda ctx, _doms: ctx.new_page()), \
+             patch("runtime.muse_runner._is_login_required", return_value=False), \
+             patch("runtime.muse_runner._submit_muse_scene", side_effect=fake_submit), \
+             patch("runtime.muse_runner._inspect_muse_tab_state", side_effect=fake_inspect), \
+             patch("runtime.muse_runner._download_muse_clip", side_effect=fake_dl), \
+             patch("runtime.run_lifecycle.require_active"), \
+             patch("runtime.notifications.LiveProgress.update"):
+            res = muse_runner.run_muse(
+                plan_path,
+                secondary_profile_dir=False,
+                submit_gap_seconds=0.0,
+                poll_seconds=0.01,
+                vision_fn=vision_pass,
+                chatgpt_rewrite_fn=fake_cg,
+            )
+
+        self.assertEqual([2], res["selected"])
+        self.assertEqual(2, len(submits))
+        self.assertEqual(1, len(cg_calls))
+        self.assertEqual([win_multiline], cg_calls[0][1])
+        self.assertIn("Failed to generate video on Wave 1", cg_calls[0][2])
+        self.assertIn("Quiet Hallway", submits[1])
+        final_st = c.read(plan_path.with_name("state.json"))
+        self.assertEqual(1, final_st["muse_batches"]["2"]["chatgpt_rewrite_count"])
+        self.assertIn("CAMERA MOVEMENT: Slow push-in.", final_st["muse_batches"]["2"]["last_rewritten_prompt"])
