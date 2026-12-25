@@ -50,6 +50,7 @@ STUDIO = {
     "gallery-send",
     "gallery-decision",
     "vibes",
+    "muse",
     "video",
     "tts",
     "trim-line",
@@ -79,7 +80,7 @@ def _error():
         {
             "error": (
                 "Production records are tool-owned. Use python studio.py <stage> "
-                "(flow, vibes, tts, edit, gallery-send, etc.) or the documented workflow CLIs, "
+                "(flow, vibes, muse, video, tts, edit, gallery-send, etc.) or the documented workflow CLIs, "
                 "without cd, shell operators, or inline code. "
                 "Use read_file for documents and write_file only for unapproved plan.json, "
                 "semantic-review.json, or speech text inputs."
@@ -221,7 +222,7 @@ def safe_terminal(arguments):
     if any(x in ("-c", "--install-tools") for x in parts):
         return _error()
     try:
-        stage_timeout = 7200 if script == "studio.py" and parts and parts[0] in ("chatgpt-ideas", "chatgpt-build", "flow", "flow-agent", "video", "vibes", "tts", "edit") else 900
+        stage_timeout = 7200 if script == "studio.py" and parts and parts[0] in ("chatgpt-ideas", "chatgpt-build", "flow", "flow-agent", "video", "vibes", "muse", "tts", "edit") else 900
         cmd = [str(python), str(c.ROOT / script), *parts]
         if subprocess.run is not _ORIG_SUBPROCESS_RUN:
             result = subprocess.run(

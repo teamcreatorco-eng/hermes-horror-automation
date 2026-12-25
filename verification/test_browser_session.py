@@ -325,6 +325,14 @@ class BrowserSessionTests(unittest.TestCase):
         self.assertEqual(prof2.resolve(), browser_session.detect_secondary_profile())
         # Distinct check avoids returning prof2 when caller already runs on prof2 as primary.
         self.assertIsNone(browser_session.detect_secondary_profile(prof2))
+        # detect_extra_profiles discovers chrome-profile-2, chrome-profile-3... in numeric order while skipping uninitialized dirs.
+        prof_empty = self.root / ".local/chrome-profile-3"
+        prof_empty.mkdir(parents=True, exist_ok=True)
+        prof4 = self.root / ".local/chrome-profile-10"
+        (prof4 / "Default").mkdir(parents=True, exist_ok=True)
+        self.assertEqual([prof2.resolve(), prof4.resolve()], browser_session.detect_extra_profiles())
+        (prof_empty / "Default").mkdir(parents=True, exist_ok=True)
+        self.assertEqual([prof2.resolve(), prof_empty.resolve(), prof4.resolve()], browser_session.detect_extra_profiles())
 
         proc = MagicMock()
         with patch("runtime.browser_session._find_installed_chrome", return_value="C:/Chrome/chrome.exe"), \
@@ -846,10 +854,11 @@ class BrowserSessionTests(unittest.TestCase):
             cli.main()
         self.assertEqual(1, launch_single.call_args.kwargs["count"])
 
-        # Removed Pavo / Upscaler commands are unavailable in CLI and production_tools.
+        # Removed Pavo / Upscaler commands are unavailable in CLI and production_tools, while Muse CLI is enabled.
         from runtime.production_tools import intercept
-        for dead_cmd in ("pavo", "upscale", "muse"):
+        for dead_cmd in ("pavo", "upscale"):
             self.assertIn("error", json.loads(intercept("terminal", {"command": f"python studio.py {dead_cmd} --project projects/story/plan.json"})))
+        self.assertIn("muse", cli.parser().parse_args(["muse"]).command)
         with self.assertRaises(SystemExit):
             cli.parser().parse_args(["pavo"])
         with self.assertRaises(SystemExit):

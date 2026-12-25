@@ -111,7 +111,7 @@ class IntakeAndProgressTests(unittest.IsolatedAsyncioTestCase):
 
         class Adapter:
             def build_source(self, **kw):
-                return NS(platform="telegram", chat_type="dm", **kw)
+                return NS(platform="telegram", **kw)
 
             async def handle_message(self, ev):
                 events.append((ev.text, getattr(ev, "_horror_silent_reset", False)))
@@ -152,23 +152,22 @@ class IntakeAndProgressTests(unittest.IsolatedAsyncioTestCase):
             handle_message=AsyncMock(),
         )
 
-        # Removed generator picker (pavo / muse) is rejected cleanly if ever sent.
-        for bad_prov in ("pavo", "muse"):
-            bad_prov_q = NS(
-                data=f"hi:{tok}:v:{bad_prov}",
-                id=f"qv{bad_prov}",
-                from_user=NS(id=42, full_name="Owner", first_name="Owner"),
-                message=NS(chat_id=42, chat=NS(type="private"), message_id=501, message_thread_id=None),
-                answer=AsyncMock(),
-                edit_message_text=AsyncMock(),
-                edit_message_reply_markup=AsyncMock(),
-            )
-            await intake_callbacks.handle(ok_adapter, NS(callback_query=bad_prov_q, update_id=21))
-            bad_prov_q.answer.assert_awaited()
-            self.assertIn("unavailable", bad_prov_q.answer.call_args.kwargs.get("text", "").lower())
-            ok_adapter.handle_message.assert_not_awaited()
+        # Removed generator picker (pavo) is rejected cleanly if ever sent.
+        bad_prov_q = NS(
+            data=f"hi:{tok}:v:pavo",
+            id="qvpavo",
+            from_user=NS(id=42, full_name="Owner", first_name="Owner"),
+            message=NS(chat_id=42, chat=NS(type="private"), message_id=501, message_thread_id=None),
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+            edit_message_reply_markup=AsyncMock(),
+        )
+        await intake_callbacks.handle(ok_adapter, NS(callback_query=bad_prov_q, update_id=21))
+        bad_prov_q.answer.assert_awaited()
+        self.assertIn("unavailable", bad_prov_q.answer.call_args.kwargs.get("text", "").lower())
+        ok_adapter.handle_message.assert_not_awaited()
 
-        # Valid owner click on "2 min (120s)" dispatches immediately with default Vibes.ai (zero second prompt!).
+        # Valid owner click on "2 min (120s)" updates card in-place with Vibes.ai / Muse.ai choice before dispatching.
         good_query = NS(
             data=f"hi:{tok}:d:120",
             id="qok",
@@ -180,13 +179,31 @@ class IntakeAndProgressTests(unittest.IsolatedAsyncioTestCase):
         )
         with patch.dict(sys.modules, {"gateway.platforms.base": NS(MessageEvent=lambda **k: NS(**k))}):
             await intake_callbacks.handle(ok_adapter, NS(callback_query=good_query, update_id=22))
+        ok_adapter.handle_message.assert_not_awaited()
+        self.assertIn("Which video generator", good_query.edit_message_text.call_args.kwargs["text"])
+        prov_markup = good_query.edit_message_text.call_args.kwargs["reply_markup"]
+        prov_texts = [btn.text for row in prov_markup.inline_keyboard for btn in row]
+        self.assertEqual(["🎥 Vibes.ai", "🎬 Muse.ai"], prov_texts)
+
+        # Clicking Muse.ai dispatches --video-provider muse cleanly.
+        muse_query = NS(
+            data=f"hi:{tok}:v:muse",
+            id="qvmuse",
+            from_user=NS(id=42, full_name="Owner", first_name="Owner"),
+            message=NS(chat_id=42, chat=NS(type="private"), message_id=501, message_thread_id=None),
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+            edit_message_reply_markup=AsyncMock(),
+        )
+        with patch.dict(sys.modules, {"gateway.platforms.base": NS(MessageEvent=lambda **k: NS(**k))}):
+            await intake_callbacks.handle(ok_adapter, NS(callback_query=muse_query, update_id=23))
         ok_adapter.handle_message.assert_awaited_once()
         dispatched_ev = ok_adapter.handle_message.call_args.args[0]
         self.assertTrue(str(dispatched_ev.message_id).isdigit())
         self.assertIn("duration = 120 seconds", dispatched_ev.text)
-        self.assertIn("--video-provider vibes", dispatched_ev.text)
+        self.assertIn("--video-provider muse", dispatched_ev.text)
         self.assertIn("[[SILENT]]", dispatched_ev.text)
-        self.assertIn("Duration selected: 2 min (120s).", good_query.edit_message_text.call_args.kwargs["text"])
+        self.assertIn("Duration selected: 2 min (120s) via Muse.ai.", muse_query.edit_message_text.call_args.kwargs["text"])
 
     async def test_own_script_button_and_option_pick_callbacks(self):
         sent_cards = []
@@ -217,8 +234,16 @@ class IntakeAndProgressTests(unittest.IsolatedAsyncioTestCase):
             script_ev = _Event(text="मेरी अपनी कहानी की पहली लाइन\nदूसरी लाइन", source=source, message_id="m3")
             handled = await lifecycle.route(adapter, script_ev)
             self.assertTrue(handled)
-            self.assertFalse(any("Choose which video generator to use" in item[1].get("text", "") for item in sent_cards))
-            self.assertTrue(any("Generating your storyboard..." in item[1].get("text", "") for item in sent_cards))
+            self.assertTrue(any("Which video generator" in item[1].get("text", "") for item in sent_cards))
+            prov_q = NS(
+                data=f"hi:{ctrl['intake_token']}:v:vibes",
+                id="qv2",
+                from_user=NS(id=42, full_name="Owner", first_name="Owner"),
+                message=NS(chat_id=42, chat=NS(type="private"), message_id=601, message_thread_id=None),
+                answer=AsyncMock(),
+                edit_message_text=AsyncMock(),
+            )
+            await intake_callbacks.handle(adapter, NS(callback_query=prov_q, update_id=22))
 
         self.assertIn("OWN SCRIPT", adapter.handle_message.call_args.args[0].text)
         self.assertIn("--video-provider vibes", adapter.handle_message.call_args.args[0].text)
@@ -287,6 +312,64 @@ class IntakeAndProgressTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("--fresh-vibes --all-scenes", dispatched)
         self.assertIn(str(self.proj), dispatched)
         self.assertEqual("active", c.read(lifecycle.control_file())["status"])
+
+    async def test_typed_muse_preference_on_provider_prompt_and_start_command(self):
+        sent_cards = []
+
+        def fake_call(self, method, data=None, files=None):
+            sent_cards.append((method, dict(data or {})))
+            return {"message_id": 701}
+
+        dispatched = []
+
+        class Adapter:
+            def _is_callback_user_authorized(self, *a, **k):
+                return True
+
+            def build_source(self, **kw):
+                return NS(platform="telegram", **kw)
+
+            async def handle_message(self, ev):
+                dispatched.append(ev.text)
+
+        source = NS(platform="telegram", chat_type="dm", chat_id="42", user_id="42")
+        with patch("runtime.intake_callbacks.Telegram.call", fake_call), \
+             patch.dict(sys.modules, {"gateway.platforms.base": NS(MessageEvent=lambda **k: NS(**k))}):
+            # 1) Normal /new -> click 1 min -> type natural-language "Instead of Vibes.ai, I can use Muse AI"
+            await lifecycle.route(Adapter(), _Event(text="/new", source=source, message_id="m10"))
+            tok1 = c.read(lifecycle.control_file())["intake_token"]
+            dur_q = NS(
+                data=f"hi:{tok1}:d:60",
+                id="qd60",
+                from_user=NS(id=42, full_name="Owner", first_name="Owner"),
+                message=NS(chat_id=42, chat=NS(type="private"), message_id=701, message_thread_id=None),
+                answer=AsyncMock(),
+                edit_message_text=AsyncMock(),
+            )
+            await intake_callbacks.handle(Adapter(), NS(callback_query=dur_q, update_id=30))
+            handled = await lifecycle.route(
+                Adapter(),
+                _Event(text="Instead of Vibes.ai, I can use Muse AI", source=source, message_id="m11"),
+            )
+            self.assertTrue(handled)
+            self.assertIn("--video-provider muse", dispatched[-1])
+
+            # 2) Upfront "start with Muse AI" -> presets Muse -> duration tap dispatches immediately without second question.
+            dispatched.clear()
+            await lifecycle.route(Adapter(), _Event(text="start with Muse AI", source=source, message_id="m12"))
+            self.assertIn("Muse.ai selected", sent_cards[-1][1]["text"])
+            tok2 = c.read(lifecycle.control_file())["intake_token"]
+            dur_q2 = NS(
+                data=f"hi:{tok2}:d:120",
+                id="qd120",
+                from_user=NS(id=42, full_name="Owner", first_name="Owner"),
+                message=NS(chat_id=42, chat=NS(type="private"), message_id=701, message_thread_id=None),
+                answer=AsyncMock(),
+                edit_message_text=AsyncMock(),
+            )
+            await intake_callbacks.handle(Adapter(), NS(callback_query=dur_q2, update_id=31))
+            self.assertIn("--video-provider muse", dispatched[-1])
+            self.assertIn("Muse.ai", dur_q2.edit_message_text.call_args.kwargs["text"])
 
 
 if __name__ == "__main__":

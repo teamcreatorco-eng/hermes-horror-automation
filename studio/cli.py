@@ -22,14 +22,14 @@ def parser():
     browser = sub.add_parser('browser-check'); browser.add_argument('--service', choices=c.DOMAINS, required=True); browser.add_argument('--url', required=True); browser.add_argument('--evidence', required=True)
     voices = sub.add_parser('voices'); voices.add_argument('--import-file')
     sub.add_parser('onboarding-status')
-    login = sub.add_parser('login'); login.add_argument('--profile-dir'); login.add_argument('--vibes-only', action='store_true'); login.add_argument('--chatgpt-only', action='store_true'); login.add_argument('--count', type=int, choices=(1, 2)); login.add_argument('--detach', action='store_true'); login.add_argument('--finish', action='store_true')
+    login = sub.add_parser('login'); login.add_argument('--profile-dir'); login.add_argument('--vibes-only', action='store_true'); login.add_argument('--muse-only', action='store_true'); login.add_argument('--chatgpt-only', action='store_true'); login.add_argument('--count', type=int, choices=(1, 2)); login.add_argument('--detach', action='store_true'); login.add_argument('--finish', action='store_true')
     new = sub.add_parser('new'); new.add_argument('--title', required=True); new.add_argument('--duration', type=int)
     new.add_argument('--source', choices=('supplied','scratch'), default='scratch')
-    new.add_argument('--video-provider', choices=c.VIDEO_PROVIDERS, default='vibes', help='Selected video generation backend (default: vibes)')
+    new.add_argument('--video-provider', choices=c.VIDEO_PROVIDERS, default='vibes', help='Selected video generation backend (vibes or muse, default: vibes)')
     new.add_argument('--workflow', choices=('chatgpt', 'legacy'), default='chatgpt', help='Prompt/image pipeline: chatgpt (ChatGPT + Flow Agent) or legacy (NVIDIA + tile Flow)')
     new.add_argument('--request-id')
     resume=sub.add_parser('resume');resume.add_argument('--project',required=True)
-    for name in ('status', 'validate', 'preflight', 'chatgpt-ideas', 'chatgpt-build', 'draft-options', 'build-storyboard', 'accept-script', 'append-scenes', 'flow', 'flow-agent', 'gallery-prepare', 'gallery-send', 'gallery-decision', 'vibes', 'video', 'tts-provider', 'tts', 'trim-line', 'replacement-batch', 'asset', 'choose-voice', 'review-take', 'select', 'audio', 'ready', 'edit', 'motion-prompt'):
+    for name in ('status', 'validate', 'preflight', 'chatgpt-ideas', 'chatgpt-build', 'draft-options', 'build-storyboard', 'accept-script', 'append-scenes', 'flow', 'flow-agent', 'gallery-prepare', 'gallery-send', 'gallery-decision', 'vibes', 'muse', 'video', 'tts-provider', 'tts', 'trim-line', 'replacement-batch', 'asset', 'choose-voice', 'review-take', 'select', 'audio', 'ready', 'edit', 'motion-prompt'):
         sp = sub.add_parser(name); sp.add_argument('--project', '--plan', help='Plan path or project directory; defaults to the saved current project')
         if name == 'chatgpt-ideas':
             sp.add_argument('--category', default='', help='Optional horror category (auto-rotates proven + fresh categories if omitted)')
@@ -47,13 +47,30 @@ def parser():
             sp.add_argument('--legacy-flow', action='store_true', help='Force legacy 3-wave tile Flow runner even on chatgpt plans')
         if name == 'flow-agent':
             sp.add_argument('--no-gallery', action='store_true')
-        if name in ('vibes', 'video'):
+        if name == 'vibes':
             sp.add_argument('--gap', type=float, default=95.0, help='Maximum wait seconds between Vibes submissions per account (default: 95s)')
             sp.add_argument('--in-flight', type=int, default=4, help='Maximum concurrent active Vibes batches per account (default: 4)')
             sp.add_argument('--second-profile', help='Optional secondary Chrome profile directory for 2x Vibes speed (defaults to .local/chrome-profile-2 if initialized)')
             sp.add_argument('--no-second-profile', action='store_true', help='Disable automatic secondary Chrome Vibes profile')
             sp.add_argument('--fresh-vibes', action='store_true', help='Create fresh Vibes projects in both Chrome profiles before submitting')
             sp.add_argument('--all-scenes', action='store_true', help='With --fresh-vibes, also clear prior scene video selections and re-animate all scenes cleanly')
+        if name == 'muse':
+            sp.add_argument('--tabs-per-account', type=int, default=4, help='Concurrent fresh Muse.ai generation tabs per Chrome profile (default: 4)')
+            sp.add_argument('--gap', type=float, default=2.0, help='Minimum seconds between Muse.ai submissions per account (default: 2s)')
+            sp.add_argument('--second-profile', help='Optional secondary Chrome profile directory (defaults to .local/chrome-profile-2 if initialized)')
+            sp.add_argument('--no-second-profile', action='store_true', help='Disable automatic secondary Chrome Muse profile')
+            sp.add_argument('--fresh-muse', action='store_true', help='Clear unfinished Muse batch tracking before submitting')
+            sp.add_argument('--all-scenes', action='store_true', help='Clear prior scene video selections and regenerate all scenes cleanly in Muse.ai')
+        if name == 'video':
+            sp.add_argument('--provider', choices=c.VIDEO_PROVIDERS, help='Override plan video_provider (vibes or muse)')
+            sp.add_argument('--gap', type=float, default=None, help='Seconds between submissions per account (defaults: 95s Vibes, 2s Muse)')
+            sp.add_argument('--in-flight', type=int, default=4, help='Maximum concurrent active Vibes batches per account (when using Vibes)')
+            sp.add_argument('--tabs-per-account', type=int, default=4, help='Concurrent Muse.ai tabs per account (when using Muse, default: 4)')
+            sp.add_argument('--second-profile', help='Optional secondary Chrome profile directory for 2x speed')
+            sp.add_argument('--no-second-profile', action='store_true', help='Disable automatic secondary Chrome profile')
+            sp.add_argument('--fresh-vibes', action='store_true', help='Create fresh Vibes projects before submitting')
+            sp.add_argument('--fresh-muse', action='store_true', help='Clear unfinished Muse batch tracking before submitting')
+            sp.add_argument('--all-scenes', action='store_true', help='Clear prior scene video selections and re-animate all scenes cleanly')
         if name == 'tts':
             sp.add_argument('--provider', choices=c.PROVIDERS)
             sp.add_argument('--voice')
@@ -393,16 +410,21 @@ def main():
             errors = c.onboarding_errors(); emit({'ready': not errors, 'blockers': errors})
             c.need(not errors, 'Onboarding incomplete'); return
         if command == 'login':
-            from runtime.browser_session import finish_login_sessions, launch_login_sessions
-            default_count = 1 if (args.profile_dir or args.vibes_only or args.chatgpt_only) else 2
+            from runtime.browser_session import default_profile_dir, detect_secondary_profile, finish_login_sessions, launch_login_sessions
+            if args.profile_dir or args.vibes_only or args.chatgpt_only:
+                default_count = 1
+            elif args.muse_only:
+                default_count = 2 if detect_secondary_profile(default_profile_dir()) else 1
+            else:
+                default_count = 2
             login_count = args.count if args.count is not None else default_count
             if args.finish:
-                result = finish_login_sessions(count=args.count, profile_dir=args.profile_dir, vibes_only=args.vibes_only, chatgpt_only=args.chatgpt_only)
+                result = finish_login_sessions(count=args.count, profile_dir=args.profile_dir, vibes_only=args.vibes_only, muse_only=args.muse_only, chatgpt_only=args.chatgpt_only)
             elif args.detach:
-                result = launch_login_sessions(count=login_count, profile_dir=args.profile_dir, vibes_only=args.vibes_only, chatgpt_only=args.chatgpt_only, detach=True)
+                result = launch_login_sessions(count=login_count, profile_dir=args.profile_dir, vibes_only=args.vibes_only, muse_only=args.muse_only, chatgpt_only=args.chatgpt_only, detach=True)
                 emit(result); return
             else:
-                result = launch_login_sessions(count=login_count, profile_dir=args.profile_dir, vibes_only=args.vibes_only, chatgpt_only=args.chatgpt_only, detach=False)
+                result = launch_login_sessions(count=login_count, profile_dir=args.profile_dir, vibes_only=args.vibes_only, muse_only=args.muse_only, chatgpt_only=args.chatgpt_only, detach=False)
 
             cfg = c.config()
             if args.chatgpt_only:
@@ -411,6 +433,23 @@ def main():
                     'evidence': 'Persistent .local/chrome-profile ChatGPT login session',
                     'observed_at': c.now(),
                 }
+            elif args.muse_only:
+                prim_prof = str(Path(result.get('primary_profile') or result.get('profile')).resolve())
+                prim_key = 'muse_secondary' if result.get('is_secondary') else 'muse'
+                cfg.setdefault('browser', {})[prim_key] = {
+                    'url': 'https://muse.ai/',
+                    'profile': prim_prof,
+                    'evidence': f'Persistent {prim_prof} Muse login session',
+                    'observed_at': c.now(),
+                }
+                if result.get('secondary_saved') and result.get('secondary_profile'):
+                    sec_prof = str(Path(result['secondary_profile']).resolve())
+                    cfg.setdefault('browser', {})['muse_secondary'] = {
+                        'url': 'https://muse.ai/',
+                        'profile': sec_prof,
+                        'evidence': f'Persistent {sec_prof} Muse login session',
+                        'observed_at': c.now(),
+                    }
             elif result.get('is_secondary') or (args.vibes_only and not result.get('secondary_saved')):
                 sec_prof = str(Path(result.get('primary_profile') or result.get('profile')).resolve())
                 key = 'vibes_secondary' if result.get('is_secondary') else 'vibes'
@@ -522,14 +561,29 @@ def main():
                 emit(run_flow_agent(path, send_gallery=not args.no_gallery)); return
             from runtime.flow_runner import run_flow
             emit(run_flow(path, send_gallery=not args.no_gallery)); return
-        if command in ('vibes', 'video'):
+        if command in ('vibes', 'muse', 'video'):
             secondary = False if args.no_second_profile else args.second_profile
-            active_provider = plan.get('video_provider') or 'vibes'
-            c.need(active_provider in c.VIDEO_PROVIDERS, f'Unsupported video_provider: {active_provider}')
+            provider = (
+                (args.provider or plan.get('video_provider') or 'vibes')
+                if command == 'video'
+                else command
+            )
+            c.need(provider in c.VIDEO_PROVIDERS, f'Unsupported video_provider: {provider}')
+            if provider == 'muse':
+                from runtime.muse_runner import run_muse
+                emit(run_muse(
+                    path,
+                    tabs_per_account=args.tabs_per_account,
+                    submit_gap_seconds=2.0 if args.gap is None else float(args.gap),
+                    secondary_profile_dir=secondary,
+                    fresh_muse=bool(getattr(args, 'fresh_muse', False)),
+                    clear_selections=bool(args.all_scenes),
+                )); return
             from runtime.vibes_runner import run_vibes
+            gap_val = 95.0 if args.gap is None else float(args.gap)
             emit(run_vibes(
                 path,
-                submit_gap_seconds=min(100.0, float(args.gap)),
+                submit_gap_seconds=min(100.0, gap_val),
                 max_in_flight=args.in_flight,
                 secondary_profile_dir=secondary,
                 fresh_vibes=bool(getattr(args, 'fresh_vibes', False)),
@@ -648,6 +702,10 @@ def main():
             state.setdefault('voices', {})[args.speaker] = item
         elif command == 'review-take':
             vp = plan.get('video_provider') or 'vibes'
+            if any(d in str(args.url).lower() for d in c.DOMAINS.get('muse', ())):
+                vp = 'muse'
+            elif any(d in str(args.url).lower() for d in c.DOMAINS.get('vibes', ())):
+                vp = 'vibes'
             c.line_for(plan, args.scene); c.valid_url(args.url, vp); c.text(args.batch, 'batch')
             c.need(args.full_playback, 'Full playback review required; a thumbnail or sampled screenshot is insufficient')
             observations = c.read(args.observations)
@@ -660,11 +718,15 @@ def main():
             state.setdefault('reviews', {}).setdefault(str(args.scene), {}).setdefault(args.batch, {})[str(args.take)] = item
         elif command == 'select':
             c.line_for(plan, args.scene)
-            vp = plan.get('video_provider') or 'vibes'
-            c.need(vp in c.VIDEO_PROVIDERS, f'Unsupported video_provider: {vp}')
             reviews = state.get('reviews', {}).get(str(args.scene), {}).get(args.batch, {})
             inputs = c.input_fingerprint(path, plan, state, args.scene)
-            c.validate_vibes_batch_reviews(args.scene, reviews, current, inputs)
+            if set(reviews) == {'1'}:
+                vp = 'muse'
+                c._validate_batch_reviews(args.scene, reviews, current, inputs, ('1',))
+            else:
+                vp = plan.get('video_provider') or 'vibes'
+                c.need(vp in c.VIDEO_PROVIDERS, f'Unsupported video_provider: {vp}')
+                c.validate_vibes_batch_reviews(args.scene, reviews, current, inputs)
             selected = reviews[str(args.take)]; c.need(selected['verdict'] == 'pass', 'Cannot select a rejected take')
             c.media(args.file, 'video')
             item = c.import_file(path, args.file, 'videos', f'scene-{args.scene:03}-take-{args.take}')

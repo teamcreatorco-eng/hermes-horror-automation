@@ -42,6 +42,6 @@ On `onboard`, `onboard me`, `onboarding`, `setup`, `onboarding and everything is
 
 Do not modify another Hermes installation or the user's personal Chrome profile. Never print `.env` files or keys. Do not enable an open Telegram bot.
 
-On `start automation`, `make a horror video`, `continue`, `regenerate`, or a supplied script, read `skills/horror-studio/SKILL.md`. Only script intake/selection and the numbered Telegram scene-image gallery (`Continue` or `Regenerate N`) are creative checkpoints. All browser stages run deterministically via `python studio.py flow`, `python studio.py vibes`, `python studio.py tts`, and `python studio.py edit`.
+On `start automation`, `make a horror video`, `continue`, `regenerate`, or a supplied script, read `skills/horror-studio/SKILL.md`. Only script intake/selection and the numbered Telegram scene-image gallery (`Continue` or `Regenerate N`) are creative checkpoints. All browser stages run deterministically via `python studio.py flow`, `python studio.py video` (`vibes` or `muse`), `python studio.py tts`, and `python studio.py edit`.
 
 Telegram stays quiet by default: send only required choices, brief deduplicated milestones via `runtime/notifications.py`, final video delivery, or actionable errors/login prompts.

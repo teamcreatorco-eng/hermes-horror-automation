@@ -13,8 +13,9 @@ ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / '.local'
 PROJECTS = ROOT / 'projects'
 PROVIDERS = ('google-ai-studio', 'elevenlabs')
-VIDEO_PROVIDERS = ('vibes',)
+VIDEO_PROVIDERS = ('vibes', 'muse')
 DOMAINS = {'flow': ('flow.google', 'flow.google.com', 'labs.google'), 'vibes': ('vibes.ai',),
+           'muse': ('muse.ai', 'auth.muse.ai'),
            'chatgpt': ('chatgpt.com', 'chat.openai.com'),
            'google-ai-studio': ('aistudio.google.com',), 'elevenlabs': ('elevenlabs.io',)}
 
@@ -557,8 +558,21 @@ def validate_vibes_batch_reviews(scene_key, reviews, current_plan_hash, expected
 
 
 def selection_provider(plan, choice, scene_reviews=None):
-    """Return effective video provider ('vibes') for a selected scene clip."""
-    return choice.get('provider') or plan.get('video_provider') or 'vibes'
+    """Return effective video provider ('vibes' or 'muse') for a selected scene clip."""
+    explicit = choice.get('provider')
+    if explicit is not None:
+        return explicit
+    url = (choice.get('source_url') or '').strip()
+    if url:
+        host = (urlparse(url).hostname or '').lower()
+        for prov in VIDEO_PROVIDERS:
+            if any(host == d or host.endswith('.' + d) for d in DOMAINS[prov]):
+                return prov
+    batch_id = choice.get('batch')
+    if isinstance(scene_reviews, dict) and batch_id in scene_reviews:
+        if set(scene_reviews[batch_id]) == {'1', '2', '3', '4'}:
+            return 'vibes'
+    return plan.get('video_provider') or 'vibes'
 
 
 def ready(path, plan, state):
@@ -567,7 +581,15 @@ def ready(path, plan, state):
     require_continue(path, plan, state)
     active_vp = plan.get('video_provider') or 'vibes'
     need(active_vp in VIDEO_PROVIDERS, f'Unsupported video_provider: {active_vp}')
-    need(not onboarding_errors(active_vp), '; '.join(onboarding_errors(active_vp)))
+    selections = state.get('selections', {})
+    selected_vps = {
+        selection_provider(plan, selections.get(str(s['scene']), {}), state.get('reviews', {}).get(str(s['scene'])))
+        for s in plan['scenes']
+        if str(s['scene']) in selections
+    }
+    check_vps = sorted(vp for vp in selected_vps if vp in VIDEO_PROVIDERS) if len(selections) >= len(plan['scenes']) and selected_vps else [active_vp]
+    for vp_check in check_vps:
+        need(not onboarding_errors(vp_check), '; '.join(onboarding_errors(vp_check)))
     current = plan_hash(plan)
     required = [a['id'] for a in plan['characters'] + plan['backgrounds']] + [f'opening-{s["scene"]:03}' for s in plan['scenes']]
     for asset_id in required:
@@ -583,11 +605,27 @@ def ready(path, plan, state):
         vid_info, v, _ = media(file, 'video')
         batch = state.get('reviews', {}).get(key, {}).get(choice.get('batch'), {})
         inputs = input_fingerprint(path, plan, state, scene['scene'])
-        validate_vibes_batch_reviews(key, batch, current, inputs)
-        take = batch.get(str(choice.get('take')), {})
-        need(take.get('plan_sha256') == current and take.get('verdict') == 'pass', f'Scene {key}: selected take no longer passes')
-        need(choice.get('source_url') == take.get('url') and choice.get('review_sha256') == plan_hash(take), f'Scene {key}: selected file belongs to an outdated/different take review')
-        need(int(v['width']) == 1280 and int(v['height']) == 720, f'Scene {key}: expected Vibes 720p landscape')
+        if clip_provider == 'muse':
+            need(bool(choice.get('source_url')), f'Scene {key}: missing Muse source URL')
+            valid_url(choice['source_url'], 'muse')
+            take = batch.get(str(choice.get('take') or '1'), {})
+            need(
+                take.get('plan_sha256') == current
+                and take.get('input_sha256') == inputs
+                and take.get('verdict') == 'pass',
+                f'Scene {key}: Muse clip review missing or stale',
+            )
+            need(
+                choice.get('source_url') == take.get('url') and choice.get('review_sha256') == plan_hash(take),
+                f'Scene {key}: selected Muse clip belongs to an outdated/different review',
+            )
+            need(int(v['width']) > int(v['height']) and int(v['width']) >= 640, f'Scene {key}: expected landscape Muse clip')
+        else:
+            validate_vibes_batch_reviews(key, batch, current, inputs)
+            take = batch.get(str(choice.get('take')), {})
+            need(take.get('plan_sha256') == current and take.get('verdict') == 'pass', f'Scene {key}: selected take no longer passes')
+            need(choice.get('source_url') == take.get('url') and choice.get('review_sha256') == plan_hash(take), f'Scene {key}: selected file belongs to an outdated/different take review')
+            need(int(v['width']) == 1280 and int(v['height']) == 720, f'Scene {key}: expected Vibes 720p landscape')
         need_tts = scene['audio_mode'] not in ('native', 'ambient')
         if scene['audio_mode'] == 'native':
             has_vid_audio = any(s.get('codec_type') == 'audio' for s in (vid_info or {}).get('streams', []))

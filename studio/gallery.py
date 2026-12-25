@@ -131,6 +131,7 @@ def _decide(path, plan, state, text, *, actor, owner):
         state.get('assets', {}).pop(f'opening-{n:03}', None)
         state.get('selections', {}).pop(str(n), None)
         state.get('vibes_batches', {}).pop(str(n), None)
+        state.get('muse_batches', {}).pop(str(n), None)
         state.get('replacement_batches', {}).pop(str(n), None)
         state.get('reviews', {}).pop(str(n), None)
     checkpoint.update(status='regenerating', regenerate=numbers, deliveries={}, controls_sent=False, at=c.now())

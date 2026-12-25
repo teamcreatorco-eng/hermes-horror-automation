@@ -394,6 +394,41 @@ def _render_continuous_audio_block(
     return blk_out, block_used_dur, trim_targets, audits
 
 
+def _is_fixed_h264(stream: dict) -> bool:
+    """Return True when a stream already uses CFR H.264/yuv420p compatible with stream-copy concat."""
+    return (
+        stream.get('codec_name') == 'h264'
+        and stream.get('pix_fmt') == 'yuv420p'
+        and stream.get('avg_frame_rate') == stream.get('r_frame_rate')
+    )
+
+
+def _normalize_muse_clip(
+    src: Path,
+    dest: Path,
+    target_stream: dict,
+    fps: Fraction,
+    enc_args: tuple[int, str, str],
+    target_sig: tuple | None = None,
+) -> dict:
+    """Transcode an incompatible/VFR Muse clip to match the canonical CFR H.264 concat signature."""
+    timescale, profile, level = enc_args
+    w, h = int(target_stream['width']), int(target_stream['height'])
+    vf = f'scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1'
+    ff([
+        '-v', 'error', '-i', src, '-map', '0:v:0', '-map', '0:a?',
+        '-vf', vf, '-fps_mode', 'cfr', '-r', str(fps),
+        '-c:v', 'libx264', '-preset', 'fast', '-profile:v', profile, '-level:v', level,
+        '-pix_fmt', 'yuv420p', '-video_track_timescale', str(timescale), '-crf', '16',
+        '-c:a', 'aac', '-ar', '48000', '-ac', '2', dest,
+    ])
+    _, norm_stream, _ = c.media(dest, 'video')
+    if target_sig is not None:
+        c.need(signature(norm_stream) == target_sig, f'Normalized Muse scene {dest.name} could not match target format')
+    c.need(norm_stream.get('avg_frame_rate') == norm_stream.get('r_frame_rate'), f'Normalized Muse scene {dest.name} remained VFR')
+    return norm_stream
+
+
 def concat_file(file, entries):
     # CLI-controlled imported names only. Never interpolate shell commands.
     def quote(path):
@@ -412,6 +447,44 @@ def render(path, plan, state, *, trim_to_speech: bool = True, keep_full_scenes: 
     work.mkdir(parents=True, exist_ok=False)
     sources = [c.checked_file(path, state['selections'][str(s['scene'])]) for s in plan['scenes']]
     videos = [c.media(f, 'video')[1] for f in sources]
+    clip_providers = [
+        c.selection_provider(
+            plan,
+            state['selections'][str(s['scene'])],
+            state.get('reviews', {}).get(str(s['scene'])),
+        )
+        for s in plan['scenes']
+    ]
+    if 'muse' in clip_providers:
+        ref = next((st for st, p in zip(videos, clip_providers) if p != 'muse' and _is_fixed_h264(st)), None)
+        if ref is None:
+            ref = next((st for st in videos if _is_fixed_h264(st)), None)
+        if ref is None:
+            base_fps = Fraction(videos[0].get('r_frame_rate') or '24')
+            if base_fps <= 0 or base_fps > 120:
+                base_fps = Fraction(24, 1)
+            target0 = {
+                'width': max(640, int(videos[0]['width']) - (int(videos[0]['width']) % 2)),
+                'height': max(360, int(videos[0]['height']) - (int(videos[0]['height']) % 2)),
+            }
+            norm0 = work / f"muse-norm-{plan['scenes'][0]['scene']:03}.mp4"
+            videos[0] = _normalize_muse_clip(sources[0], norm0, target0, base_fps, (12288, 'high', '4.0'))
+            sources[0] = norm0
+            ref = videos[0]
+        ref_sig = signature(ref)
+        ref_fps = Fraction(ref['r_frame_rate'])
+        c.need(ref_fps > 0 and ref_fps <= 120, 'Invalid source frame rate')
+        ref_enc_args = _encode_profile_args(ref)
+        for idx, (sc, stream, prov) in enumerate(zip(plan['scenes'], list(videos), clip_providers)):
+            if signature(stream) != ref_sig or not _is_fixed_h264(stream):
+                c.need(
+                    prov == 'muse',
+                    'Selected Vibes video formats differ. Obtain matching 720p/native-fps takes; Vibes motion will not be silently converted.',
+                )
+                src_orig = sources[idx]
+                norm_dest = work / f"muse-norm-{sc['scene']:03}.mp4"
+                videos[idx] = _normalize_muse_clip(src_orig, norm_dest, ref, ref_fps, ref_enc_args, ref_sig)
+                sources[idx] = norm_dest
 
     sig = signature(videos[0])
     c.need(all(signature(vid_s) == sig for vid_s in videos), 'Selected video formats differ. Obtain matching 720p/native-fps takes; source motion will not be silently converted.')

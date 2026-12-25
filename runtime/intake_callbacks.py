@@ -95,6 +95,48 @@ def vibes_reset_keyboard(token: str) -> dict:
     }
 
 
+def video_provider_keyboard(token: str) -> dict:
+    prefix = f"hi:{token}:"
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "🎥 Vibes.ai", "callback_data": prefix + "v:vibes"},
+                {"text": "🎬 Muse.ai", "callback_data": prefix + "v:muse"},
+            ]
+        ]
+    }
+
+
+def send_provider_selection_card(request_id: str, headline: str = "Script received.") -> dict | None:
+    """Send clickable Muse.ai vs Vibes.ai buttons after script text intake."""
+    creds = _runtime_creds()
+    bot_token = creds.get("TELEGRAM_BOT_TOKEN", "").strip()
+    owner = creds.get("TELEGRAM_ALLOWED_USERS", "").strip()
+    if not bot_token or ":" not in bot_token or not owner.isdigit():
+        return None
+    ctrl_file = c.LOCAL / "run-control.json"
+    with lock(c.LOCAL / "run-control-lock"):
+        ctrl = c.read(ctrl_file) if ctrl_file.exists() else {}
+        token = ctrl.get("intake_token") or secrets.token_hex(6)
+        ctrl["intake_token"] = token
+        save(ctrl_file, ctrl)
+    resp = Telegram(bot_token).call(
+        "sendMessage",
+        {
+            "chat_id": owner,
+            "text": f"{headline}\nWhich video generator do you want to use?",
+            "reply_markup": json.dumps(video_provider_keyboard(token)),
+        },
+    )
+    with lock(c.LOCAL / "run-control-lock"):
+        ctrl = c.read(ctrl_file) if ctrl_file.exists() else {}
+        if ctrl.get("id") == request_id:
+            ctrl["provider_message_id"] = resp.get("message_id")
+            ctrl["intake_token"] = token
+            save(ctrl_file, ctrl)
+    return resp
+
+
 def has_elevenlabs_api_key() -> bool:
     """Return True only when a non-empty ELEVENLABS_API_KEY is configured in local .env files."""
     return bool((_runtime_creds().get("ELEVENLABS_API_KEY") or "").strip())
@@ -112,7 +154,7 @@ def tts_provider_keyboard(token: str) -> dict:
     }
 
 
-def send_start_card(request_id: str) -> dict | None:
+def send_start_card(request_id: str, *, video_provider: str | None = None) -> dict | None:
     """Send the single owner-bound startup card with Duration and Own Script buttons."""
     creds = _runtime_creds()
     bot_token = creds.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -121,7 +163,12 @@ def send_start_card(request_id: str) -> dict | None:
         return None
     ctrl_file = c.LOCAL / "run-control.json"
     intake_token = secrets.token_hex(6)
-    text = 'Pick a video duration (or tap "I have my own script"):'
+    preset = video_provider if video_provider in ("muse", "vibes") else None
+    text = (
+        f'Pick a video duration ({ "Muse.ai" if preset == "muse" else "Vibes.ai" } selected — or tap "I have my own script"):'
+        if preset
+        else 'Pick a video duration (or tap "I have my own script"):'
+    )
     resp = Telegram(bot_token).call(
         "sendMessage",
         {
@@ -141,6 +188,8 @@ def send_start_card(request_id: str) -> dict | None:
                 intake_card_sent=True,
                 followup_dispatched=False,
             )
+            if preset:
+                ctrl["video_provider"] = preset
             save(ctrl_file, ctrl)
     return {"message_id": resp.get("message_id"), "token": intake_token}
 
@@ -365,15 +414,17 @@ def _build_followup_prompt(
     *,
     video_provider: str = "vibes",
 ) -> tuple[str, str]:
+    provider = video_provider if video_provider in ("vibes", "muse") else "vibes"
+    provider_label = "Muse.ai" if provider == "muse" else "Vibes.ai"
     if kind == "d":
         target_sec = int(arg)
         mins = target_sec // 60
-        label = f"Duration selected: {mins} min ({arg}s)."
+        label = f"Duration selected: {mins} min ({arg}s) via {provider_label}."
         prompt = (
             f"[Fresh generation request {request_id}]\n"
-            f"Owner clicked button: NEW STORY, target duration = {arg} seconds (Vibes.ai).\n"
+            f"Owner clicked button: NEW STORY, target duration = {arg} seconds ({provider_label}).\n"
             "Use the ChatGPT + Google Flow Agent pipeline.\n"
-            f"1. Run: python studio.py new --title \"Hindi Folk Horror\" --source scratch --duration {arg} --video-provider vibes --workflow chatgpt --request-id {request_id}\n"
+            f"1. Run: python studio.py new --title \"Hindi Folk Horror\" --source scratch --duration {arg} --video-provider {provider} --workflow chatgpt --request-id {request_id}\n"
             "2. Run: python studio.py chatgpt-ideas --project PROJECT/plan.json "
             "(picks a fresh folk-horror category, sends 1-IDEA-GENERATION with 3 ideas to ChatGPT, and sends clickable Idea buttons to Telegram automatically).\n"
             "3. Stop immediately after sending those buttons and output ONLY [[SILENT]] so no extra Telegram message is sent."
@@ -391,17 +442,17 @@ def _build_followup_prompt(
             "(runs 3-STORY in Hinglish -> 4-CHARACTER IMAGE PROMPTS -> 5-BACKGROUND IMAGE PROMPTS -> 6-ANIMATION PROMPTS verbatim in the saved ChatGPT thread, then compiles visual-prompts.json).\n"
             "2. Immediately run: python studio.py flow-agent --project PROJECT/plan.json "
             "(updates Telegram in-place with \"Generating your images...\" and sends all scene images + Continue buttons).\n"
-            "3. Output ONLY [[SILENT]] once flow-agent finishes and wait for the owner's Telegram gallery Continue before running `studio.py vibes`, `studio.py tts`, and `studio.py edit`."
+            "3. Output ONLY [[SILENT]] once flow-agent finishes and wait for the owner's Telegram gallery Continue before running `studio.py video`, `studio.py tts-provider` / `studio.py tts`, and `studio.py edit`."
         )
         return label, prompt
     if kind == "s":
-        label = "Generating your storyboard..."
+        label = f"Generating your storyboard via {provider_label}..."
         prompt = (
             f"[Fresh generation request {request_id}]\n"
-            "Owner pasted their OWN SCRIPT below (Vibes.ai). "
-            f"Preserve every line verbatim with studio.py new --source supplied --video-provider vibes --request-id {request_id}.\n"
+            f"Owner pasted their OWN SCRIPT below ({provider_label}). "
+            f"Preserve every line verbatim with studio.py new --source supplied --video-provider {provider} --request-id {request_id}.\n"
             "Do NOT read prompt markdown files first.\n"
-            f"1. Run: python studio.py new --title \"Hindi Folk Horror\" --source supplied --video-provider vibes --request-id {request_id}\n"
+            f"1. Run: python studio.py new --title \"Hindi Folk Horror\" --source supplied --video-provider {provider} --request-id {request_id}\n"
             "2. Save the owner's exact script into plan.json script_options, "
             "run `python studio.py build-storyboard --project PROJECT/plan.json --source supplied` and `python studio.py flow --project PROJECT/plan.json`.\n"
             "3. Output ONLY [[SILENT]] once images finish.\n"
@@ -488,7 +539,7 @@ async def handle(adapter, update) -> None:
         parts = str(getattr(query, "data", "")).split(":")
         c.need(len(parts) == 4 and parts[0] == "hi", "Invalid intake button")
         _, token, kind, arg = parts
-        c.need(kind in ("d", "s", "o", "i", "f", "a"), "Unknown intake button")
+        c.need(kind in ("d", "s", "v", "o", "i", "f", "a"), "Unknown intake button")
 
         edit_markup = None
         ctrl_file = c.LOCAL / "run-control.json"
@@ -512,14 +563,28 @@ async def handle(adapter, update) -> None:
                     c.need(matches_start or matches_options_own, "This button has expired; send /new to start fresh")
                     if kind == "d":
                         c.need(arg in {"60", "120", "300", "600"}, "Unsupported duration button")
-                        ctrl["followup_dispatched"] = True
-                        ctrl["video_provider"] = "vibes"
-                        ctrl["pending_intake_kind"] = "duration"
-                        ctrl["pending_duration"] = arg
-                        ctrl["intake_mode"] = f"duration:{arg}"
-                        save(ctrl_file, ctrl)
-                        ack_text = f"{int(arg) // 60} min selected"
-                        edit_text, dispatch_text = _build_followup_prompt(ctrl["id"], "d", arg)
+                        preset_vp = ctrl.get("video_provider") if ctrl.get("video_provider") in ("muse", "vibes") else None
+                        if preset_vp:
+                            ctrl["followup_dispatched"] = True
+                            ctrl["pending_intake_kind"] = "duration"
+                            ctrl["pending_duration"] = arg
+                            ctrl["intake_mode"] = f"duration:{arg}:{preset_vp}"
+                            save(ctrl_file, ctrl)
+                            ack_text = f"{int(arg) // 60} min ({'Muse.ai' if preset_vp == 'muse' else 'Vibes.ai'}) selected"
+                            edit_text, dispatch_text = _build_followup_prompt(ctrl["id"], "d", arg, video_provider=preset_vp)
+                        else:
+                            ctrl["intake_mode"] = "awaiting_provider"
+                            ctrl["pending_intake_kind"] = "duration"
+                            ctrl["pending_duration"] = arg
+                            ctrl["followup_dispatched"] = False
+                            save(ctrl_file, ctrl)
+                            ack_text = f"{int(arg) // 60} min selected"
+                            edit_text = (
+                                f"Duration selected: {int(arg) // 60} min ({arg}s).\n"
+                                "Which video generator do you want to use?"
+                            )
+                            edit_markup = video_provider_keyboard(token)
+                            dispatch_text = ""
                     else:
                         ctrl["intake_mode"] = "awaiting_script"
                         if matches_options_own:
@@ -531,6 +596,35 @@ async def handle(adapter, update) -> None:
                         ack_text = "Send your Hindi script next"
                         edit_text = "Send or paste your Hindi script now:"
                         dispatch_text = ""
+                elif kind == "v":
+                    c.need(arg in ("muse", "vibes"), "Invalid video generator choice")
+                    valid_msgs = {
+                        str(ctrl.get("intake_message_id") or ""),
+                        str(ctrl.get("provider_message_id") or ""),
+                    }
+                    c.need(
+                        ctrl.get("status") == "awaiting_intake"
+                        and ctrl.get("intake_token") == token
+                        and msg_id in valid_msgs
+                        and not ctrl.get("followup_dispatched")
+                        and ctrl.get("pending_intake_kind") in ("duration", "script"),
+                        "This button has expired; send /new to start fresh",
+                    )
+                    ctrl["followup_dispatched"] = True
+                    ctrl["video_provider"] = arg
+                    request_id = ctrl["id"]
+                    pending_kind = ctrl.get("pending_intake_kind")
+                    if pending_kind == "duration":
+                        dur = str(ctrl.get("pending_duration") or "120")
+                        ctrl["intake_mode"] = f"duration:{dur}:{arg}"
+                        save(ctrl_file, ctrl)
+                        edit_text, dispatch_text = _build_followup_prompt(request_id, "d", dur, video_provider=arg)
+                    else:
+                        script_text = str(ctrl.get("pending_supplied_script") or "")
+                        ctrl["intake_mode"] = f"script:{arg}"
+                        save(ctrl_file, ctrl)
+                        edit_text, dispatch_text = _build_followup_prompt(request_id, "s", script_text, video_provider=arg)
+                    ack_text = f"{'Muse.ai' if arg == 'muse' else 'Vibes.ai'} selected"
                 elif kind == "f":
                     c.need(arg in ("all", "rem"), "Invalid Vibes reset option")
                     c.need(

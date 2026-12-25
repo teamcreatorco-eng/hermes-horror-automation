@@ -1,7 +1,10 @@
-"""Centralized UI selectors for Flow, Vibes, Google AI Studio, and ElevenLabs."""
+"""Centralized UI selectors for Flow, Vibes, Muse, Google AI Studio, and ElevenLabs."""
 
 FLOW_URL = "https://flow.google.com/"
 VIBES_URL = "https://vibes.ai/"
+MUSE_URL = "https://muse.ai/"
+MUSE_NEW_CHAT_URL = "https://muse.ai/thread/new"
+MUSE_LIBRARY_VIDEO_URL = "https://muse.ai/library/media?view=video"
 AI_STUDIO_SPEECH_URL = "https://aistudio.google.com/generate-speech"
 ELEVENLABS_URL = "https://elevenlabs.io/app/speech-synthesis/text-to-speech"
 CHATGPT_URL = "https://chatgpt.com/"
@@ -393,6 +396,81 @@ VIBES = {
         "button:has-text('Download')",
         "a[download]",
         "[aria-label*='Download' i]",
+    ],
+}
+
+MUSE = {
+    "login_indicator": [
+        "button:has-text('Log in')",
+        "button:has-text('Sign up')",
+        "text=Sign up with your Meta Account",
+    ],
+    "access_gate": [
+        "button:has-text('Join waitlist')",
+        "text=Join the waitlist for Muse",
+    ],
+    "chat_switcher": [
+        "button[data-testid='hatch-chat-switcher-trigger']",
+        "button:has-text('Chats')",
+    ],
+    "new_side_chat": [
+        "button:has-text('New side chat')",
+        "a[href='/thread/new']",
+    ],
+    "nav_chat": [
+        "a[data-testid='hatch-nav-chat']",
+        "a[aria-label='Chat']",
+    ],
+    "nav_library": [
+        "[data-testid='hatch-nav-system-item-6c696272617279']",
+        "[aria-label='Library']",
+    ],
+    "library_videos_link": [
+        "a[href='/library/media?view=video']",
+        "button:has-text('Videos')",
+    ],
+    "create_video_button": [
+        "button:has-text('Create a video')",
+        "button[aria-label='Create a video']",
+    ],
+    "file_input": [
+        "input[type='file']",
+    ],
+    "attach_button": [
+        "button[aria-label='Attach file']",
+    ],
+    "attachment_remove": [
+        "button[aria-label='Remove attachment']",
+    ],
+    "prompt_input": [
+        "textarea[aria-label='Message']",
+        "textarea[placeholder='Message']",
+        "[role='textbox'][aria-label='Message']",
+    ],
+    "send_button": [
+        "button[aria-label='Send']",
+        "button[type='submit']",
+    ],
+    "stop_button": [
+        "button[aria-label='Stop task']",
+        "button[aria-label='Stop']",
+    ],
+    "video_wrapper": [
+        "[data-hatch-video-wrapper='true']",
+        "[role='button'][aria-label*='animated video' i]",
+    ],
+    "download_button": [
+        "a[download]",
+        "button[aria-label*='Download' i]",
+        "a[aria-label*='Download' i]",
+        "[role='menuitem']:has-text('Download')",
+        "button:has-text('Download')",
+    ],
+    "more_options": [
+        "button[aria-label='More options']",
+    ],
+    "save_menu_item": [
+        "[role='menuitem']:has-text('Save')",
     ],
 }
 

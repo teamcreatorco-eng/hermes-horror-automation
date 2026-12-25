@@ -38,6 +38,26 @@ def detect_secondary_profile(primary: Path | str | None = None) -> Path | None:
     return None
 
 
+def detect_extra_profiles(primary: Path | str | None = None) -> list[Path]:
+    """Return all initialized extra Chrome profiles (chrome-profile-2, chrome-profile-3, ...) in numeric order."""
+    primary_resolved = Path(primary or default_profile_dir()).expanduser().resolve()
+    parent = primary_resolved.parent
+    if not parent.is_dir():
+        return []
+    found: list[tuple[int, Path]] = []
+    for child in parent.iterdir():
+        m = re.fullmatch(r"chrome-profile-(\d+)", child.name, re.I)
+        if not m or not child.is_dir():
+            continue
+        cand = child.resolve()
+        if cand == primary_resolved:
+            continue
+        if (cand / "Default").is_dir() or (cand / "Local State").is_file():
+            found.append((int(m.group(1)), cand))
+    found.sort(key=lambda pair: pair[0])
+    return [p for _, p in found]
+
+
 def default_download_dir() -> Path:
     """Return the configured browser download folder or an isolated local folder."""
     configured = os.environ.get("HERMES_FLOW_DOWNLOAD_DIR") or credentials().get("HERMES_FLOW_DOWNLOAD_DIR")
@@ -823,18 +843,21 @@ def login_targets(
     count: int = 1,
     profile_dir: Path | str | None = None,
     vibes_only: bool = False,
+    muse_only: bool = False,
     chatgpt_only: bool = False,
 ) -> list[dict]:
-    """Build primary (and optional 2nd Vibes) login profile specs without duplicating config logic."""
+    """Build primary (and optional 2nd Vibes/Muse) login profile specs without duplicating config logic."""
     if count not in (1, 2):
         raise ValueError("Chrome login count must be 1 or 2.")
     primary = Path(profile_dir or default_profile_dir()).expanduser().resolve()
     primary_is_secondary = primary != default_profile_dir().expanduser().resolve()
-    use_vibes_only = bool(vibes_only or (primary_is_secondary and not chatgpt_only))
+    use_vibes_only = bool(vibes_only or (primary_is_secondary and not muse_only and not chatgpt_only))
     if urls:
         primary_urls = list(urls)
     elif chatgpt_only:
         primary_urls = [selectors.CHATGPT_URL]
+    elif muse_only:
+        primary_urls = [selectors.MUSE_URL]
     elif use_vibes_only:
         primary_urls = [selectors.VIBES_URL]
     else:
@@ -846,20 +869,27 @@ def login_targets(
             "urls": primary_urls,
             "is_secondary": primary_is_secondary,
             "vibes_only": use_vibes_only,
+            "muse_only": bool(muse_only),
             "chatgpt_only": bool(chatgpt_only),
             "window_pos": "40,40",
         }
     ]
-    if count == 2 and not primary_is_secondary and not chatgpt_only and not vibes_only:
+    if count == 2 and not primary_is_secondary and not chatgpt_only and (muse_only or not vibes_only):
         secondary = default_secondary_profile_dir().expanduser().resolve()
-        secondary_urls = list(urls) if urls else [selectors.VIBES_URL]
+        if urls:
+            secondary_urls = list(urls)
+        elif muse_only:
+            secondary_urls = [selectors.MUSE_URL]
+        else:
+            secondary_urls = [selectors.VIBES_URL]
         specs.append(
             {
                 "role": "secondary",
                 "profile": secondary,
                 "urls": secondary_urls,
                 "is_secondary": True,
-                "vibes_only": not bool(urls),
+                "vibes_only": not bool(urls) and not bool(muse_only),
+                "muse_only": bool(muse_only),
                 "window_pos": "180,90",
             }
         )
@@ -886,6 +916,7 @@ def launch_login_sessions(
     count: int = 1,
     profile_dir: Path | str | None = None,
     vibes_only: bool = False,
+    muse_only: bool = False,
     chatgpt_only: bool = False,
     detach: bool = False,
 ) -> dict:
@@ -895,6 +926,7 @@ def launch_login_sessions(
         count=count,
         profile_dir=profile_dir,
         vibes_only=vibes_only,
+        muse_only=muse_only,
         chatgpt_only=chatgpt_only,
     )
     for spec in specs:
@@ -928,11 +960,15 @@ def launch_login_sessions(
                 *spec["urls"],
             ]
             procs.append(subprocess.Popen(cmd, **popen_kwargs))
-        if len(specs) == 2:
+        if len(specs) == 2 and specs[0].get("muse_only"):
+            instructions = f"Sign in to Muse.ai ({selectors.MUSE_URL}) in both Browser 1 and Browser 2."
+        elif len(specs) == 2:
             instructions = (
                 "Sign in to ChatGPT (chatgpt.com), Google Flow, Vibes, and Google AI Studio (or ElevenLabs) in Browser 1, "
                 "and your 2nd Vibes account in Browser 2."
             )
+        elif specs[0].get("muse_only"):
+            instructions = f"Sign in to Muse.ai at {selectors.MUSE_URL}."
         elif specs[0]["vibes_only"]:
             instructions = "Sign in to your secondary Google/Vibes account at https://vibes.ai/."
         elif specs[0].get("chatgpt_only"):
@@ -1028,6 +1064,7 @@ def finish_login_sessions(
     count: int | None = None,
     profile_dir: Path | str | None = None,
     vibes_only: bool = False,
+    muse_only: bool = False,
     chatgpt_only: bool = False,
 ) -> dict:
     """Gracefully close open login Chrome windows so cookies flush cleanly, then report profiles for config saving."""
@@ -1040,6 +1077,7 @@ def finish_login_sessions(
         count=effective_count,
         profile_dir=profile_dir,
         vibes_only=vibes_only,
+        muse_only=muse_only,
         chatgpt_only=chatgpt_only,
     )
     closed_profiles: list[str] = []
@@ -1064,6 +1102,7 @@ def finish_login_sessions(
         "secondary_saved": has_secondary_second,
         "is_secondary": specs[0]["is_secondary"],
         "vibes_only": specs[0]["vibes_only"] and len(specs) == 1,
+        "muse_only": bool(muse_only),
         "closed_profiles": closed_profiles,
     }
 
@@ -1073,7 +1112,16 @@ def run_login_session(
     *,
     profile_dir: Path | str | None = None,
     vibes_only: bool = False,
+    muse_only: bool = False,
     chatgpt_only: bool = False,
 ) -> dict:
     """Open the persistent automation profile in stock Chrome so Google Sign-In succeeds cleanly."""
-    return launch_login_sessions(urls, count=1, profile_dir=profile_dir, vibes_only=vibes_only, chatgpt_only=chatgpt_only, detach=False)
+    return launch_login_sessions(
+        urls,
+        count=1,
+        profile_dir=profile_dir,
+        vibes_only=vibes_only,
+        muse_only=muse_only,
+        chatgpt_only=chatgpt_only,
+        detach=False,
+    )
