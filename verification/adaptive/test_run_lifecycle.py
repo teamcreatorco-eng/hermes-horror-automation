@@ -90,6 +90,8 @@ class RunLifecycle(unittest.TestCase):
         with patch('runtime.settings.credentials',return_value={'TELEGRAM_ALLOWED_USERS':'42'}):
             self.assertFalse(asyncio.run(lifecycle.route(Adapter(),event)))
             self.assertIn('[Resume context: active project is', event.text)
+            self.assertIn('`flow-agent`', event.text)
+            self.assertIn('NEVER repeat an earlier failed turn', event.text)
             lifecycle.require_active(self.old)
             lifecycle.transition('new')
             event_after_new=Event('Continue',NS(platform='telegram',chat_type='dm',chat_id='42',user_id='42'))

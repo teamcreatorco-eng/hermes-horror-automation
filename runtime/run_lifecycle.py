@@ -272,8 +272,9 @@ async def route(adapter,event):
                 event.text=(
                     f'{event.text}\n'
                     f'[Resume context: active project is {active_proj}. '
-                    'Always re-check live state first with `studio.py status --project` rather than relying on prior failed chat turns, '
-                    f'then execute the current next stage (`video` / `vibes` / `muse` -> `tts-provider` / `tts` -> `edit`).{gallery_note}{pref_note}]'
+                    'Always re-check live state first with `studio.py status --project`, then execute the current next incomplete stage CLI '
+                    '(`chatgpt-build` -> `flow-agent` / `flow` -> `gallery-send` -> `video` / `vibes` / `muse` -> `tts-provider` / `tts` -> `edit`) directly in terminal. '
+                    f'NEVER repeat an earlier failed turn\'s error, timeout, or `login --detach` prompt from chat history without first actually running the pending stage CLI again — code fixes or logins may already be applied.{gallery_note}{pref_note}]'
                 )
             except Exception:
                 pass
