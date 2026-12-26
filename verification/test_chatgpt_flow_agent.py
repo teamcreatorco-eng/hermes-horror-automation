@@ -23,6 +23,7 @@ from runtime import (
     tts_runner,
     ui_selectors as selectors,
 )
+from runtime.visual_prompts import compile_plan
 from studio import cli, core as c, editor, gallery
 
 
@@ -2822,3 +2823,188 @@ class ChatGPTAndFlowAgentTests(unittest.IsolatedAsyncioTestCase):
         st_done = c.project(res_plan_path)[2]
         self.assertIsNotNone(st_done["assets"]["opening-001"]["file"])
         self.assertEqual(c.plan_hash(res_plan), c.read(res_plan_path.with_name("browser-context.json"))["flow_agent_scenes_plan_sha"])
+
+    def test_flow_agent_vlm_progress_updates_escape_cleanup_and_panel_click_retry(self):
+        # Verify _tag_agent_tiles presses Escape, _fill_and_send_side_panel recovers from a blocked first click,
+        # and VLM consistency audit updates LiveProgress before & during review (never leaving 'Retrying' stuck).
+        chars = cp.parse_character_prompts(SAMPLE_CHARS_REPLY)[:1]
+        bgs = cp.parse_background_prompts(SAMPLE_BGS_REPLY)[:1]
+        res_dir = self.projects / "hindi-folk-horror-vlm-prog"
+        res_dir.mkdir(parents=True)
+        res_plan_path = res_dir / "plan.json"
+        res_plan = {
+            "format": "antigravity.horror.v1",
+            "title": "VLM Progress",
+            "target_seconds": 45,
+            "script_source": "scratch",
+            "video_provider": "vibes",
+            "workflow_mode": "chatgpt",
+            "script_options": [
+                {"id": "idea-1", "title": "VLM Progress", "text": "रात को दरवाज़ा खुला।"},
+                {"id": "idea-2", "title": "Alt", "text": "हवा तेज़ थी।"},
+            ],
+            "script": [{"scene": 1, "speaker": "NARRATOR", "text": "रात को दरवाज़ा खुला।"}],
+            "characters": chars,
+            "backgrounds": bgs,
+            "scenes": [
+                {
+                    "scene": 1,
+                    "title": "Peepal Night",
+                    "background": bgs[0]["id"],
+                    "opening": f"{bgs[0]['tag']} with {chars[0]['tag']}",
+                    "action": "Mist creeps",
+                    "camera": "Slow push-in",
+                    "ending": "Hold",
+                    "effects": "Cold lantern",
+                    "image_prompt": f"2D frame with {chars[0]['tag']} inside {bgs[0]['tag']}",
+                    "still_image_prompt": f"2D frame with {chars[0]['tag']} beside ancient peepal tree",
+                    "motion_prompt": "SCENE 01\nCLIP LENGTH: 5 seconds\nSCENE ACTION\nLantern flickers.\nCAMERA MOVEMENT\nSlow push-in.",
+                    "opening_characters": [chars[0]["id"]],
+                    "characters": [chars[0]["id"]],
+                    "audio_mode": "narration",
+                    "continuity_from_previous": "Opening beat",
+                    "sound_cues": [],
+                    "duration_seconds": 5.0,
+                }
+            ],
+        }
+        res_state = {"created_at": c.now()}
+        c.accept_plan(res_plan, res_state, "idea-1")
+        c.save(res_plan_path, res_plan)
+        c.save(res_dir / "state.json", res_state)
+        c.save(
+            res_dir / "semantic-review.json",
+            {
+                "format": "hermes.semantic-review.v1",
+                "plan_sha256": c.plan_hash(res_plan),
+                "scenes": [{"scene": 1, "setting_consistent": True, "missing_characters": [], "camera_safe": True}],
+            },
+        )
+        lifecycle.control_file().unlink(missing_ok=True)
+        lifecycle.bind_new_project(res_plan_path)
+        compile_plan(res_plan_path)
+
+        # 1. Verify _fill_and_send_side_panel recovers if first click raises & _tag_agent_tiles sends Escape.
+        pressed_keys = []
+        click_attempts = {"n": 0}
+
+        class _FlakyBox:
+            def click(self, timeout=5000):
+                click_attempts["n"] += 1
+                if click_attempts["n"] == 1:
+                    raise RuntimeError("Intercepted by menu overlay")
+
+            def evaluate(self, _):
+                return "TEXTAREA"
+
+            def fill(self, _txt, timeout=15000):
+                pass
+
+            def input_value(self):
+                return "hello prompt"
+
+            def inner_text(self):
+                return "hello prompt"
+
+            def press(self, _k):
+                pass
+
+        class _Keyboard:
+            def press(self, key):
+                pressed_keys.append(key)
+
+        class _FakePage:
+            keyboard = _Keyboard()
+
+            def wait_for_timeout(self, _ms):
+                pass
+
+            def evaluate(self, _js):
+                return []
+
+        send_clicks = []
+        fake_box = _FlakyBox()
+        with patch("runtime.flow_agent_runner._open_flow_agent_side_panel", return_value=fake_box), \
+             patch("runtime.flow_agent_runner._find_side_panel_send", return_value=type("B", (), {"click": lambda self, timeout=10000: send_clicks.append(1)})()), \
+             patch("runtime.flow_agent_runner._agent_panel_busy", return_value=True):
+            flow_agent_runner._fill_and_send_side_panel(_FakePage(), "hello prompt")
+        self.assertEqual(2, click_attempts["n"])
+        self.assertIn("Escape", pressed_keys)
+        self.assertEqual(1, len(send_clicks))
+
+        pressed_keys.clear()
+        with patch("runtime.flow_agent_runner._rename_flow_tile"):
+            flow_agent_runner._tag_agent_tiles(
+                _FakePage(),
+                chars,
+                [{"media_id": "m1", "label": "old"}],
+                is_bg=False,
+            )
+        self.assertIn("Escape", pressed_keys)
+
+        # 2. Verify LiveProgress announces VLM audit and gallery prep instead of freezing on Retrying/Generating.
+        fake_open_file = res_dir / "assets" / "opening-001.png"
+        fake_open_file.parent.mkdir(parents=True, exist_ok=True)
+        _make_png(fake_open_file, (50, 60, 70))
+
+        c.save(
+            res_dir / "browser-context.json",
+            {
+                "project_id": "proj-vlm-prog",
+                "flow_project_url": "https://flow.google.com/project/proj-vlm-prog",
+                "flow_agent_chars_done": True,
+                "flow_agent_char_media": {chars[0]["id"]: "m-c1"},
+                "flow_agent_bgs_done": True,
+                "flow_agent_bg_media": {bgs[0]["id"]: "m-b1"},
+                "flow_agent_scenes_work_sha": c.plan_hash(res_plan),
+                "flow_agent_done_scenes": [1],
+                "flow_agent_scenes_plan_sha": c.plan_hash(res_plan),
+            },
+        )
+        progress_msgs = []
+
+        @contextmanager
+        def _noop_session(*a, **kw):
+            yield object(), self.root / "dl-vlm"
+
+        def _fake_export(page, dl_dir, path, plan, state, compiled, project_id, flow_url, cmap, bmap, **kw):
+            st_cur = c.read(path.with_name("state.json"))
+            st_cur.setdefault("assets", {})
+            phash = c.plan_hash(plan)
+            for ref, mid in ((chars[0], "m-c1"), (bgs[0], "m-b1")):
+                st_cur["assets"][ref["id"]] = {
+                    "file": None,
+                    "sha256": "a" * 64,
+                    "plan_sha256": phash,
+                    "provider_asset_id": mid,
+                    "provenance": {"status": "verified-reference", "sha256": "a" * 64, "provider_project_id": project_id, "provider_media_id": mid, "submission_receipt": "r", "prompt_sha256": c.plan_hash(compiled["images"][ref["id"]]), "dependencies": {}},
+                }
+            st_cur["assets"]["opening-001"] = {
+                "file": "assets/opening-001.png",
+                "sha256": c.digest(fake_open_file),
+                "plan_sha256": phash,
+                "provider_asset_id": "m-s1",
+                "provenance": {"status": "verified-original", "sha256": c.digest(fake_open_file), "provider_project_id": project_id, "provider_media_id": "m-s1", "submission_receipt": "r", "prompt_sha256": c.plan_hash(compiled["images"]["opening-001"]), "dependencies": {k: st_cur["assets"][k]["sha256"] for k in compiled["images"]["opening-001"]["references"]}, "visual_review": "not_performed"},
+            }
+            c.update(path, st_cur)
+            state.clear()
+            state.update(st_cur)
+            return "mock-export"
+
+        with patch("runtime.flow_agent_runner.open_session", _noop_session), \
+             patch("runtime.flow_agent_runner.select_page", return_value=object()), \
+             patch("runtime.flow_agent_runner._ensure_flow_project", side_effect=lambda *a, **k: c.read(res_dir / "browser-context.json")), \
+             patch("runtime.flow_agent_runner._open_flow_agent_side_panel"), \
+             patch("runtime.flow_agent_runner._ensure_agent_settings"), \
+             patch("runtime.flow_agent_runner._export_and_import_agent_assets", side_effect=_fake_export), \
+             patch("runtime.notifications.LiveProgress.update", side_effect=lambda txt: progress_msgs.append(txt)):
+            flow_agent_runner.run_flow_agent(
+                res_plan_path,
+                timeout_seconds=15,
+                poll_seconds=0.05,
+                send_gallery=False,
+                verify_openings=True,
+                vision_fn=lambda p, imgs: {"pass": True, "reason": "ok"},
+            )
+        self.assertTrue(any("Auditing scene consistency (0/1)" in m for m in progress_msgs), progress_msgs)
+        self.assertTrue(any("Preparing Telegram scene gallery" in m for m in progress_msgs), progress_msgs)

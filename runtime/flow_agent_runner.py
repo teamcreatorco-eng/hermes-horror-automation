@@ -405,7 +405,17 @@ def _ensure_agent_settings(page) -> None:
 def _fill_and_send_side_panel(page, prompt_text: str) -> None:
     """Fill prompt_text reliably into the right-side Flow Agent composer and verify submission."""
     box = _open_flow_agent_side_panel(page)
-    box.click(timeout=5000)
+    try:
+        box.click(timeout=5000)
+    except Exception:
+        if hasattr(page, "keyboard"):
+            try:
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(150)
+            except Exception:
+                pass
+        box = _open_flow_agent_side_panel(page)
+        box.click(timeout=5000)
     tag = str(box.evaluate("el => el.tagName") or "").upper()
     if tag in ("TEXTAREA", "INPUT"):
         box.fill(prompt_text, timeout=15000)
@@ -499,6 +509,7 @@ def _send_agent_batch_and_wait(
     last_new_count = -1
     stable_since = time.monotonic()
     nudged = False
+    partial_nudged = False
 
     while time.monotonic() < deadline:
         if _page_closed(page):
@@ -539,10 +550,24 @@ def _send_agent_batch_and_wait(
         if len(new_ids) >= max(1, int(expected_new)) and not busy and (time.monotonic() - stable_since) >= settle_needed:
             new_set = set(new_ids)
             return [it for it in current if it.get("media_id") in new_set]
-        if len(new_ids) > 0 and not busy and (time.monotonic() - stable_since) >= max(settle_needed * 2.5, 6.0):
-            # Agent stopped generating after producing partial/complete tiles
-            new_set = set(new_ids)
-            return [it for it in current if it.get("media_id") in new_set]
+        if 0 < len(new_ids) < max(1, int(expected_new)) and not busy:
+            idle_sec = time.monotonic() - stable_since
+            if float(poll_seconds) >= 0.2 and float(timeout_seconds) >= 60.0 and not partial_nudged and idle_sec >= max(settle_needed * 3.5, 16.0):
+                partial_nudged = True
+                nudged = True
+                rem = max(1, int(expected_new) - len(new_ids))
+                _fill_and_send_side_panel(
+                    page,
+                    f"Only {len(new_ids)} of {expected_new} requested 16:9 images appeared. Please finish generating the remaining {rem} image(s) right now.",
+                )
+                stable_since = time.monotonic()
+                page.wait_for_timeout(int(max(100, poll_seconds * 1000)))
+                continue
+            partial_settle = max(settle_needed * 4.5, 22.0) if float(poll_seconds) >= 0.2 else max(settle_needed * 2.5, 6.0)
+            if idle_sec >= partial_settle:
+                # Agent stopped generating after producing partial/complete tiles
+                new_set = set(new_ids)
+                return [it for it in current if it.get("media_id") in new_set]
 
         # If Flow Agent displays a rate limit or temporary generation error while not busy, wait briefly and nudge once.
         if not busy and (time.monotonic() - stable_since) >= max(settle_needed * 2.0, 5.0):
@@ -575,7 +600,7 @@ def _send_agent_batch_and_wait(
 
         page.wait_for_timeout(int(max(100, poll_seconds * 1000)))
 
-    current = _collect_all_grid_media(page, max_steps=10) if hasattr(page, "on") else collect_media_state(page)
+    current = _collect_all_grid_media(page, max_steps=48) if hasattr(page, "on") else collect_media_state(page)
     new_ids = diff_new_media_ids(current, before_ids)
     if new_ids:
         new_set = set(new_ids)
@@ -816,6 +841,11 @@ def _tag_agent_tiles(
             continue
         try:
             _rename_flow_tile(page, mid, wtag)
+        except Exception:
+            pass
+    if hasattr(page, "keyboard"):
+        try:
+            page.keyboard.press("Escape")
         except Exception:
             pass
 
@@ -1105,7 +1135,7 @@ def _prompt_match_score(alt_text: str, candidates: list[str]) -> float:
     return best
 
 
-def _collect_all_grid_media(page, *, max_steps: int = 36) -> list[dict]:
+def _collect_all_grid_media(page, *, max_steps: int = 96) -> list[dict]:
     """Sweep Flow's virtualized main grid top-to-bottom and return deduplicated tile dicts in grid order."""
     seen: dict[str, dict] = {}
     _scroll_grid_top(page)
@@ -1606,7 +1636,7 @@ def run_flow_agent(
                             page,
                             char_prompt,
                             expected_new=len(chars),
-                            timeout_seconds=timeout_seconds,
+                            timeout_seconds=(max(timeout_seconds, len(chars) * 60) if poll_seconds >= 0.2 else timeout_seconds),
                             poll_seconds=poll_seconds,
                         )
                         generated_any_agent_media = True
@@ -1624,7 +1654,7 @@ def run_flow_agent(
                             page,
                             bg_prompt,
                             expected_new=len(bgs),
-                            timeout_seconds=timeout_seconds,
+                            timeout_seconds=(max(timeout_seconds, len(bgs) * 60) if poll_seconds >= 0.2 else timeout_seconds),
                             poll_seconds=poll_seconds,
                         )
                         generated_any_agent_media = True
@@ -1773,7 +1803,7 @@ def run_flow_agent(
                                 page,
                                 rec_prompt,
                                 expected_new=len(rec_chunk),
-                                timeout_seconds=(max(timeout_seconds, len(rec_chunk) * 45) if poll_seconds >= 0.2 else timeout_seconds),
+                                timeout_seconds=(max(timeout_seconds, len(rec_chunk) * 75) if poll_seconds >= 0.2 else timeout_seconds),
                                 poll_seconds=poll_seconds,
                             )
                         export_name = _export_and_import_agent_assets(
@@ -1808,8 +1838,16 @@ def run_flow_agent(
                     )
                     if should_verify and target_scenes:
                         checked_keys = [f"opening-{sc['scene']:03}" for sc in target_scenes]
+                        progress.update(f"Auditing scene consistency (0/{len(checked_keys)})...")
                         bad_keys = _verify_and_collect_bad_openings(
-                            path, plan, state, compiled, compiled_file, checked_keys, vision_fn=vision_fn
+                            path,
+                            plan,
+                            state,
+                            compiled,
+                            compiled_file,
+                            checked_keys,
+                            vision_fn=vision_fn,
+                            on_progress=lambda d, t: progress.update(f"Auditing scene consistency ({d}/{t})..."),
                         )
                         bad_set = set(bad_keys)
                         passed_keys = [k for k in checked_keys if k not in bad_set]
@@ -1913,6 +1951,7 @@ def run_flow_agent(
             "gallery": std_res.get("gallery"),
         }
 
+    progress.update("Preparing Telegram scene gallery...")
     manifest = gallery.prepare(path, plan, state)
     _, plan, state = c.project(path)
 

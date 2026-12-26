@@ -20,10 +20,23 @@ class SelectorNotFoundError(RuntimeError):
     """Raised when every deterministic selector in a fallback list fails."""
 
 
-def _encode_image_data_url(image_path: Path) -> tuple[str, str]:
+def _encode_image_data_url(image_path: Path, *, max_dim: int | None = None) -> tuple[str, str]:
     raw = Path(image_path).read_bytes()
     suffix = Path(image_path).suffix.lower()
     mime = "image/jpeg" if suffix in (".jpg", ".jpeg") else "image/png"
+    if max_dim and len(raw) > 200_000:
+        try:
+            from PIL import Image
+
+            with Image.open(image_path) as im:
+                rgb = im.convert("RGB")
+                rgb.thumbnail((int(max_dim), int(max_dim)))
+                buf = BytesIO()
+                rgb.save(buf, format="JPEG", quality=84)
+                raw = buf.getvalue()
+                mime = "image/jpeg"
+        except Exception:
+            pass
     b64 = base64.b64encode(raw).decode("ascii")
     return mime, f"data:{mime};base64,{b64}"
 
@@ -87,12 +100,13 @@ def _call_nvidia_vision(
     base_delay: float = 2.0,
     timeout: float = 60.0,
     sleep_fn=time.sleep,
+    image_max_dim: int = 896,
 ) -> str:
     import requests
 
     content: list[dict] = [{"type": "text", "text": prompt}]
     for image in images:
-        _, data_url = _encode_image_data_url(image)
+        _, data_url = _encode_image_data_url(image, max_dim=image_max_dim)
         content.append({"type": "image_url", "image_url": {"url": data_url}})
     endpoint = base_url.rstrip("/") + "/chat/completions"
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
@@ -155,12 +169,13 @@ def _call_gemini_vision(
     base_delay: float = 2.0,
     timeout: float = 60.0,
     sleep_fn=time.sleep,
+    image_max_dim: int = 896,
 ) -> str:
     import requests
 
     parts: list[dict] = [{"text": prompt}]
     for image in images:
-        mime, data_url = _encode_image_data_url(image)
+        mime, data_url = _encode_image_data_url(image, max_dim=image_max_dim)
         parts.append({"inline_data": {"mime_type": mime, "data": data_url.split(",", 1)[1]}})
     endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
@@ -210,6 +225,8 @@ def call_vision_json(
     *,
     max_retries: int = 4,
     base_delay: float = 2.0,
+    timeout: float = 60.0,
+    image_max_dim: int = 896,
     sleep_fn=time.sleep,
 ) -> dict:
     """Query NVIDIA vision first (with 429 backoff) and optional GEMINI_API_KEY fallback."""
@@ -231,6 +248,8 @@ def call_vision_json(
                 base_url=nvidia_base,
                 max_retries=max_retries,
                 base_delay=base_delay,
+                timeout=timeout,
+                image_max_dim=image_max_dim,
                 sleep_fn=sleep_fn,
             )
             return _extract_json_object(raw)
@@ -245,6 +264,8 @@ def call_vision_json(
                 model=gemini_model,
                 max_retries=min(2, max_retries),
                 base_delay=base_delay,
+                timeout=timeout,
+                image_max_dim=image_max_dim,
                 sleep_fn=sleep_fn,
             )
             return _extract_json_object(raw)
@@ -551,7 +572,11 @@ def review_flow_opening_image(
         "- An expected character completely missing or an unrequested extra person/duplication\n"
         'Return ONLY strict JSON: {"pass": true|false, "reason": "under 18 words"}'
     )
-    res = vision_fn(prompt, [Path(image_path)])
+    res = (
+        vision_fn(prompt, [Path(image_path)], max_retries=2, timeout=35.0, image_max_dim=768)
+        if vision_fn is call_vision_json
+        else vision_fn(prompt, [Path(image_path)])
+    )
     if not isinstance(res, dict) or type(res.get("pass")) is not bool:
         raise ValueError("Vision opening review did not return boolean 'pass'.")
     return {"pass": bool(res["pass"]), "reason": str(res.get("reason") or "").strip()}

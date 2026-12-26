@@ -1,4 +1,5 @@
 """Deterministic Google Flow runner following the exact manual 3-wave workflow."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 from pathlib import Path
@@ -1925,32 +1926,65 @@ def _verify_and_collect_bad_openings(
     checked_keys: list[str],
     *,
     vision_fn=vision_fallback.call_vision_json,
+    on_progress=None,
+    max_workers: int | None = None,
 ) -> list[str]:
     """Audit generated Wave 3 opening stills against expected setting & cast; mark mismatched ones for 1x repair."""
     bgs_by_id = {b["id"]: b for b in plan.get("backgrounds", [])}
     scenes_by_id = {f"opening-{s['scene']:03}": s for s in plan.get("scenes", [])}
-    bad_keys: list[str] = []
-    prompt_updated = False
+    chars_snapshot = [dict(ch) for ch in plan.get("characters", [])]
+
+    work_items: list[tuple[str, Path, dict, dict]] = []
     for key in checked_keys:
         sc = scenes_by_id.get(key)
         item = (state.get("assets") or {}).get(key) or {}
         if not sc or not item.get("file"):
             continue
+        prov = item.get("provenance") or {}
+        if prov.get("visual_review") in ("verified-vlm", "verified-vlm-repaired"):
+            continue
         img_file = Path(path.parent) / item["file"]
         if not img_file.is_file():
             continue
-        bg_asset = bgs_by_id.get(sc.get("background"), {})
+        bg_asset = dict(bgs_by_id.get(sc.get("background"), {}) or {})
+        work_items.append((key, img_file, dict(sc), bg_asset))
+
+    if not work_items:
+        return []
+
+    total = len(work_items)
+    if on_progress is not None:
+        try:
+            on_progress(0, total)
+        except Exception:
+            pass
+
+    def _audit_entry(entry: tuple[str, Path, dict, dict]) -> tuple[str, dict | None]:
+        k, img_f, sc_obj, bg_obj = entry
         try:
             verdict = vision_fallback.review_flow_opening_image(
-                img_file,
-                sc,
-                bg_asset,
-                plan.get("characters", []),
+                img_f,
+                sc_obj,
+                bg_obj,
+                chars_snapshot,
                 vision_fn=vision_fn,
             )
+            return k, verdict
         except Exception:
-            continue
-        if verdict.get("pass") is False:
+            return k, None
+
+    bad_set: set[str] = set()
+    prompt_updated = False
+    state_dirty = False
+    passed_since_save = 0
+    done_count = 0
+
+    def _handle_result(key: str, verdict: dict | None) -> None:
+        nonlocal prompt_updated, state_dirty, passed_since_save, done_count
+        done_count += 1
+        if isinstance(verdict, dict) and verdict.get("pass") is False:
+            sc = scenes_by_id.get(key, {})
+            bg_asset = bgs_by_id.get(sc.get("background"), {}) or {}
             reason = verdict.get("reason") or "setting or cast mismatch"
             pkt = (compiled.get("images") or {}).get(key)
             if isinstance(pkt, dict) and "STRICT SETTING FIX:" not in pkt.get("prompt", ""):
@@ -1961,12 +1995,43 @@ def _verify_and_collect_bad_openings(
                 )
                 prompt_updated = True
             state.get("assets", {}).pop(key, None)
-            bad_keys.append(key)
+            bad_set.add(key)
+            state_dirty = True
+        elif isinstance(verdict, dict) and verdict.get("pass") is True:
+            item = (state.get("assets") or {}).get(key)
+            if isinstance(item, dict):
+                prov = item.setdefault("provenance", {})
+                if isinstance(prov, dict):
+                    prov["visual_review"] = "verified-vlm"
+                    state_dirty = True
+                    passed_since_save += 1
+                    if passed_since_save >= 8:
+                        c.update(path, state)
+                        passed_since_save = 0
+        if on_progress is not None and (done_count == total or done_count % 4 == 0):
+            try:
+                on_progress(done_count, total)
+            except Exception:
+                pass
+
+    resolved_workers = (4 if vision_fn is vision_fallback.call_vision_json else 1) if max_workers is None else max(1, int(max_workers))
+    worker_count = min(resolved_workers, total)
+    if worker_count > 1:
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            futs = [pool.submit(_audit_entry, entry) for entry in work_items]
+            for fut in as_completed(futs):
+                k, verdict = fut.result()
+                _handle_result(k, verdict)
+    else:
+        for entry in work_items:
+            k, verdict = _audit_entry(entry)
+            _handle_result(k, verdict)
+
     if prompt_updated:
         store.save(compiled_file, compiled)
-    if bad_keys:
+    if state_dirty:
         c.update(path, state)
-    return bad_keys
+    return [k for k in checked_keys if k in bad_set]
 
 
 def run_flow(
@@ -2047,8 +2112,16 @@ def run_flow(
                     else (open_session is _ORIG_OPEN_SESSION and bool((credentials() or {}).get("NVIDIA_API_KEY")))
                 )
                 if should_verify and missing_openings:
+                    img_progress.update(f"Auditing scene consistency (0/{len(missing_openings)})...")
                     bad_openings = _verify_and_collect_bad_openings(
-                        path, plan, state, compiled, compiled_file, missing_openings, vision_fn=vision_fn
+                        path,
+                        plan,
+                        state,
+                        compiled,
+                        compiled_file,
+                        missing_openings,
+                        vision_fn=vision_fn,
+                        on_progress=lambda d, t: img_progress.update(f"Auditing scene consistency ({d}/{t})..."),
                     )
                     if bad_openings:
                         img_progress.update(_image_progress_text(char_keys, bg_keys, opening_keys, state))

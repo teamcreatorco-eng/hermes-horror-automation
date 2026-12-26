@@ -15,7 +15,7 @@ from PIL import Image
 from playwright.sync_api import sync_playwright
 
 from studio import core as c
-from runtime import flow_runner, ui_selectors as selectors, visual_prompts
+from runtime import flow_runner, ui_selectors as selectors, vision_fallback, visual_prompts
 from verification.adaptive.fixtures import plan, review
 
 
@@ -1799,6 +1799,79 @@ class FlowRunnerTests(unittest.TestCase):
             finally:
                 context.close()
                 browser.close()
+
+    def test_concurrent_vlm_audit_skips_verified_persists_progress_and_resizes_large_images(self):
+        path, plan_data, st = c.project(self.proj)
+        visual_prompts.compile_plan(path)
+        compiled_file = path.parent / "visual-prompts.json"
+        compiled = c.read(compiled_file)
+
+        # Create 3 opening assets: scene 1 already verified-vlm (must be skipped), scene 2 fails, scene 3 passes.
+        plan_hash = c.plan_hash(plan_data)
+        if len(plan_data["scenes"]) < 3:
+            s3 = copy.deepcopy(plan_data["scenes"][-1])
+            s3["scene"] = 3
+            plan_data["scenes"].append(s3)
+            l3 = copy.deepcopy(plan_data["script"][-1])
+            l3["scene"] = 3
+            plan_data["script"].append(l3)
+            plan_data["script_options"][0]["text"] = plan_data["script_options"][0]["text"].rstrip() + " " + l3["text"]
+            c.accept_plan(plan_data, st, "option-a")
+            c.save(path, plan_data)
+            c.update(path, st)
+            visual_prompts.compile_plan(path)
+            compiled = c.read(compiled_file)
+            plan_hash = c.plan_hash(plan_data)
+
+        assets_dir = path.parent / "assets"
+        assets_dir.mkdir(exist_ok=True)
+        large_img = assets_dir / "large.png"
+        import random
+        Image.frombytes("RGB", (1400, 800), random.Random(42).randbytes(1400 * 800 * 3)).save(
+            large_img, format="PNG", compress_level=1
+        )
+        self.assertGreater(large_img.stat().st_size, 200_000)
+        mime, data_url = vision_fallback._encode_image_data_url(large_img, max_dim=512)
+        self.assertEqual("image/jpeg", mime)
+        self.assertLess(len(data_url), 120_000)
+
+        for n, vstatus in ((1, "verified-vlm"), (2, "not_performed"), (3, "not_performed")):
+            f = assets_dir / f"opening-{n:03}.png"
+            f.write_bytes(make_png_bytes(16, 9, (n * 20, 40, 60)))
+            st.setdefault("assets", {})[f"opening-{n:03}"] = {
+                "file": f"assets/opening-{n:03}.png",
+                "sha256": c.digest(f),
+                "plan_sha256": plan_hash,
+                "provider_asset_id": f"m-{n}",
+                "provenance": {"status": "verified-original", "visual_review": vstatus},
+            }
+        c.update(path, st)
+
+        seen_scenes = []
+        progress_ticks = []
+
+        def mock_vlm(prompt, imgs):
+            seen_scenes.append(Path(imgs[0]).name)
+            return {"pass": Path(imgs[0]).name != "opening-002.png", "reason": "wrong room"}
+
+        bad = flow_runner._verify_and_collect_bad_openings(
+            path,
+            plan_data,
+            st,
+            compiled,
+            compiled_file,
+            ["opening-001", "opening-002", "opening-003"],
+            vision_fn=mock_vlm,
+            on_progress=lambda d, t: progress_ticks.append((d, t)),
+            max_workers=2,
+        )
+        self.assertEqual(["opening-002"], bad)
+        self.assertEqual({"opening-002.png", "opening-003.png"}, set(seen_scenes))
+        self.assertEqual((0, 2), progress_ticks[0])
+        self.assertEqual((2, 2), progress_ticks[-1])
+        st_after = c.read(path.with_name("state.json"))
+        self.assertEqual("verified-vlm", st_after["assets"]["opening-003"]["provenance"]["visual_review"])
+        self.assertNotIn("opening-002", st_after["assets"])
 
 
 if __name__ == "__main__":
