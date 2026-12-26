@@ -1705,6 +1705,101 @@ class FlowRunnerTests(unittest.TestCase):
                 context.close()
                 browser.close()
 
+    def test_disabled_nano_banana_in_agent_mode_and_standard_nano_banana_2_1_enforcement(self):
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+            context = browser.new_context(viewport={"width": 1280, "height": 720})
+            page = context.new_page()
+            try:
+                # 1. Standard mode sees visible-yet-disabled Nano Banana pill while Flow agent spark is active -> toggles spark off cleanly.
+                page.set_content(
+                    """<!doctype html><html><body>
+                    <button id="agent" aria-label="Flow agent" aria-pressed="true" onclick="toggleStd()">spark</button>
+                    <button id="trig" aria-label="Settings trigger" disabled>Nano Banana</button>
+                    <div role="textbox" aria-label="What do you want to create?"></div>
+                    <script>
+                    function toggleStd() {
+                        const a = document.getElementById('agent');
+                        a.setAttribute('aria-pressed', 'false');
+                        a.textContent = 'spark_off';
+                        const t = document.getElementById('trig');
+                        t.disabled = false;
+                        t.textContent = 'Nano Banana 2.1 crop_16_9 x1';
+                    }
+                    </script></body></html>"""
+                )
+                flow_runner._ensure_standard_flow_mode(page)
+                self.assertTrue(page.locator("#trig").is_enabled())
+
+                # 2. _ensure_flow_project(..., ensure_standard_mode=False) does NOT crash on disabled Nano Banana bottom pill.
+                page.set_content(
+                    """<!doctype html><html><body>
+                    <button aria-label="Flow agent" aria-pressed="true">spark</button>
+                    <button aria-label="Settings trigger" disabled>Nano Banana</button>
+                    <div role="textbox" aria-label="What's next?"></div>
+                    </body></html>"""
+                )
+                with patch.object(flow_runner, "_extract_project_id", return_value="proj-disabled-nb"):
+                    ctx_out = flow_runner._ensure_flow_project(
+                        page,
+                        self.proj,
+                        self.plan_data,
+                        {"flow_project_url": "https://flow.google.com/project/proj-disabled-nb"},
+                        ensure_standard_mode=False,
+                    )
+                self.assertEqual("proj-disabled-nb", ctx_out["project_id"])
+
+                # 3. Standard _verify_image_settings switches Nano Banana 3 -> Nano Banana 2.1 via Select model family.
+                page.set_content(
+                    """<!doctype html><html><body>
+                    <button id="trig" aria-label="Settings trigger" onclick="document.getElementById('pop').style.display='block'">🍌 Nano Banana 3 16:9 x1</button>
+                    <div id="pop" style="display:none">
+                        <button role="radio" aria-checked="true">Image</button>
+                        <button id="m-trig" aria-label="Select model family" onclick="document.getElementById('m-menu').style.display='block'">🍌 Nano Banana 3 arrow_drop_down</button>
+                    </div>
+                    <div id="m-menu" style="display:none">
+                        <button role="menuitemradio" onclick="pickModel('Nano Banana 2 Lite')">Nano Banana 2 Lite</button>
+                        <button role="menuitemradio" onclick="pickModel('Nano Banana 2.1')">Nano Banana 2.1</button>
+                        <button role="menuitemradio" onclick="pickModel('Nano Banana 3')">Nano Banana 3</button>
+                    </div>
+                    <script>
+                    function pickModel(m) {
+                        document.getElementById('m-trig').textContent = m + ' arrow_drop_down';
+                        document.getElementById('trig').textContent = '🍌 ' + m + ' 16:9 x1';
+                        document.getElementById('m-menu').style.display = 'none';
+                    }
+                    document.addEventListener('keydown', (e) => {
+                        if (e.key === 'Escape') {
+                            document.getElementById('pop').style.display = 'none';
+                            document.getElementById('m-menu').style.display = 'none';
+                        }
+                    });
+                    </script></body></html>"""
+                )
+                flow_runner._verify_image_settings(page)
+                self.assertIn("Nano Banana 2.1", page.locator("#trig").inner_text())
+
+                # 4. Fail-closed guard if Select model family fails to switch off Nano Banana 3.
+                page.set_content(
+                    """<!doctype html><html><body>
+                    <button id="trig" aria-label="Settings trigger" onclick="document.getElementById('pop').style.display='block'">🍌 Nano Banana 3 16:9 x1</button>
+                    <div id="pop" style="display:none">
+                        <button role="radio" aria-checked="true">Image</button>
+                        <button id="m-trig" aria-label="Select model family" onclick="document.getElementById('m-menu').style.display='block'">🍌 Nano Banana 3</button>
+                    </div>
+                    <div id="m-menu" style="display:none">
+                        <button role="menuitemradio">Nano Banana 2.1</button>
+                    </div>
+                    </body></html>"""
+                )
+                with self.assertRaisesRegex(RuntimeError, "instead of Nano Banana 2.1"):
+                    flow_runner._verify_image_settings(page)
+            finally:
+                context.close()
+                browser.close()
+
 
 if __name__ == "__main__":
     unittest.main()

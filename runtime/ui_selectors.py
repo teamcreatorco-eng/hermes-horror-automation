@@ -53,6 +53,23 @@ FLOW = {
         "button[role='radio']:has-text('Image')",
         "[role='radio']:has-text('Image')",
     ],
+    "settings_model_trigger": [
+        "button[aria-label='Select model family']",
+        "[role='button'][aria-label='Select model family']",
+    ],
+    "model_nano_banana_2_1": [
+        "[role='menuitemradio']:has-text('Nano Banana 2.1')",
+        "button[role='menuitemradio']:has-text('Nano Banana 2.1')",
+        "button[role='radio']:has-text('Nano Banana 2.1')",
+        "[role='radio']:has-text('Nano Banana 2.1')",
+        "mat-radio-button:has-text('Nano Banana 2.1')",
+        "label:has-text('Nano Banana 2.1')",
+        "[role='option']:has-text('Nano Banana 2.1')",
+        "[role='menuitem']:has-text('Nano Banana 2.1')",
+        "[class*='option' i]:has-text('Nano Banana 2.1')",
+        "button:has-text('Nano Banana 2.1')",
+        "[role='button']:has-text('Nano Banana 2.1')",
+    ],
     "aspect_ratio_trigger": [
         "button[aria-label^='Aspect ratio']",
         "[role='button'][aria-label^='Aspect ratio']",

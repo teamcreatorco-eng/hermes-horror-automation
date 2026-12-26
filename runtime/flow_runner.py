@@ -131,16 +131,20 @@ def _ensure_standard_flow_mode(page) -> None:
     except Exception:
         pass
     try:
-        trig = page.locator(", ".join(selectors.FLOW["settings_trigger"])).first
-        if trig.count() > 0 and trig.is_visible():
-            return
         agent_btn = page.locator("button[aria-label='Flow agent']").first
+        agent_active = False
         if agent_btn.count() > 0 and agent_btn.is_visible():
             pressed = (agent_btn.get_attribute("aria-pressed") or "").lower()
+            cls = (agent_btn.get_attribute("class") or "").lower()
             btn_txt = (agent_btn.inner_text() or "").lower()
-            if pressed == "true" or ("spark" in btn_txt and "spark_off" not in btn_txt):
-                agent_btn.click(timeout=4000)
-                page.wait_for_timeout(450)
+            agent_active = pressed == "true" or "checked" in cls or ("spark" in btn_txt and "spark_off" not in btn_txt)
+        trig = page.locator(", ".join(selectors.FLOW["settings_trigger"])).first
+        trig_ready = trig.count() > 0 and trig.is_visible() and trig.is_enabled()
+        if trig_ready and not agent_active:
+            return
+        if agent_btn.count() > 0 and agent_btn.is_visible() and (agent_active or not trig_ready):
+            agent_btn.click(timeout=4000)
+            page.wait_for_timeout(450)
     except Exception:
         pass
 
@@ -250,7 +254,8 @@ def _ensure_flow_project(
     except Exception:
         pass
 
-    _verify_image_settings(page)
+    if ensure_standard_mode:
+        _verify_image_settings(page)
     return context_data
 
 
@@ -262,14 +267,23 @@ def _settings_summary_ok(summary: str) -> tuple[bool, bool]:
 
 
 def _verify_image_settings(page, *, timeout_ms: int = 8000):
-    """Ensure Settings trigger reflects landscape 16:9 and x1 output count before generating."""
+    """Ensure Settings trigger reflects Nano Banana 2.1, landscape 16:9, and x1 output count before generating."""
     try:
         trigger = find_first(page, selectors.FLOW["settings_trigger"], timeout_ms=timeout_ms)
     except Exception:
         return
+    try:
+        if not trigger.is_enabled():
+            _ensure_standard_flow_mode(page)
+            page.wait_for_timeout(300)
+            if not trigger.is_enabled():
+                return
+    except Exception:
+        pass
     summary = trigger.inner_text() or ""
     has_16x9, has_x1 = _settings_summary_ok(summary)
-    if has_16x9 and has_x1:
+    has_nb21 = "nano banana 2.1" in summary.lower()
+    if has_16x9 and has_x1 and has_nb21:
         return
 
     click_control(page, "Settings trigger", selectors.FLOW["settings_trigger"], timeout_ms=5000)
@@ -284,6 +298,26 @@ def _verify_image_settings(page, *, timeout_ms: int = 8000):
                 page.wait_for_timeout(150)
     except Exception:
         pass
+
+    model_trig_seen = False
+    if not has_nb21:
+        model_trig = page.locator(", ".join(selectors.FLOW["settings_model_trigger"])).first
+        try:
+            if model_trig.count() > 0 and model_trig.is_visible():
+                model_trig_seen = True
+                if "nano banana 2.1" not in (model_trig.inner_text() or "").lower():
+                    model_trig.click(timeout=5000)
+                    page.wait_for_timeout(250)
+                    click_control(page, "Nano Banana 2.1", selectors.FLOW["model_nano_banana_2_1"], timeout_ms=5000, allow_vision=True)
+                    page.wait_for_timeout(200)
+            else:
+                nb21_direct = page.locator(", ".join(selectors.FLOW["model_nano_banana_2_1"])).first
+                if nb21_direct.count() > 0 and nb21_direct.is_visible():
+                    nb21_direct.click(timeout=5000)
+                    page.wait_for_timeout(200)
+        except Exception:
+            if model_trig_seen:
+                raise
 
     if not has_16x9:
         direct_16x9 = any(page.locator(s).first.is_visible() for s in selectors.FLOW["aspect_16x9"][:4] if page.locator(s).count() > 0)
@@ -307,6 +341,14 @@ def _verify_image_settings(page, *, timeout_ms: int = 8000):
     page.keyboard.press("Escape")
     page.wait_for_timeout(250)
     updated = trigger.inner_text() or ""
+    updated_low = updated.lower()
+    if (
+        (model_trig_seen or "nano banana" in updated_low)
+        and "nano banana 2.1" not in updated_low
+    ):
+        raise RuntimeError(
+            f"Google Flow image model stayed '{updated.strip()}' instead of Nano Banana 2.1; refusing to spend wrong-model credits."
+        )
     _, now_x1 = _settings_summary_ok(updated)
     if not now_x1:
         raise RuntimeError(

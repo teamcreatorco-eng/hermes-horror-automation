@@ -2614,3 +2614,211 @@ class ChatGPTAndFlowAgentTests(unittest.IsolatedAsyncioTestCase):
             "Flow Agent direct tile download",
             st_final["assets"]["opening-001"]["provenance"]["inspection_basis"],
         )
+
+    def test_agent_settings_selects_nano_banana_2_1_and_resume_exports_existing_grid_scenes(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        from PIL import Image
+        from playwright.sync_api import sync_playwright
+        from runtime import plan_checks
+        from runtime.visual_prompts import compile_plan
+
+        # 1. Agent settings Image defaults ALREADY has 16:9 + 1 output, ONLY model is Nano Banana 3 -> opens & switches to Nano Banana 2.1!
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(channel="chrome", headless=True)
+            context = browser.new_context(viewport={"width": 1280, "height": 720})
+            page = context.new_page()
+            try:
+                page.set_content(
+                    """<!doctype html><html><body style="margin:0">
+                    <button aria-label="Settings trigger" disabled>Nano Banana</button>
+                    <div id="agent-drawer" style="position:fixed;right:0;top:0;width:360px;height:700px">
+                        <div id="main-chat">
+                            <button aria-label="Agent settings" onclick="openSettings()">settings</button>
+                            <button aria-label="Close">right_panel_close</button>
+                            <div role="textbox" contenteditable="true" aria-label="What do you want to create?"></div>
+                        </div>
+                        <div id="settings-view" style="display:none">
+                            <button aria-label="Back" onclick="closeSettings()">arrow_back</button>
+                            <button role="radio" aria-checked="true">Never</button>
+                            <button id="img-def-btn" onclick="openImgDefaults()">image\nImage defaults\n🍌 Nano Banana 3, 16:9, 1 output</button>
+                        </div>
+                        <div id="img-defaults-view" style="display:none">
+                            <button aria-label="Back" onclick="closeImgDefaults()">arrow_back</button>
+                            <button role="radio" aria-checked="false" onclick="pickModel('Nano Banana 2 Lite')">Nano Banana 2 Lite</button>
+                            <button role="radio" aria-checked="false" onclick="pickModel('Nano Banana 2.1')">Nano Banana 2.1</button>
+                            <button role="radio" aria-checked="true" onclick="pickModel('Nano Banana 3')">Nano Banana 3</button>
+                            <button aria-label="Aspect ratio: 16:9">16:9 arrow_drop_down</button>
+                            <button role="radio" aria-checked="true">x1</button>
+                        </div>
+                    </div>
+                    <script>
+                    function openSettings() { document.getElementById('main-chat').style.display='none'; document.getElementById('settings-view').style.display='block'; }
+                    function closeSettings() { document.getElementById('settings-view').style.display='none'; document.getElementById('main-chat').style.display='block'; }
+                    function openImgDefaults() { document.getElementById('settings-view').style.display='none'; document.getElementById('img-defaults-view').style.display='block'; }
+                    function closeImgDefaults() { document.getElementById('img-defaults-view').style.display='none'; document.getElementById('settings-view').style.display='block'; }
+                    function pickModel(m) {
+                        window._pickedAgentModel = m;
+                        document.getElementById('img-def-btn').innerText = 'image\\nImage defaults\\n🍌 ' + m + ', 16:9, 1 output';
+                    }
+                    </script></body></html>"""
+                )
+                flow_agent_runner._ensure_agent_settings(page)
+                self.assertEqual("Nano Banana 2.1", page.evaluate("() => window._pickedAgentModel || ''"))
+                self.assertIn("Nano Banana 2.1", page.locator("#img-def-btn").inner_text())
+            finally:
+                context.close()
+                browser.close()
+
+        # 2. Resume of incomplete Flow Agent run (scene 1 done, flow_agent_scenes_plan_sha missing) finds scene 1 already on grid -> downloads without re-prompting!
+        chars = cp.parse_character_prompts(SAMPLE_CHARS_REPLY)[:1]
+        bgs = cp.parse_background_prompts(SAMPLE_BGS_REPLY)[:1]
+        scenes = [
+            {
+                "scene": 1,
+                "title": "Peepal Night",
+                "background": bgs[0]["id"],
+                "opening": f"{bgs[0]['tag']} with {chars[0]['tag']}",
+                "action": "Mist creeps past boots",
+                "camera": "Slow push-in",
+                "ending": "Hold",
+                "effects": "Cold lantern glow",
+                "image_prompt": f"2D folk-horror frame with {chars[0]['tag']} inside {bgs[0]['tag']}",
+                "still_image_prompt": f"2D folk-horror frame with {chars[0]['tag']} beside ancient peepal tree",
+                "motion_prompt": "SCENE 01\nCLIP LENGTH: 5 seconds\nSCENE ACTION\nLantern flickers.\nCAMERA MOVEMENT\nSlow push-in.",
+                "opening_characters": [chars[0]["id"]],
+                "characters": [chars[0]["id"]],
+                "audio_mode": "narration",
+                "continuity_from_previous": "Opening beat",
+                "sound_cues": [],
+                "duration_seconds": 5.0,
+            }
+        ]
+        res_dir = self.projects / "hindi-folk-horror-resume-grid"
+        res_dir.mkdir(parents=True)
+        res_plan_path = res_dir / "plan.json"
+        res_plan = {
+            "format": "antigravity.horror.v1",
+            "title": "Resume Grid",
+            "target_seconds": 45,
+            "script_source": "scratch",
+            "video_provider": "vibes",
+            "workflow_mode": "chatgpt",
+            "script_options": [
+                {"id": "idea-1", "title": "Resume Grid", "text": "अरे अन्दर कौन है?"},
+                {"id": "idea-2", "title": "Alt", "text": "हवा तेज़ थी।"},
+            ],
+            "script": [{"scene": 1, "speaker": "NARRATOR", "text": "अरे अन्दर कौन है?"}],
+            "characters": chars,
+            "backgrounds": bgs,
+            "scenes": scenes,
+        }
+        res_state = {"created_at": c.now()}
+        c.accept_plan(res_plan, res_state, "idea-1")
+        c.save(res_plan_path, res_plan)
+        c.save(res_dir / "state.json", res_state)
+        c.save(
+            res_dir / "semantic-review.json",
+            {
+                "format": "hermes.semantic-review.v1",
+                "plan_sha256": c.plan_hash(res_plan),
+                "scenes": [{"scene": 1, "setting_consistent": True, "missing_characters": [], "camera_safe": True}],
+            },
+        )
+        lifecycle.control_file().unlink(missing_ok=True)
+        lifecycle.bind_new_project(res_plan_path)
+        compile_plan(res_plan_path)
+        c.save(
+            res_dir / "browser-context.json",
+            {
+                "project_id": "proj-resume-grid",
+                "flow_project_url": "https://flow.google.com/project/proj-resume-grid",
+                "flow_agent_chars_done": True,
+                "flow_agent_char_media": {chars[0]["id"]: "m-c1"},
+                "flow_agent_bgs_done": True,
+                "flow_agent_bg_media": {bgs[0]["id"]: "m-b1"},
+                "flow_agent_scenes_work_sha": c.plan_hash(res_plan),
+                "flow_agent_done_scenes": [],
+            },
+        )
+
+        png_buf = self.root / "resume_sample.png"
+        Image.new("RGB", (64, 36), (40, 60, 80)).save(png_buf, format="PNG")
+        png_bytes = png_buf.read_bytes()
+
+        class _ResumeHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                if self.path.startswith("/img/"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(png_bytes)))
+                    self.end_headers()
+                    self.wfile.write(png_bytes)
+                    return
+                html = f"""<!doctype html><html><body>
+                <button aria-label="Settings trigger" disabled>Nano Banana</button>
+                <main style="height:300px;overflow:auto">
+                    <FLOW-GRID-TILE-CONTAINER role="group" aria-label="Kabir beside ancient peepal tree">
+                        <img data-media-id="m-sc1" src="/img/s1=s1600-rw" alt="Tile displaying a user's image" />
+                    </FLOW-GRID-TILE-CONTAINER>
+                    <FLOW-GRID-TILE-CONTAINER role="group" aria-label="#BGD-01-PEEPAL-ROAD">
+                        <img data-media-id="m-b1" src="/img/b1=s1600-rw" alt="Tile displaying a user's image" />
+                    </FLOW-GRID-TILE-CONTAINER>
+                    <FLOW-GRID-TILE-CONTAINER role="group" aria-label="@CHAR-01-KABIR">
+                        <img data-media-id="m-c1" src="/img/c1=s1600-rw" alt="Tile displaying a user's image" />
+                    </FLOW-GRID-TILE-CONTAINER>
+                </main>
+                <aside style="position:fixed;right:0;top:0;width:340px;height:700px">
+                    <button aria-label="Agent settings">settings_2</button>
+                    <button aria-label="Close">right_panel_close</button>
+                    <div role="textbox" contenteditable="true" aria-label="What do you want to create?"></div>
+                    <img src="/img/c1=s1600-rw" alt={json.dumps(chars[0]["reference_prompt"])} />
+                    <img src="/img/b1=s1600-rw" alt={json.dumps(bgs[0]["empty_prompt"])} />
+                    <img src="/img/s1=s1600-rw" alt={json.dumps(scenes[0]["still_image_prompt"])} />
+                </aside>
+                </body></html>"""
+                raw = html.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _ResumeHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        ctx_r = c.read(res_plan_path.with_name("browser-context.json"))
+        ctx_r["flow_project_url"] = f"http://127.0.0.1:{srv.server_port}/project/proj-resume-grid"
+        c.save(res_plan_path.with_name("browser-context.json"), ctx_r)
+
+        @contextmanager
+        def _fake_open_resume(*a, **kw):
+            with sync_playwright() as pw:
+                browser = pw.chromium.launch(channel="chrome", headless=True)
+                context = browser.new_context(accept_downloads=True)
+                try:
+                    yield context, self.root / "dl-resume"
+                finally:
+                    context.close()
+                    browser.close()
+
+        with patch("runtime.flow_agent_runner.open_session", _fake_open_resume), \
+             patch("runtime.flow_agent_runner._send_agent_batch_and_wait", side_effect=AssertionError("Must not regenerate existing grid scenes")), \
+             patch("runtime.flow_agent_runner._click_download_project_zip", side_effect=RuntimeError("ZIP skip")):
+            out = flow_agent_runner.run_flow_agent(
+                res_plan_path,
+                timeout_seconds=15,
+                poll_seconds=0.05,
+                send_gallery=False,
+                verify_openings=False,
+            )
+
+        self.assertEqual("agent", out["flow_mode"])
+        st_done = c.project(res_plan_path)[2]
+        self.assertIsNotNone(st_done["assets"]["opening-001"]["file"])
+        self.assertEqual(c.plan_hash(res_plan), c.read(res_plan_path.with_name("browser-context.json"))["flow_agent_scenes_plan_sha"])

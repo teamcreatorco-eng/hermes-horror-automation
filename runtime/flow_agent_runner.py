@@ -72,6 +72,30 @@ def _pick_rightmost_visible(locator, *, require_enabled: bool = False):
     return best
 
 
+def _pick_rightmost_selector(page, candidate_selectors: list[str], *, require_enabled: bool = False):
+    """Safely find the rightmost visible element across candidate selectors (with per-selector fallback)."""
+    css_only = [s for s in candidate_selectors if not s.lstrip().startswith(("text=", "xpath=", "//"))]
+    if css_only:
+        cand = _pick_rightmost_visible(page.locator(", ".join(css_only)), require_enabled=require_enabled)
+        if cand is not None:
+            return cand
+    best = None
+    best_x = -1.0
+    for sel in candidate_selectors:
+        cand = _pick_rightmost_visible(page.locator(sel), require_enabled=require_enabled)
+        if cand is None:
+            continue
+        try:
+            box = cand.bounding_box() or {"x": 0.0}
+            x = float(box.get("x", 0.0))
+        except Exception:
+            x = 0.0
+        if x >= best_x:
+            best_x = x
+            best = cand
+    return best
+
+
 def _first_visible(page, selector_list: list[str] | tuple[str, ...]):
     """Return the first genuinely visible locator across all matching nodes, skipping hidden placeholders."""
     for sel in selector_list:
@@ -265,8 +289,51 @@ def _open_flow_agent_side_panel(page, *, timeout_ms: int = 45000):
     raise RuntimeError("Could not open Google Flow Agent side panel ('Flow agent' -> 'Use side panel').")
 
 
+def _select_agent_nano_banana_2_1(page) -> bool:
+    """Click the Nano Banana 2.1 model option inside Flow Agent Image defaults (preferring right drawer)."""
+    drawer_selectors = [
+        f"{scope} {sel}"
+        for scope in ("aside", "[class*='side-panel' i]", "[class*='drawer' i]", "[id*='agent' i]", "[id*='drawer' i]")
+        for sel in (
+            "[role='radio']:has-text('Nano Banana 2.1')",
+            "mat-radio-button:has-text('Nano Banana 2.1')",
+            "label:has-text('Nano Banana 2.1')",
+            "[role='option']:has-text('Nano Banana 2.1')",
+            "button:has-text('Nano Banana 2.1')",
+            "[role='button']:has-text('Nano Banana 2.1')",
+        )
+    ]
+    cand = _pick_rightmost_selector(page, drawer_selectors)
+    if cand is None:
+        cand = _pick_rightmost_selector(page, list(selectors.FLOW["model_nano_banana_2_1"]))
+    if cand is None:
+        return False
+    try:
+        cand.scroll_into_view_if_needed(timeout=2000)
+    except Exception:
+        pass
+    try:
+        inner_input = cand.locator("input[type='radio']").first
+        if inner_input.count() > 0 and inner_input.is_visible():
+            cand.click(timeout=4000)
+            page.wait_for_timeout(200)
+            try:
+                checked = inner_input.is_checked()
+            except Exception:
+                checked = True
+            if not checked:
+                inner_input.click(force=True, timeout=3000)
+                page.wait_for_timeout(200)
+            return True
+    except Exception:
+        pass
+    cand.click(timeout=4000)
+    page.wait_for_timeout(250)
+    return True
+
+
 def _ensure_agent_settings(page) -> None:
-    """Best-effort lock Flow Agent Image defaults to 16:9 + x1 output and disable extra video confirmations."""
+    """Best-effort lock Flow Agent Image defaults to Nano Banana 2.1 + 16:9 + x1 output and disable extra video confirmations."""
     settings_btn = _first_visible(page, selectors.FLOW["agent_settings_button"])
     if settings_btn is None:
         return
@@ -284,11 +351,15 @@ def _ensure_agent_settings(page) -> None:
         img_def = _first_visible(page, selectors.FLOW["agent_image_defaults"])
         if img_def is not None:
             summary = (img_def.inner_text() or "").lower()
+            has_nb21 = "nano banana 2.1" in summary
             has_16x9 = "16:9" in summary
             has_x1 = "1 output" in summary or "x1" in summary or "×1" in summary
-            if not has_16x9 or not has_x1:
+            if not has_nb21 or not has_16x9 or not has_x1:
                 img_def.click(timeout=5000)
                 page.wait_for_timeout(450)
+                picked_model = False
+                if not has_nb21:
+                    picked_model = _select_agent_nano_banana_2_1(page)
                 if not has_16x9:
                     ar_btn = _pick_rightmost_visible(page.locator(", ".join(selectors.FLOW["aspect_ratio_trigger"])))
                     if ar_btn is not None and "16:9" not in (ar_btn.inner_text() or ""):
@@ -307,6 +378,17 @@ def _ensure_agent_settings(page) -> None:
                 if back_btn is not None:
                     back_btn.click(timeout=4000)
                     page.wait_for_timeout(300)
+                if picked_model:
+                    img_after = _first_visible(page, selectors.FLOW["agent_image_defaults"])
+                    after_low = (img_after.inner_text() or "").lower() if img_after is not None else ""
+                    if img_after is not None and "nano banana" in after_low and "nano banana 2.1" not in after_low:
+                        img_after.click(timeout=5000)
+                        page.wait_for_timeout(350)
+                        _select_agent_nano_banana_2_1(page)
+                        back_retry = _first_visible(page, selectors.FLOW["agent_back"])
+                        if back_retry is not None:
+                            back_retry.click(timeout=4000)
+                            page.wait_for_timeout(250)
         back_top = _first_visible(page, selectors.FLOW["agent_back"])
         if back_top is not None:
             back_top.click(timeout=4000)
@@ -493,7 +575,7 @@ def _send_agent_batch_and_wait(
 
         page.wait_for_timeout(int(max(100, poll_seconds * 1000)))
 
-    current = collect_media_state(page)
+    current = _collect_all_grid_media(page, max_steps=10) if hasattr(page, "on") else collect_media_state(page)
     new_ids = diff_new_media_ids(current, before_ids)
     if new_ids:
         new_set = set(new_ids)
@@ -1404,7 +1486,7 @@ def _export_and_import_agent_assets(
                 wanted_keys.append(bid)
     for n in target_scene_nums:
         skey = f"opening-{n:03}"
-        if (assets_now.get(skey) or {}).get("plan_sha256") != current_hash:
+        if (assets_now.get(skey) or {}).get("plan_sha256") != current_hash or not (assets_now.get(skey) or {}).get("file"):
             wanted_keys.append(skey)
 
     direct_saved: dict[str, Path] = {}
@@ -1438,7 +1520,7 @@ def _export_and_import_agent_assets(
                     inspection_basis="Flow Agent direct tile download",
                 )
 
-    if zip_err is not None and not direct_saved:
+    if zip_err is not None and not direct_saved and wanted_keys:
         raise zip_err
     return export_label or "flow-export"
 
@@ -1564,6 +1646,59 @@ def run_flow_agent(
                             context_data["flow_agent_done_scenes"] = []
                             store.save(ctx_file, context_data)
                         pending_agent_scenes = [sc for sc in target_scenes if sc["scene"] not in done_scene_nums]
+                        # On resume of a partially completed Flow Agent run, check first whether all scene tiles already exist on the grid.
+                        if pending_agent_scenes and generated_any_agent_media and hasattr(page, "on"):
+                            ref_ids = set(char_media_map.values()) | set(bg_media_map.values())
+                            grid_now = _collect_all_grid_media(page)
+                            missing_char_refs = sum(1 for ch in chars if ch["id"] not in char_media_map)
+                            missing_bg_refs = sum(1 for bg in bgs if bg["id"] not in bg_media_map)
+                            seen_scene_skeys: set[str] = set()
+                            scene_candidates: list[dict] = []
+                            for it in grid_now:
+                                mid = str(it.get("media_id") or "").strip()
+                                if not mid or mid in ref_ids:
+                                    continue
+                                lbl = str(it.get("label") or "").strip()
+                                if lbl.startswith(("@", "#BGD-")):
+                                    continue
+                                skey_it = str(it.get("src_key") or "").strip()
+                                if skey_it and skey_it in seen_scene_skeys:
+                                    continue
+                                if skey_it:
+                                    seen_scene_skeys.add(skey_it)
+                                scene_candidates.append(it)
+                            net_scene_tiles = len(scene_candidates) - missing_char_refs - missing_bg_refs
+                            if net_scene_tiles >= len(target_scenes):
+                                progress.update(f"Found existing images in Google Flow ({net_scene_tiles}); downloading...")
+                                try:
+                                    _export_and_import_agent_assets(
+                                        page,
+                                        active_dl_dir,
+                                        path,
+                                        plan,
+                                        state,
+                                        compiled,
+                                        project_id,
+                                        flow_url,
+                                        char_media_map,
+                                        bg_media_map,
+                                        target_scene_nums=[sc["scene"] for sc in target_scenes],
+                                        include_refs=True,
+                                    )
+                                except Exception:
+                                    pass
+                                still_missing_pre = [
+                                    sc for sc in target_scenes
+                                    if (state.get("assets") or {}).get(f"opening-{sc['scene']:03}", {}).get("plan_sha256") != current_hash
+                                ]
+                                done_scene_nums.update(
+                                    sc["scene"] for sc in target_scenes if sc not in still_missing_pre
+                                )
+                                context_data["flow_agent_done_scenes"] = sorted(done_scene_nums)
+                                if not still_missing_pre:
+                                    context_data["flow_agent_scenes_plan_sha"] = current_hash
+                                store.save(ctx_file, context_data)
+                                pending_agent_scenes = still_missing_pre
                         chunks = [pending_agent_scenes[i : i + chunk_size] for i in range(0, len(pending_agent_scenes), chunk_size)]
                         for idx, chunk in enumerate(chunks, 1):
                             progress.update(f"Generating your images ({len(done_scene_nums)}/{len(scenes)} scenes)...")
@@ -1578,7 +1713,7 @@ def run_flow_agent(
                                 page,
                                 scene_prompt,
                                 expected_new=len(chunk),
-                                timeout_seconds=(max(timeout_seconds, len(chunk) * 45) if poll_seconds >= 0.2 else timeout_seconds),
+                                timeout_seconds=(max(timeout_seconds, len(chunk) * 75) if poll_seconds >= 0.2 else timeout_seconds),
                                 poll_seconds=poll_seconds,
                             )
                             generated_any_agent_media = True
@@ -1588,20 +1723,33 @@ def run_flow_agent(
                         context_data["flow_agent_scenes_plan_sha"] = current_hash
                         store.save(ctx_file, context_data)
 
-                    export_name = _export_and_import_agent_assets(
-                        page,
-                        active_dl_dir,
-                        path,
-                        plan,
-                        state,
-                        compiled,
-                        project_id,
-                        flow_url,
-                        char_media_map,
-                        bg_media_map,
-                        target_scene_nums=[sc["scene"] for sc in target_scenes],
-                        include_refs=True,
-                    )
+                    export_name = "flow-direct-pre"
+                    if (
+                        generated_any_agent_media
+                        or context_data.get("flow_agent_scenes_plan_sha") != current_hash
+                        or any(
+                            (state.get("assets") or {}).get(ref["id"], {}).get("plan_sha256") != current_hash
+                            for ref in (chars + bgs)
+                        )
+                        or any(
+                            (state.get("assets") or {}).get(f"opening-{sc['scene']:03}", {}).get("plan_sha256") != current_hash
+                            for sc in target_scenes
+                        )
+                    ):
+                        export_name = _export_and_import_agent_assets(
+                            page,
+                            active_dl_dir,
+                            path,
+                            plan,
+                            state,
+                            compiled,
+                            project_id,
+                            flow_url,
+                            char_media_map,
+                            bg_media_map,
+                            target_scene_nums=[sc["scene"] for sc in target_scenes],
+                            include_refs=True,
+                        )
                     missing_after = [
                         sc["scene"]
                         for sc in target_scenes
@@ -1697,7 +1845,7 @@ def run_flow_agent(
                                     page,
                                     rep_prompt,
                                     expected_new=len(rep_chunk),
-                                    timeout_seconds=(max(timeout_seconds, len(rep_chunk) * 45) if poll_seconds >= 0.2 else timeout_seconds),
+                                    timeout_seconds=(max(timeout_seconds, len(rep_chunk) * 75) if poll_seconds >= 0.2 else timeout_seconds),
                                     poll_seconds=poll_seconds,
                                 )
                             export_rep = _export_and_import_agent_assets(
